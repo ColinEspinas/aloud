@@ -1,0 +1,96 @@
+This project includes work by others.
+
+fndn
+----
+`crates/fndn` is the design system fndn (https://github.com/ColinEspinas/fndn-ui)
+written for GPUI, copied from Navi (https://github.com/ColinEspinas/navi).
+`crates/fndn/spec/` holds its design tokens and icon paths, MIT licensed.
+
+Copyright (c) 2026 Colin Espinas.
+
+fndn's design language (color ramps, radii, shadow stacks, typography and
+component anatomy) is derived from Beautiful UI (https://www.beautifului.dev,
+https://github.com/slev12397/beautiful-ui), MIT licensed, built by Turbo
+(https://turbodesign.co).
+
+Copyright (c) Turbo.
+
+The icons are Phosphor Icons (https://phosphoricons.com), MIT licensed.
+
+Copyright (c) 2020 Phosphor Icons.
+
+The text of the MIT license, which applies to these three, is at the end of
+this file.
+
+The typeface is Inter (https://rsms.me/inter), under the SIL Open Font
+License 1.1: see `crates/fndn/assets/fonts/Inter-LICENSE.txt`.
+
+`crates/agents` and the row of the settings come from Navi too, GPL-3.0 or
+later licensed.
+
+Glide
+-----
+How the agent acts on the screen owes ideas, and no code, to Glide
+(https://github.com/kendrekaran/glide): steps done as they are written, and
+what matters asked about whatever the model says of it.
+
+Speech engine
+-------------
+Speech is heard and said with sherpa-onnx (https://github.com/k2-fsa/sherpa-onnx),
+Apache-2.0 licensed, and ONNX Runtime (https://github.com/microsoft/onnxruntime),
+MIT licensed. Their libraries are shipped with the application, unchanged.
+
+The echo of the speakers is taken out with aec3
+(https://crates.io/crates/aec3), a Rust port of code of the WebRTC project,
+under WebRTC's own license and patent grant.
+
+Speech models
+-------------
+The models are not part of this repository nor of the application: it
+downloads them from the releases of sherpa-onnx, and the French voice from
+Hugging Face, when the user asks for it.
+
+Parakeet Ultra, by Moondream, made from Parakeet TDT 0.6B v3, by NVIDIA, hears
+what the user says. Both are under CC BY 4.0
+(https://creativecommons.org/licenses/by/4.0/):
+https://huggingface.co/moondream/parakeet-ultra and
+https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3. It is downloaded as
+exported to ONNX and quantised by the authors of sherpa-onnx.
+
+Supertonic 3, Copyright (c) 2026 Supertone Inc., says the answers. Its weights
+are under the BigScience Open RAIL-M license, whose use restrictions
+(paragraph 5 and Attachment A) apply to everyone who uses them: among others,
+not to impersonate others without their consent, and not to pass off what is
+generated as anything but machine generated:
+https://huggingface.co/Supertone/supertonic-3/blob/main/LICENSE
+
+Pocket TTS, by Kyutai, says the answers in French with a voice of France. It is
+under CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/):
+https://huggingface.co/kyutai/pocket-tts. It is downloaded as made ready for
+sherpa-onnx, exported to ONNX and quantised, by Duf-1:
+https://huggingface.co/Duf-1/pocket-tts-sherpa-onnx. Its voices, Estelle and
+Fabien, are made from recordings that come with it. It may not be used to
+impersonate someone without their consent, nor to deceive.
+
+Silero VAD, Copyright (c) 2020-present Silero Team, tells speech from
+silence. It is MIT licensed: https://github.com/snakers4/silero-vad
+
+The MIT license
+---------------
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

@@ -1,0 +1,209 @@
+//! What the user chose, kept in a file of the application's folder. The key
+//! of ElevenLabs is not in it: the system keeps it.
+
+use agents::AgentKind;
+use serde::{Deserialize, Serialize};
+use speech::voices::Manner;
+use std::{
+    collections::BTreeMap,
+    io::Write as _,
+    path::{Path, PathBuf},
+};
+
+/// Who says the answers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Voice {
+    /// This computer, with nothing sent.
+    #[default]
+    Computer,
+    ElevenLabs,
+}
+
+/// When the user is asked before the agent does something.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Asks {
+    /// Before what others see, what costs money, and what can't be undone.
+    #[default]
+    Risky,
+    /// Each time the agent itself would ask, too.
+    Always,
+    Never,
+}
+
+/// How fast the agent goes about the screen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Pace {
+    Calm,
+    #[default]
+    Usual,
+    Fast,
+}
+
+/// How much is read aloud.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Reading {
+    /// Short answers, all of them read.
+    #[default]
+    Short,
+    Everything,
+    /// The answers are only written.
+    Nothing,
+}
+
+/// Where along the top of the screen the pill stays.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Place {
+    Left,
+    #[default]
+    Middle,
+    Right,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// The agent, by its id.
+    pub agent: String,
+    /// The folder it works in: the user's own when `None`.
+    pub folder: Option<PathBuf>,
+    /// The options chosen for each agent (its model, its effort), by the
+    /// agent's id then the option's.
+    pub options: BTreeMap<String, BTreeMap<String, String>>,
+    pub voice: Voice,
+    pub manner: Manner,
+    pub reading: Reading,
+    /// How the user wants to be talked to, in their words.
+    pub style: String,
+    /// The silence that ends what the user says, in milliseconds.
+    pub patience: u64,
+    /// Whether the voice stops when the user speaks.
+    pub interruptible: bool,
+    /// Whether the agent sees the screen, and acts and draws on it.
+    pub acts: bool,
+    pub asks: Asks,
+    pub pace: Pace,
+    /// Whether a tool can be allowed out loud.
+    pub approves_aloud: bool,
+    pub microphone: Option<String>,
+    pub speakers: Option<String>,
+    /// The microphone is off until it is turned on.
+    pub starts_muted: bool,
+    /// The keys that open and close the microphone from any program, or
+    /// nothing.
+    pub shortcut: String,
+    /// Where the pill is, along the top of the screen.
+    pub place: Place,
+    /// `light`, `dark`, or the system's.
+    pub theme: String,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        // Talking takes quick answers: the most able model, thinking little.
+        let claude = BTreeMap::from([
+            ("model".to_string(), "opus".to_string()),
+            ("effort".to_string(), "low".to_string()),
+            // The user is asked: left alone, the agent may take the mode of
+            // its own settings, and allow itself.
+            ("mode".to_string(), "default".to_string()),
+        ]);
+        Self {
+            agent: AgentKind::ClaudeCode.id().into(),
+            folder: None,
+            options: BTreeMap::from([(AgentKind::ClaudeCode.id().to_string(), claude)]),
+            voice: Voice::default(),
+            manner: Manner::default(),
+            reading: Reading::default(),
+            style: String::new(),
+            patience: 400,
+            interruptible: true,
+            acts: true,
+            asks: Asks::default(),
+            pace: Pace::default(),
+            approves_aloud: true,
+            microphone: None,
+            speakers: None,
+            starts_muted: false,
+            shortcut: "ctrl+shift+space".into(),
+            place: Place::default(),
+            theme: "system".into(),
+        }
+    }
+}
+
+impl Settings {
+    pub fn agent(&self) -> AgentKind {
+        AgentKind::of(&self.agent).unwrap_or(AgentKind::ClaudeCode)
+    }
+
+    /// The options chosen for the agent.
+    pub fn chosen(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.options
+            .get(self.agent().id())
+            .into_iter()
+            .flatten()
+            .map(|(id, value)| (id.as_str(), value.as_str()))
+    }
+
+    /// The settings kept in `file`, or those of a first start.
+    pub fn read(file: &Path) -> Self {
+        let Ok(text) = std::fs::read(file) else {
+            return Self::default();
+        };
+        serde_json::from_slice(&text).unwrap_or_else(|error| {
+            log::warn!("settings: {} can't be read: {error}", file.display());
+            // Kept aside: it is the user's.
+            let _ = std::fs::rename(file, file.with_extension("unreadable.json"));
+            Self::default()
+        })
+    }
+
+    /// Keeps the settings in `file`, in one step.
+    pub fn write(&self, file: &Path) -> std::io::Result<()> {
+        if let Some(folder) = file.parent() {
+            std::fs::create_dir_all(folder)?;
+        }
+        let partial = file.with_extension("partial");
+        let mut writing = std::fs::File::create(&partial)?;
+        writing.write_all(&serde_json::to_vec_pretty(self)?)?;
+        writing.sync_all()?;
+        drop(writing);
+        std::fs::rename(partial, file)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_are_read_as_they_were_written() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let file = folder.path().join("app").join("settings.json");
+        let settings = Settings {
+            voice: Voice::ElevenLabs,
+            starts_muted: true,
+            ..Default::default()
+        };
+        settings.write(&file).expect("written");
+        assert_eq!(Settings::read(&file), settings);
+        // One from before a setting was there, with one that is gone.
+        std::fs::write(&file, r#"{ "patience": 700, "hears": "french" }"#).expect("written");
+        assert_eq!(Settings::read(&file).patience, 700);
+        assert_eq!(Settings::read(&file).agent(), AgentKind::ClaudeCode);
+    }
+
+    #[test]
+    fn a_file_that_can_t_be_read_is_kept_aside() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let file = folder.path().join("settings.json");
+        std::fs::write(&file, "{").expect("written");
+        assert_eq!(Settings::read(&file), Settings::default());
+        assert!(folder.path().join("settings.unreadable.json").is_file());
+    }
+}

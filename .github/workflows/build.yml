@@ -1,0 +1,91 @@
+# Builds the application for each system it runs on, runs the tests there,
+# and keeps the result of each run as a download: a folder to unzip on
+# Windows, a disk image on macOS.
+name: Build
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+# A newer push to a branch replaces the run of the one before.
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  windows:
+    name: Windows (x64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the Rust toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: Build
+        run: cargo build --release --workspace
+      - name: Test
+        run: cargo test --release --workspace
+      - name: Package
+        run: scripts/package-windows.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Aloud-windows-x64
+          path: dist/Aloud
+          if-no-files-found: error
+
+  macos:
+    name: macOS (Apple silicon)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the Rust toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: Build
+        run: cargo build --release --workspace
+      - name: Test
+        run: cargo test --release --workspace
+      - name: Package
+        run: sh scripts/package-macos.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Aloud-macos-arm64
+          path: dist/Aloud-macos-arm64.dmg
+          if-no-files-found: error
+
+  # Not a system the application is made for first: its failure stops
+  # nothing.
+  linux:
+    name: Linux (x64)
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the libraries of the system
+        run: >
+          sudo apt-get update && sudo apt-get install -y
+          libasound2-dev libdbus-1-dev libfontconfig-dev libssl-dev
+          libvulkan1 libwayland-dev libx11-xcb-dev libxdo-dev
+          libxkbcommon-x11-dev
+      - name: Install the Rust toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: Build
+        run: cargo build --release --workspace
+      - name: Test
+        run: cargo test --release --workspace

@@ -1,0 +1,26 @@
+[package]
+name = "conversation"
+description = "A conversation out loud with a coding agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+agents.workspace = true
+futures.workspace = true
+log.workspace = true
+screen.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+speech.workspace = true
+
+[dev-dependencies]
+base64 = "0.23"
+image = { version = "0.25", default-features = false, features = ["png"] }
+tungstenite = "0.27"
+ureq.workspace = true
+tempfile = "3"
+
+[lints]
+workspace = true

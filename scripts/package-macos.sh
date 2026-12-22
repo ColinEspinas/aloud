@@ -1,0 +1,88 @@
+#!/bin/sh
+# Makes the application and the disk image people download, on a Mac, from
+# what `cargo build --release` left: dist/Aloud.app and
+# dist/Aloud-macos-<arch>.dmg.
+#
+#   scripts/package-macos.sh
+#
+# It is signed for this machine only: opened on another Mac, macOS asks the
+# user to allow it, until it is signed with an Apple Developer ID.
+set -eu
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+program="${CARGO_TARGET_DIR:-$root/target}/release/aloud"
+app="$root/dist/Aloud.app"
+version="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' "$root/Cargo.toml")"
+if [ ! -x "$program" ]; then
+    echo "missing $program: build first, with cargo build --release" >&2
+    exit 1
+fi
+
+rm -rf "$app"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+cp "$program" "$app/Contents/MacOS/aloud"
+cp "$root/LICENSE" "$root/NOTICE" "$app/Contents/Resources/"
+# Without a word on the microphone, macOS ends an application that opens it.
+cat > "$app/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key>
+    <string>Aloud</string>
+    <key>CFBundleDisplayName</key>
+    <string>Aloud</string>
+    <key>CFBundleExecutable</key>
+    <string>aloud</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.colinespinas.aloud</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>$version</string>
+    <key>CFBundleVersion</key>
+    <string>$version</string>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleLocalizations</key>
+    <array>
+        <string>en</string>
+        <string>fr</string>
+    </array>
+    <key>LSMinimumSystemVersion</key>
+    <string>12.0</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>To hear what you say to your agent. The sound is understood on this Mac.</string>
+</dict>
+</plist>
+EOF
+mkdir -p "$app/Contents/Resources/fr.lproj"
+cat > "$app/Contents/Resources/fr.lproj/InfoPlist.strings" <<EOF
+"NSMicrophoneUsageDescription" = "Pour entendre ce que vous dites à votre agent. Le son est compris sur ce Mac.";
+EOF
+plutil -lint "$app/Contents/Info.plist"
+codesign --force --sign - "$app"
+codesign --verify --strict "$app"
+
+# What the disk image shows when it is opened.
+image="$root/dist/Aloud-macos-$(uname -m).dmg"
+staging="$(mktemp -d)"
+trap 'rm -rf "$staging"' EXIT
+cp -R "$app" "$staging/"
+ln -s /Applications "$staging/Applications"
+rm -f "$image"
+# The system is sometimes still busy with the folder it is asked to pack.
+attempt=1
+until hdiutil create -volname "Aloud" -srcfolder "$staging" -ov -format UDZO "$image" > /dev/null; do
+    if [ "$attempt" -ge 4 ]; then
+        echo "the disk image could not be made" >&2
+        exit 1
+    fi
+    attempt=$((attempt + 1))
+    sleep 5
+done
+echo "made $image ($(du -sh "$image" | cut -f1))"

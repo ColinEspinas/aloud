@@ -1,0 +1,28 @@
+# Gathers what the application needs to run on Windows into one folder: the
+# program, and the libraries of the speech engine it loads. The speech models
+# are not in it: the application downloads them when it is first opened.
+#
+#   scripts/package-windows.ps1 [-From target/release] [-To dist/Aloud]
+param(
+    [string]$From = "target/release",
+    [string]$To = "dist/Aloud"
+)
+
+$ErrorActionPreference = "Stop"
+
+# Anything missing here is a broken package, so each one must be found.
+$files = @("aloud.exe", "sherpa-onnx-c-api.dll", "onnxruntime.dll", "onnxruntime_providers_shared.dll")
+foreach ($file in $files) {
+    if (-not (Test-Path (Join-Path $From $file))) { throw "missing ${file} in ${From}: build first, with cargo build --release" }
+}
+$version = (Select-String -Path "Cargo.toml" -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+if (-not $version) { throw "no version in Cargo.toml" }
+
+if (Test-Path $To) { Remove-Item -Recurse -Force $To }
+New-Item -ItemType Directory -Force $To | Out-Null
+foreach ($file in $files) { Copy-Item (Join-Path $From $file) $To }
+foreach ($file in "LICENSE", "NOTICE") { Copy-Item $file $To }
+& (Join-Path $PSScriptRoot "name-windows-program.ps1") -Program (Join-Path $To "aloud.exe") -Name "Aloud" -Version $version
+
+$size = (Get-ChildItem -Recurse $To | Measure-Object -Property Length -Sum).Sum
+"packaged {0} ({1:N0} MB)" -f $To, ($size / 1MB)

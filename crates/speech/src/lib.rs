@@ -1,0 +1,62 @@
+//! Hearing and speaking.
+//!
+//! - [`audio`] opens the microphone and the speakers, and takes what the
+//!   speakers play out of what the microphone hears, for the user to be able
+//!   to talk over the voice;
+//! - [`hearing`] turns the microphone into what the user said, a turn at a
+//!   time;
+//! - [`deciphering`] finds the words in it, while the user speaks;
+//! - [`pieces`] cuts an answer, as it is written, into what is said at once;
+//! - [`voices`] says those pieces, on this computer or with ElevenLabs;
+//! - [`models`] is what is downloaded for the computer to hear and speak by
+//!   itself.
+//!
+//! Every engine runs on a thread of its own and is spoken to through
+//! channels: nothing here waits on the window's thread.
+
+pub mod audio;
+pub mod deciphering;
+pub mod hearing;
+pub mod models;
+pub mod pieces;
+pub mod turns;
+pub mod voices;
+
+use serde::{Deserialize, Serialize};
+
+/// A language the user speaks and is answered in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Language {
+    #[default]
+    English,
+    French,
+}
+
+impl Language {
+    pub const ALL: [Language; 2] = [Language::English, Language::French];
+
+    /// Its ISO 639-1 code, as every engine takes it.
+    pub fn code(self) -> &'static str {
+        match self {
+            Language::English => "en",
+            Language::French => "fr",
+        }
+    }
+
+    /// What is said to the user in the language.
+    pub fn pick<T>(self, english: T, french: T) -> T {
+        match self {
+            Language::English => english,
+            Language::French => french,
+        }
+    }
+
+    /// Its name, in itself.
+    pub fn name(self) -> &'static str {
+        match self {
+            Language::English => "English",
+            Language::French => "Français",
+        }
+    }
+}

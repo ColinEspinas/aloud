@@ -1,0 +1,851 @@
+//! The Agent Client Protocol (agentclientprotocol.com), as it is spoken to
+//! every agent. JSON-RPC 2.0, a message a line, the application the client
+//! and the agent the server.
+//!
+//! What the application says, in order:
+//!
+//! - `initialize`, with protocol version 1, and no file system or terminal
+//!   of the client's: the agent uses its own;
+//! - `session/new`, in the folder the user works in, with the MCP servers
+//!   the agent is given. Its instructions go with it to an agent that takes
+//!   some, and before the first message to one that doesn't;
+//! - `session/prompt` for each message;
+//! - `session/cancel` when the user stops the turn.
+//!
+//! What the agent says that is used: `session/update` notifications (text
+//! as it is written, its tools' calls and their ends, the compaction of what
+//! it remembers), its
+//! `session/request_permission` requests, which the user answers, and the
+//! end of each prompt with its stop reason. Anything else is let be, and a
+//! request that isn't served is answered that it isn't there: a newer agent
+//! may say more than this reads.
+
+use super::{
+    AgentKind, Answer, Ask, ConfigOption, Event, Login, Message, OptionKind, Question, Reading,
+    Said, Setup,
+};
+use base64::{Engine as _, prelude::BASE64_STANDARD};
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, VecDeque},
+    path::PathBuf,
+};
+
+/// The version of the protocol the chat speaks.
+pub const PROTOCOL_VERSION: u64 = 1;
+/// JSON-RPC's code for a method that isn't there.
+const NO_SUCH_METHOD: i64 = -32601;
+/// The protocol's code for a request refused until the user signs in.
+const AUTH_REQUIRED: i64 = -32000;
+
+/// What the chat's requests to the agent were, by their id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Asked {
+    Initialize,
+    NewSession,
+    Prompt,
+    SetOption,
+    /// The session's model, as the older `session/set_model` sets it.
+    SetModel(String),
+}
+
+/// The id the session's models are given when an agent lists them the
+/// older way (`models` in `session/new`'s answer, set by
+/// `session/set_model`), not as a config option.
+pub const SESSION_MODEL: &str = "session-model";
+
+/// How Claude's agent names, in the `_meta` of a tool's call, the compaction
+/// it tells as one: to a client that doesn't say it takes compactions, and
+/// before the protocol had them.
+const COMPACT: &str = "compact";
+
+/// The agent spoken to in the Agent Client Protocol.
+pub struct Acp {
+    kind: AgentKind,
+    folder: PathBuf,
+    /// The MCP servers it is given.
+    servers: Vec<Value>,
+    /// How it is to behave, until it was told.
+    instructions: Option<String>,
+    next_id: u64,
+    requests: Vec<(u64, Asked)>,
+    /// The session, once the agent made it.
+    session: Option<String>,
+    /// The options still to be set before the agent is given a message.
+    to_set: VecDeque<(String, String)>,
+    /// The session is there, its options set.
+    settled: bool,
+    /// The messages written before the session was settled.
+    waiting: Vec<Message>,
+    /// The number of the prompt under way, to tell its text apart.
+    turn: u64,
+    /// The questions the agent asked that the user hasn't answered.
+    pending: Vec<Value>,
+    /// The session's options as the agent last gave them.
+    options: Vec<ConfigOption>,
+    /// The agent takes pictures.
+    pictures: bool,
+    /// What the tools called in this turn do, by their call: a request to
+    /// use one doesn't say it again.
+    kinds: HashMap<String, String>,
+    /// The compaction told as a tool's call, by its call.
+    compacts: Option<String>,
+    /// The last compaction that ended: what is still said of it is old.
+    compacted: Option<String>,
+}
+
+impl Acp {
+    /// The agent of a conversation set up as `setup`.
+    pub fn new(kind: AgentKind, setup: &Setup) -> Self {
+        Self {
+            kind,
+            folder: setup.folder.clone(),
+            servers: setup.servers.clone(),
+            instructions: (!setup.instructions.is_empty()).then(|| setup.instructions.clone()),
+            next_id: 0,
+            requests: Vec::new(),
+            session: None,
+            to_set: setup.options.iter().cloned().collect(),
+            settled: false,
+            waiting: Vec::new(),
+            turn: 0,
+            pending: Vec::new(),
+            options: Vec::new(),
+            pictures: false,
+            kinds: HashMap::new(),
+            compacts: None,
+            compacted: None,
+        }
+    }
+
+    pub fn sees(&self) -> bool {
+        self.pictures
+    }
+
+    fn request(&mut self, asked: Asked, method: &str, params: Value) -> String {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.requests.push((id, asked));
+        json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }).to_string()
+    }
+
+    fn send_prompt(&mut self, message: Message) -> String {
+        let Some(session) = self.session.clone() else {
+            return String::new();
+        };
+        self.turn += 1;
+        self.kinds.clear();
+        let mut prompt = Vec::new();
+        if let Some(instructions) = self.instructions.take() {
+            prompt.push(json!({ "type": "text", "text": instructions }));
+        }
+        prompt.push(json!({ "type": "text", "text": message.text }));
+        if let Some(picture) = message.picture.filter(|_| self.pictures) {
+            prompt.push(json!({
+                "type": "image",
+                "mimeType": "image/jpeg",
+                "data": BASE64_STANDARD.encode(picture),
+            }));
+        }
+        self.request(
+            Asked::Prompt,
+            "session/prompt",
+            json!({ "sessionId": session, "prompt": prompt }),
+        )
+    }
+
+    /// Sets the next option to be, one at a time: what one offers may hang
+    /// on another, as a model's efforts do. Once there is none, the agent is
+    /// ready, and given what waited.
+    fn settle(&mut self) -> Reading {
+        if self.settled {
+            return Reading::default();
+        }
+        while let Some((id, value)) = self.to_set.pop_front() {
+            let offered = self.options.iter().any(|option| {
+                option.id == id
+                    && option.current != value
+                    && option.choices.iter().any(|(choice, _)| *choice == value)
+            });
+            if offered {
+                return Reading {
+                    events: Vec::new(),
+                    replies: self.option_lines(&id, &value),
+                };
+            }
+        }
+        self.settled = true;
+        let waiting = std::mem::take(&mut self.waiting);
+        Reading {
+            events: vec![Event::Ready],
+            replies: waiting
+                .into_iter()
+                .map(|message| self.send_prompt(message))
+                .collect(),
+        }
+    }
+
+    /// Whether the agent works on a message.
+    pub fn under_way(&self) -> bool {
+        self.requests
+            .iter()
+            .any(|(_, asked)| *asked == Asked::Prompt)
+    }
+
+    /// The turn ends badly, for `why`.
+    fn failed(why: String) -> Event {
+        Event::Said(Said::Ended {
+            failed: true,
+            text: why,
+            cost_usd: None,
+        })
+    }
+
+    /// Why a request failed, as the user reads it: a sign-in to make, or
+    /// what the agent said.
+    fn why(&self, error: &Value) -> String {
+        let code = error.get("code").and_then(Value::as_i64);
+        let message = error
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let lower = message.to_lowercase();
+        if code == Some(AUTH_REQUIRED)
+            || lower.contains("auth")
+            || lower.contains("login")
+            || lower.contains("log in")
+            || lower.contains("sign in")
+        {
+            self.kind.signed_out()
+        } else if message.trim().is_empty() {
+            format!("{} couldn't answer.", self.kind.name())
+        } else {
+            format!("{} couldn't answer: {}", self.kind.name(), message.trim())
+        }
+    }
+
+    /// What an answer to one of the chat's requests says.
+    fn answered(&mut self, id: u64, line: &Value) -> Reading {
+        let Some(at) = self.requests.iter().position(|(of, _)| *of == id) else {
+            return Reading::default();
+        };
+        let (_, asked) = self.requests.remove(at);
+        if let Some(error) = line.get("error") {
+            let why = match asked {
+                Asked::Initialize => format!(
+                    "{} couldn't start: {}",
+                    self.kind.name(),
+                    error
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("it gave no reason.")
+                ),
+                Asked::NewSession | Asked::Prompt => self.why(error),
+                // The option stays as it was, which the chat still shows.
+                // The options stay as they were: said again, for what
+                // showed the change to take it back.
+                Asked::SetOption | Asked::SetModel(_) => {
+                    log::warn!(
+                        "agents: {} refused an option: {}",
+                        self.kind.name(),
+                        error.get("message").and_then(Value::as_str).unwrap_or("")
+                    );
+                    let mut reading = self.settle();
+                    reading
+                        .events
+                        .push(Event::Options(self.options.clone()));
+                    return reading;
+                }
+            };
+            self.waiting.clear();
+            return Reading {
+                events: vec![Self::failed(why)],
+                replies: Vec::new(),
+            };
+        }
+        let result = line.get("result").unwrap_or(&Value::Null);
+        match asked {
+            Asked::Initialize => {
+                let version = result.get("protocolVersion").and_then(Value::as_u64);
+                if version != Some(PROTOCOL_VERSION) {
+                    self.waiting.clear();
+                    return Reading {
+                        events: vec![Self::failed(format!(
+                            "{} speaks another version of the Agent Client Protocol. Update it, or this application.",
+                            self.kind.name()
+                        ))],
+                        replies: Vec::new(),
+                    };
+                }
+                self.pictures = result
+                    .pointer("/agentCapabilities/promptCapabilities/image")
+                    .and_then(Value::as_bool)
+                    .unwrap_or_default();
+                let mut params = json!({
+                    "cwd": self.folder,
+                    "mcpServers": self.servers,
+                });
+                // Added to the agent's own: replaced, it would forget how
+                // to use its tools.
+                if result
+                    .pointer("/agentCapabilities/sessionCapabilities/systemPrompt")
+                    .is_some_and(|takes| !takes.is_null())
+                    && let Some(instructions) = self.instructions.take()
+                {
+                    params["systemPrompt"] = json!({
+                        "mode": "append",
+                        "content": [{ "type": "text", "text": instructions }],
+                    });
+                }
+                let logins = logins_of(result.get("authMethods"));
+                Reading {
+                    events: if logins.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![Event::Logins(logins)]
+                    },
+                    replies: vec![self.request(Asked::NewSession, "session/new", params)],
+                }
+            }
+            Asked::NewSession => {
+                let Some(session) = result.get("sessionId").and_then(Value::as_str) else {
+                    self.waiting.clear();
+                    return Reading {
+                        events: vec![Self::failed(format!(
+                            "{} didn't start a conversation.",
+                            self.kind.name()
+                        ))],
+                        replies: Vec::new(),
+                    };
+                };
+                self.session = Some(session.to_string());
+                self.settle_with(session_options(result))
+            }
+            Asked::SetOption => self.settle_with(options_of(result.get("configOptions"))),
+            Asked::SetModel(model) => {
+                let mut options = self.options.clone();
+                if let Some(option) = options.iter_mut().find(|option| option.id == SESSION_MODEL) {
+                    option.current = model;
+                }
+                self.settle_with(Some(options))
+            }
+            Asked::Prompt => {
+                self.pending.clear();
+                let reason = result
+                    .get("stopReason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("end_turn");
+                let name = self.kind.name();
+                let (failed, text) = match reason {
+                    "max_tokens" => (true, format!("{name} reached its limit and stopped.")),
+                    "max_turn_requests" => {
+                        (true, format!("{name} took too many steps and stopped."))
+                    }
+                    "refusal" => (true, format!("{name} declined to answer this.")),
+                    // The end of a turn, or of one the user stopped.
+                    _ => (false, String::new()),
+                };
+                Reading {
+                    events: vec![Event::Said(Said::Ended {
+                        failed,
+                        text,
+                        cost_usd: None,
+                    })],
+                    replies: Vec::new(),
+                }
+            }
+        }
+    }
+
+    /// Takes in the options the agent gave, and goes on settling.
+    fn settle_with(&mut self, options: Option<Vec<ConfigOption>>) -> Reading {
+        if let Some(options) = &options {
+            self.options.clone_from(options);
+        }
+        let mut reading = self.settle();
+        reading.events.extend(options.map(Event::Options));
+        reading
+    }
+
+    fn keep_kind(&mut self, call: &str, update: &Value) {
+        if let Some(kind) = update.get("kind").and_then(Value::as_str) {
+            self.kinds.insert(call.to_string(), kind.to_string());
+        }
+    }
+
+    /// Whether `update`, of a tool's call, is of a compaction.
+    fn is_compaction(&self, update: &Value) -> bool {
+        let named = update
+            .pointer("/_meta/claudeCode/toolName")
+            .and_then(Value::as_str);
+        let id = update.get("toolCallId").and_then(Value::as_str);
+        named == Some(COMPACT) || id.is_some() && id == self.compacts.as_deref()
+    }
+
+    /// Takes in how far the compaction `id` is: whether it goes on. One that
+    /// begins says nothing else when `begins`.
+    fn compaction(&mut self, id: &str, update: &Value, begins: bool) -> Vec<Event> {
+        let status = update.get("status").and_then(Value::as_str);
+        let goes = match status {
+            Some("in_progress" | "pending") => true,
+            // Completed, failed, cancelled, or a word a newer agent has for
+            // one that is no longer under way.
+            Some(_) => false,
+            // Only more of what is known of it.
+            None if !begins || self.compacted.as_deref() == Some(id) => return Vec::new(),
+            None => true,
+        };
+        if !goes {
+            if status == Some("failed") {
+                let why = text_of(update.get("error"));
+                log::warn!("agents: {} couldn't compact: {why}", self.kind.name());
+            }
+            self.compacts = None;
+            self.compacted = Some(id.to_string());
+        }
+        vec![Event::Compacting(goes)]
+    }
+
+    /// What a `session/update` says.
+    fn update(&mut self, update: &Value) -> Vec<Event> {
+        let kind = update.get("sessionUpdate").and_then(Value::as_str);
+        let said = match kind {
+            Some(kind @ ("compaction_update" | "compaction_summary_chunk")) => {
+                let id = text_of(update.get("compactionId"));
+                // A summary may be the first thing said of one.
+                return self.compaction(&id, update, kind == "compaction_summary_chunk");
+            }
+            Some(kind @ ("tool_call" | "tool_call_update")) if self.is_compaction(update) => {
+                let id = text_of(update.get("toolCallId"));
+                self.compacts = Some(id.clone());
+                return self.compaction(&id, update, kind == "tool_call");
+            }
+            Some("agent_message_chunk") => {
+                let content = update.get("content").unwrap_or(&Value::Null);
+                let text = match content.get("type").and_then(Value::as_str) {
+                    Some("text") => text_of(content.get("text")),
+                    _ => String::new(),
+                };
+                if text.is_empty() {
+                    return Vec::new();
+                }
+                vec![Said::Text {
+                    message: format!("acp-{}", self.turn),
+                    text,
+                }]
+            }
+            Some("tool_call") => {
+                let id = text_of(update.get("toolCallId"));
+                self.keep_kind(&id, update);
+                let mut said = vec![Said::ToolCalled {
+                    id: id.clone(),
+                    name: tool_name(update),
+                    input: update.get("rawInput").cloned().unwrap_or_else(|| json!({})),
+                }];
+                said.extend(tool_ended(&id, update));
+                said
+            }
+            Some("tool_call_update") => {
+                let id = text_of(update.get("toolCallId"));
+                self.keep_kind(&id, update);
+                let title = text_of(update.get("title"));
+                let named = (!title.trim().is_empty()).then(|| Said::ToolNamed {
+                    id: id.clone(),
+                    name: title.trim().to_string(),
+                });
+                named.into_iter().chain(tool_ended(&id, update)).collect()
+            }
+            Some("config_option_update") => {
+                return options_of(update.get("configOptions"))
+                    .map(Event::Options)
+                    .into_iter()
+                    .collect();
+            }
+            // Its thinking, its plan, its commands and modes: not shown yet.
+            _ => Vec::new(),
+        };
+        said.into_iter().map(Event::Said).collect()
+    }
+}
+
+impl Acp {
+    /// The lines written as the program starts, before any message.
+    pub fn open(&mut self) -> Vec<String> {
+        let params = json!({
+            "protocolVersion": PROTOCOL_VERSION,
+            "clientCapabilities": {
+                "fs": { "readTextFile": false, "writeTextFile": false },
+                "terminal": false,
+                // It tells when it compacts, and always how that ended.
+                "session": { "compaction": {} },
+                // The application runs a sign-in in a terminal of the system's,
+                // for the agents that say which.
+                "auth": { "terminal": true },
+            },
+            "clientInfo": { "name": "aloud", "title": "Aloud", "version": env!("CARGO_PKG_VERSION") },
+        });
+        vec![self.request(Asked::Initialize, "initialize", params)]
+    }
+
+    /// The lines that give the agent the user's message, once the session
+    /// is settled: until then it waits.
+    pub fn prompt(&mut self, message: Message) -> Vec<String> {
+        if !self.settled {
+            self.waiting.push(message);
+            return Vec::new();
+        }
+        vec![self.send_prompt(message)]
+    }
+
+    /// The lines that ask the agent to stop the turn under way, keeping
+    /// the conversation.
+    pub fn interrupt(&mut self) -> Vec<String> {
+        self.waiting.clear();
+        let Some(session) = self.session.clone() else {
+            return Vec::new();
+        };
+        // The questions left unanswered are cancelled with the turn, as the
+        // protocol asks.
+        let mut lines: Vec<String> = self
+            .pending
+            .drain(..)
+            .map(|id| {
+                json!({ "jsonrpc": "2.0", "id": id, "result": { "outcome": { "outcome": "cancelled" } } })
+                    .to_string()
+            })
+            .collect();
+        lines.push(
+            json!({ "jsonrpc": "2.0", "method": "session/cancel", "params": { "sessionId": session } })
+                .to_string(),
+        );
+        lines
+    }
+
+    /// Reads a line the agent wrote.
+    pub fn read(&mut self, line: &str) -> Reading {
+        let reading = self.read_line(line);
+        if let Some(options) = reading.events.iter().rev().find_map(|event| match event {
+            Event::Options(options) => Some(options.clone()),
+            _ => None,
+        }) {
+            self.options = options;
+        }
+        reading
+    }
+
+    fn read_line(&mut self, line: &str) -> Reading {
+        let Ok(line) = serde_json::from_str::<Value>(line.trim()) else {
+            return Reading::default();
+        };
+        let method = line.get("method").and_then(Value::as_str);
+        let id = line.get("id").filter(|id| !id.is_null());
+        match (method, id) {
+            // An answer to one of the chat's requests.
+            (None, Some(id)) => match id.as_u64() {
+                Some(id) => self.answered(id, &line),
+                None => Reading::default(),
+            },
+            (Some("session/update"), None) => Reading {
+                events: line
+                    .pointer("/params/update")
+                    .map(|update| self.update(update))
+                    .unwrap_or_default(),
+                replies: Vec::new(),
+            },
+            (Some("session/request_permission"), Some(id)) => {
+                let params = line.get("params").unwrap_or(&Value::Null);
+                let call = params.get("toolCall").unwrap_or(&Value::Null);
+                let options = params
+                    .get("options")
+                    .and_then(Value::as_array)
+                    .map(|options| {
+                        options
+                            .iter()
+                            .filter_map(|option| {
+                                let id = option.get("optionId")?.as_str()?.to_string();
+                                let kind = match option.get("kind")?.as_str()? {
+                                    "allow_once" => OptionKind::AllowOnce,
+                                    "allow_always" => OptionKind::AllowAlways,
+                                    "reject_once" => OptionKind::RejectOnce,
+                                    "reject_always" => OptionKind::RejectAlways,
+                                    _ => return None,
+                                };
+                                Some((id, kind))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let question = Question {
+                    id: id.clone(),
+                    options,
+                };
+                let title = text_of(call.get("title"));
+                self.keep_kind(&text_of(call.get("toolCallId")), call);
+                let ask = Ask {
+                    kind: self
+                        .kinds
+                        .get(&text_of(call.get("toolCallId")))
+                        .cloned()
+                        .unwrap_or_default(),
+                    tool: if title.trim().is_empty() {
+                        "a tool".to_string()
+                    } else {
+                        title.trim().chars().take(200).collect()
+                    },
+                    input: call.get("rawInput").cloned().unwrap_or(Value::Null),
+                };
+                self.pending.push(id.clone());
+                Reading {
+                    events: vec![Event::Asked(question, ask)],
+                    replies: Vec::new(),
+                }
+            }
+            // A request the chat doesn't serve: the file system and the
+            // terminal it said it hasn't, and what a newer agent asks.
+            (Some(_), Some(id)) => Reading {
+                events: Vec::new(),
+                replies: vec![
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": NO_SUCH_METHOD, "message": "This client doesn't offer this." },
+                    })
+                    .to_string(),
+                ],
+            },
+            _ => Reading::default(),
+        }
+    }
+
+    /// The lines that set the session's option `id` to `value`: it is set
+    /// with the others while the session is being settled.
+    pub fn set_option(&mut self, id: &str, value: &str) -> Vec<String> {
+        if !self.settled {
+            self.to_set.push_back((id.to_string(), value.to_string()));
+            return Vec::new();
+        }
+        self.option_lines(id, value)
+    }
+
+    fn option_lines(&mut self, id: &str, value: &str) -> Vec<String> {
+        let Some(session) = self.session.clone() else {
+            return Vec::new();
+        };
+        if id == SESSION_MODEL {
+            return vec![self.request(
+                Asked::SetModel(value.to_string()),
+                "session/set_model",
+                json!({ "sessionId": session, "modelId": value }),
+            )];
+        }
+        vec![self.request(
+            Asked::SetOption,
+            "session/set_config_option",
+            json!({ "sessionId": session, "configId": id, "value": value }),
+        )]
+    }
+
+    /// The lines that give the agent the user's answer to `question`.
+    pub fn answer(&mut self, question: &Question, answer: Answer) -> Vec<String> {
+        // Asked of a turn that was stopped since: answered then.
+        let Some(at) = self.pending.iter().position(|id| *id == question.id) else {
+            return Vec::new();
+        };
+        self.pending.remove(at);
+        let wanted: &[OptionKind] = match answer {
+            Answer::Allow => &[OptionKind::AllowOnce, OptionKind::AllowAlways],
+            Answer::AlwaysAllow => &[OptionKind::AllowAlways, OptionKind::AllowOnce],
+            Answer::Deny => &[OptionKind::RejectOnce, OptionKind::RejectAlways],
+        };
+        match wanted.iter().find_map(|wanted| question.option(*wanted)) {
+            Some(option) => vec![selected(&question.id, option)],
+            // Nothing to deny with: the question is withdrawn.
+            None => vec![
+                json!({ "jsonrpc": "2.0", "id": question.id, "result": { "outcome": { "outcome": "cancelled" } } })
+                    .to_string(),
+            ],
+        }
+    }
+}
+
+/// The sign-ins in `value`, the agent's `authMethods`, that run in a
+/// terminal: the agent's own program, with their arguments.
+fn logins_of(value: Option<&Value>) -> Vec<Login> {
+    value
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|method| method.get("type").and_then(Value::as_str) == Some("terminal"))
+        .filter_map(|method| {
+            Some(Login {
+                id: method.get("id")?.as_str()?.to_string(),
+                name: text_of(method.get("name")),
+                arguments: method
+                    .get("args")
+                    .and_then(Value::as_array)
+                    .map(|args| {
+                        args.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            })
+        })
+        .collect()
+}
+
+/// The options `session/new` answered with: its config options, and its
+/// models when it lists them the older way, as one more.
+fn session_options(result: &Value) -> Option<Vec<ConfigOption>> {
+    let mut options = options_of(result.get("configOptions")).unwrap_or_default();
+    let has_models = options
+        .iter()
+        .any(|option| option.category.as_deref() == Some("model"));
+    if !has_models
+        && let Some(models) = result.get("models")
+        && let Some(available) = models.get("availableModels").and_then(Value::as_array)
+    {
+        let choices: Vec<(String, String)> = available
+            .iter()
+            .filter_map(|model| {
+                let id = model.get("modelId")?.as_str()?.to_string();
+                let name = model
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|name| !name.is_empty())
+                    .map_or_else(|| id.clone(), str::to_string);
+                Some((id, name))
+            })
+            .collect();
+        if !choices.is_empty() {
+            options.push(ConfigOption {
+                id: SESSION_MODEL.to_string(),
+                name: "Model".to_string(),
+                category: Some("model".to_string()),
+                current: text_of(models.get("currentModelId")),
+                choices,
+            });
+        }
+    }
+    (!options.is_empty() || result.get("configOptions").is_some()).then_some(options)
+}
+
+/// The session's options in `value`, as the protocol lists them: each a
+/// select of values, flat or in groups. `None` when the agent gave none.
+fn options_of(value: Option<&Value>) -> Option<Vec<ConfigOption>> {
+    let options = value?.as_array()?;
+    Some(
+        options
+            .iter()
+            .filter_map(|option| {
+                if option.get("type").and_then(Value::as_str) != Some("select") {
+                    return None;
+                }
+                let mut choices = Vec::new();
+                for choice in option.get("options")?.as_array()? {
+                    match choice.get("options").and_then(Value::as_array) {
+                        // A group: its values, by their own names.
+                        Some(grouped) => choices.extend(grouped.iter().filter_map(choice_of)),
+                        None => choices.extend(choice_of(choice)),
+                    }
+                }
+                Some(ConfigOption {
+                    id: option.get("id")?.as_str()?.to_string(),
+                    name: text_of(option.get("name")),
+                    category: option
+                        .get("category")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    current: text_of(option.get("currentValue")),
+                    choices,
+                })
+            })
+            .collect(),
+    )
+}
+
+fn choice_of(choice: &Value) -> Option<(String, String)> {
+    let value = choice.get("value")?.as_str()?.to_string();
+    let name = choice
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+        .map_or_else(|| value.clone(), str::to_string);
+    Some((value, name))
+}
+
+/// The answer to the request `id` that picks the option `option`.
+fn selected(id: &Value, option: &str) -> String {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": { "outcome": { "outcome": "selected", "optionId": option } },
+    })
+    .to_string()
+}
+
+fn text_of(value: Option<&Value>) -> String {
+    value
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// The name a tool call is shown by: the title the agent gave, or its name.
+fn tool_name(call: &Value) -> String {
+    let title = text_of(call.get("title"));
+    let name = if title.trim().is_empty() {
+        text_of(call.get("name"))
+    } else {
+        title
+    };
+    name.trim().to_string()
+}
+
+/// The end of a tool's call, when `update` says it ended: done or failed,
+/// with the text of what it gave.
+fn tool_ended(id: &str, update: &Value) -> Option<Said> {
+    let failed = match update.get("status").and_then(Value::as_str)? {
+        "completed" => false,
+        "failed" => true,
+        _ => return None,
+    };
+    let mut text: Vec<String> = update
+        .get("content")
+        .and_then(Value::as_array)
+        .map(|content| {
+            content
+                .iter()
+                .filter_map(|item| match item.get("type")?.as_str()? {
+                    "content" => {
+                        let block = item.get("content")?;
+                        match block.get("type")?.as_str()? {
+                            "text" => block.get("text")?.as_str().map(str::to_string),
+                            "image" => Some("[a picture]".to_string()),
+                            _ => None,
+                        }
+                    }
+                    "diff" => item
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .map(|path| format!("Changed {path}")),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if text.is_empty()
+        && let Some(output) = update.get("rawOutput").filter(|output| !output.is_null())
+    {
+        text.push(match output.as_str() {
+            Some(output) => output.to_string(),
+            None => output.to_string(),
+        });
+    }
+    Some(Said::ToolAnswered {
+        id: id.to_string(),
+        failed,
+        text: text.join("\n"),
+    })
+}
