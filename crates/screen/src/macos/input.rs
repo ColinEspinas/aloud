@@ -4,7 +4,7 @@
 
 use super::{elements::allowed, frames, hands::OURS, on_main, place, pointer};
 use crate::{
-    Borrowed,
+    Borrowed, dragging,
     machine::{Button, Chord, Done, Key, Modifier, Point, Trouble},
 };
 use objc2_app_kit::{NSApplication, NSWindow};
@@ -82,10 +82,24 @@ fn go(source: &CGEventSource, at: Point) -> Done {
 
 /// The user's pointer back where it was, unless they moved it since.
 fn back(source: &CGEventSource, before: Point, left_at: Point) {
+    // Over the names of the menus, it would open another than the one just
+    // opened.
+    if is_menu_bar(before) && is_menu_bar(left_at) {
+        return;
+    }
     let now = pointer();
     if (now.x - left_at.x).abs() <= 2 && (now.y - left_at.y).abs() <= 2 {
         let _ = go(source, before);
     }
+}
+
+/// Whether `at` is where macOS has the names of the menus.
+fn is_menu_bar(at: Point) -> bool {
+    /// With a notch, it is taller.
+    const TALL: i32 = 40;
+    super::capture::displays()
+        .iter()
+        .any(|screen| screen.area.has(at) && at.y < screen.area.y + TALL)
 }
 
 /// Whether one of the application's own windows would take a press at `at`.
@@ -189,9 +203,6 @@ pub fn hover(at: Point) -> Done {
     go(&source, at)
 }
 
-/// Drags as a hand does: what is dragged is lifted by a first small move,
-/// goes there by small steps, and is held a while over where it is dropped,
-/// for what is there to make room.
 pub fn drag(from: Point, to: Point) -> Done {
     let _borrowed = borrowed(from)?;
     let source = source()?;
@@ -200,30 +211,14 @@ pub fn drag(from: Point, to: Point) -> Done {
     go(&source, from)?;
     sleep(ARRIVED);
     mouse(&source, CGEventType::LeftMouseDown, from, CGMouseButton::Left, 1, none)?;
-    sleep(Duration::from_millis(120));
-    let far = f64::from(to.x - from.x).hypot(f64::from(to.y - from.y));
-    let steps = ((far / 12.) as i32).clamp(24, 90);
+    sleep(dragging::TAKES);
     let mut dragged = Ok(());
-    let along = (1..=steps)
-        .map(|step| {
-            // Slower at both ends.
-            let part = f64::from(step) / f64::from(steps);
-            let part = part * part * (3. - 2. * part);
-            let share = |from: i32, to: i32| from + (f64::from(to - from) * part).round() as i32;
-            Point {
-                x: share(from.x, to.x),
-                y: share(from.y, to.y),
-            }
-        })
-        // Over the place itself, it moves a little: some only look at where
-        // it is as it moves.
-        .chain([1, 0, -1, 0].map(|off| Point { x: to.x, y: to.y + off }));
-    for at in along {
+    for (at, stays) in dragging::path(from, to) {
         let kind = CGEventType::LeftMouseDragged;
         dragged = dragged.and(mouse(&source, kind, at, CGMouseButton::Left, 1, none));
-        sleep(Duration::from_millis(10));
+        sleep(stays);
     }
-    sleep(Duration::from_millis(280));
+    sleep(dragging::STAYS);
     // Whatever happened, the button is let go of.
     let left = mouse(&source, CGEventType::LeftMouseUp, to, CGMouseButton::Left, 1, none);
     sleep(PRESSED);

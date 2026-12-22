@@ -10,6 +10,7 @@
 //!   step is of a round, and those of a round that was stopped are let go.
 
 use crate::{
+    dragging,
     machine::{Area, Button, Chord, Done, Element, Handling, Key, Machine, Modifier, Point, Trouble},
     marks::{Color, Mark, Shape},
     picture::Sharpness,
@@ -547,8 +548,9 @@ impl Working {
                 }
                 self.go(from.middle(), round)?;
                 self.tell(Happened::Pressed);
-                self.tell(Happened::Pointer(to.middle(), Duration::from_millis(300)));
-                self.machine.drag(from.middle(), to.middle())?;
+                let (from, to) = (from.middle(), to.middle());
+                self.tell(Happened::Pointer(to, dragging::lasts(from, to)));
+                self.machine.drag(from, to)?;
             }
             Step::Scroll { at, way, by } => {
                 let at = match at {

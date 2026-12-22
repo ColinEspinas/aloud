@@ -13,6 +13,9 @@ fn main() {
 
 #[cfg(target_os = "macos")]
 fn main() {
+    if log::set_logger(&trial::Log).is_ok() {
+        log::set_max_level(log::LevelFilter::Debug);
+    }
     let done = std::thread::spawn(|| {
         // Some things are asked on the first thread, which is served below.
         std::thread::sleep(std::time::Duration::from_millis(200));
@@ -36,6 +39,18 @@ mod trial {
         thread::sleep,
         time::{Duration, Instant},
     };
+
+    pub struct Log;
+
+    impl log::Log for Log {
+        fn enabled(&self, _: &log::Metadata) -> bool {
+            true
+        }
+        fn log(&self, record: &log::Record) {
+            println!("         {}", record.args());
+        }
+        fn flush(&self) {}
+    }
 
     struct Trial {
         computer: std::sync::Arc<dyn Machine>,
@@ -153,6 +168,9 @@ mod trial {
         for frame in computer.frames() {
             println!("       {frame:?}");
         }
+        let middle = trial.whole().middle();
+        let hovered = computer.hover(middle);
+        trial.says("move the pointer", computer.pointer() == middle, format!("{hovered:?}"));
         trial.picture("before");
         text_edit(&mut trial);
         windows(&mut trial);
@@ -239,8 +257,10 @@ mod trial {
             at.as_ref().is_some_and(|at| at.role == "field"),
             format!("{at:?}"),
         );
+        // A word that is chosen would be moved.
+        trial.key(chord(&[], Key::Right));
         let dragged = computer.drag(
-            Point { x: field.area.x + 8, y: word.y },
+            Point { x: field.area.x + 4, y: word.y },
             Point { x: field.area.x + 120, y: word.y },
         );
         moment(300);
@@ -334,17 +354,75 @@ mod trial {
         }
     }
 
+    /// A page with a list whose tabs go in a group that opens when one is held
+    /// over it.
+    const PAGE: &str = r#"<!doctype html><meta charset="utf-8"><title>Trial</title>
+<style>body{font:16px system-ui;margin:24px}[draggable]{padding:6px 10px;margin:3px;background:#eee;width:180px}
+#group{padding:14px;margin:12px 3px;background:#dde;width:260px}</style>
+<a href="https://example.com/">A link</a> <button onclick="say('it was pressed')">Press me</button>
+<input aria-label="Name"> <select aria-label="Fruit"><option>Apple<option>Pear</select>
+<div id="group" role="button" aria-label="Group">Group</div>
+<div id="tabs"></div><p id="said">nothing yet</p><div style="height:2000px"></div><script>
+const say=(t)=>document.getElementById("said").textContent=t, group=document.getElementById("group");
+let held="", since=0, overs=0;
+for(let i=1;i<7;i++){const t=document.createElement("div");t.draggable=true;t.setAttribute("role","button");
+t.textContent="Tab "+i;t.ondragstart=(e)=>{held="Tab "+i;e.dataTransfer.setData("text/plain",held)};
+document.getElementById("tabs").append(t)}
+group.ondragenter=()=>{since=performance.now();overs=0};
+group.ondragover=(e)=>{overs++;if(performance.now()-since>250)e.preventDefault()};
+group.ondrop=(e)=>{e.preventDefault();say(held+" is in the group, held "+Math.round(performance.now()-since)+" ms")};
+</script>"#;
+
     fn browser(trial: &mut Trial) {
         let computer = trial.computer.clone();
-        let opened = computer.open("https://example.com");
-        trial.says("open an address", opened.is_ok(), format!("{opened:?}"));
-        let link = soon(25, || {
+        let page = trial.folder.join("page.html");
+        let _ = std::fs::write(&page, PAGE);
+        let page = page.canonicalize().unwrap_or(page);
+        let opened = computer.open(&page.to_string_lossy());
+        trial.says("open a file", opened.is_ok(), format!("{opened:?}"));
+        let find = |role: &str, name: &str| {
             let front = computer.frames().into_iter().find(|frame| !frame.minimised)?;
-            let elements = computer.elements(front.id, trial.whole());
-            elements.into_iter().find(|one| one.role == "link")
-        });
+            let all = computer.elements(front.id, front.area);
+            all.into_iter().find(|one| one.role == role && one.name == name)
+        };
+        let read = || {
+            let front = computer.frames().into_iter().find(|frame| !frame.minimised);
+            front.map(|front| computer.text(front.id)).unwrap_or_default()
+        };
+        let link = soon(25, || find("link", "A link"));
         trial.says("a link in a page", link.is_some(), format!("{link:?}"));
-        trial.picture("browser");
+        trial.picture("page");
+        let button = find("button", "Press me");
+        if let Some(button) = &button {
+            let _ = computer.press(button.area.middle(), Button::Left, 1, &[]);
+            moment(400);
+        }
+        let said = read();
+        trial.says("press in a page", said.contains("it was pressed"), format!("{button:?}, {said:?}"));
+        if let Some(field) = find("field", "Name") {
+            let _ = computer.press(field.area.middle(), Button::Left, 1, &[]);
+            moment(200);
+            let _ = computer.write("Zoé");
+            moment(400);
+        }
+        let field = find("field", "Name");
+        trial.says(
+            "write in a page",
+            field.as_ref().is_some_and(|field| field.value.contains("Zoé")),
+            format!("{field:?}"),
+        );
+        let (tab, group) = (find("button", "Tab 5"), find("button", "Group"));
+        if let (Some(tab), Some(group)) = (&tab, &group) {
+            let dragged = computer.drag(tab.area.middle(), group.area.middle());
+            moment(500);
+            let said = read();
+            trial.says("drag a tab in a group", said.contains("Tab 5 is in"), format!("{dragged:?}, {said:?}"));
+        } else {
+            trial.says("drag a tab in a group", false, format!("{tab:?}, {group:?}"));
+        }
+        trial.picture("dragged");
+        let at = tab.and_then(|tab| computer.element_at(tab.area.middle()));
+        trial.says("what is at a place in a page", at.is_some(), format!("{at:?}"));
     }
 
     /// The presses made for the agent aren't the user's, and others are.

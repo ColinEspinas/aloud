@@ -198,6 +198,21 @@ impl Node {
         (told == AXError::Success).then_some(process)
     }
 
+    /// The part of it at `at`.
+    fn there(&self, at: Point) -> Option<Node> {
+        let mut found: *const AXUIElement = std::ptr::null();
+        // SAFETY: what is written is this program's to give back.
+        unsafe {
+            let told =
+                self.0.copy_element_at_position(at.x as f32, at.y as f32, NonNull::from(&mut found));
+            let found = NonNull::new(found.cast_mut()).map(|found| CFRetained::from_raw(found));
+            if told != AXError::Success {
+                log::debug!("screen: what is at {at:?} isn't told: {told:?}");
+            }
+            found.map(Node)
+        }
+    }
+
     fn put(&self, name: &str, value: &CFType) -> bool {
         // SAFETY: a value of the wrong kind is refused by the application.
         let told = unsafe { self.0.set_attribute_value(&CFString::from_str(name), value) };
@@ -285,7 +300,23 @@ fn role(role: &str, subrole: &str) -> Option<&'static str> {
 }
 
 fn tidy(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+    seen(text).split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// `text` without the marks that only say which way it is written.
+fn seen(text: &str) -> String {
+    text.replace(['\u{200e}', '\u{200f}', '\u{2068}', '\u{2069}', '\u{fffc}'], "")
+}
+
+/// What the buttons of a window's own frame are called: macOS only draws
+/// them.
+fn of_the_frame(subrole: &str) -> &'static str {
+    match subrole {
+        "AXCloseButton" => "Close",
+        "AXMinimizeButton" => "Minimize",
+        "AXZoomButton" | "AXFullScreenButton" => "Full screen",
+        _ => "",
+    }
 }
 
 /// The first of `names` that says something.
@@ -320,6 +351,7 @@ fn element(role: &'static str, told: &Told, area: Area) -> Element {
     Element {
         role,
         name: first([
+            of_the_frame(&told.words("AXSubrole")).to_string(),
             told.words("AXTitle"),
             told.words("AXDescription"),
             told.words("AXPlaceholderValue"),
@@ -496,6 +528,7 @@ fn gather(node: &Node, lines: &mut Vec<String>, long: &mut usize, until: Instant
             } else {
                 text
             };
+            let text = seen(&text);
             if !text.trim().is_empty() {
                 *long += text.len();
                 lines.push(text);
@@ -564,16 +597,14 @@ pub fn at(at: Point) -> Option<Element> {
     if !access::has(Need::Acting) {
         return None;
     }
-    // Asked of the application under it: the screen itself would tell of the
-    // application's own drawings, which are over all.
-    let process = frames::under(at).map(|seen| seen.process).or_else(frames::front_process)?;
-    let app = Node::app(process);
-    let mut found: *const AXUIElement = std::ptr::null();
-    // SAFETY: what is written is this program's to give back.
-    let node = unsafe {
-        let _ = app.0.copy_element_at_position(at.x as f32, at.y as f32, NonNull::from(&mut found));
-        Node(CFRetained::from_raw(NonNull::new(found.cast_mut())?))
-    };
+    // The screen itself may tell of the application's own drawings, which are
+    // over all: the application under them is asked then.
+    // SAFETY: it only gives what stands for the screen.
+    let screen = Node(unsafe { AXUIElement::new_system_wide() });
+    let node = screen.there(at).filter(|node| !node.process().is_some_and(is_ours)).or_else(|| {
+        let process = frames::under(at).map(|seen| seen.process).or_else(frames::front_process)?;
+        Node::app(process).there(at)
+    })?;
     whole(node, 5)
 }
 

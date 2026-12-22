@@ -112,17 +112,28 @@ pub fn ours() -> Vec<Area> {
     all.into_iter().map(|seen| seen.area).collect()
 }
 
-/// The window of this number, wherever it is.
+/// The window of this number, wherever it is: one in the Dock is only told
+/// of among them all.
 pub fn known(id: isize) -> Option<Seen> {
     let id = u32::try_from(id).ok()?;
-    list(CGWindowListOption::OptionIncludingWindow, id)
+    let there = list(CGWindowListOption::OptionIncludingWindow, id);
+    there
         .into_iter()
         .find(|seen| seen.id == id)
+        .or_else(|| list(CGWindowListOption::OptionAll, 0).into_iter().find(|seen| seen.id == id))
 }
 
-/// The one a press at `at` would reach.
+/// The one a press at `at` would reach. The Dock and the like have windows
+/// over the whole screen that let the presses through.
 pub fn under(at: Point) -> Option<Seen> {
-    every().into_iter().find(|seen| seen.area.has(at))
+    let screens = super::capture::displays();
+    every().into_iter().find(|seen| {
+        seen.area.has(at)
+            && (seen.layer == 0
+                || !screens.iter().any(|screen| {
+                    seen.area.width >= screen.area.width && seen.area.height >= screen.area.height
+                }))
+    })
 }
 
 /// The application whose menus are at the top of the screen.

@@ -8,7 +8,7 @@ use super::{
     pointer,
 };
 use crate::{
-    Borrowed,
+    Borrowed, dragging,
     machine::{Button, Chord, Done, Key, Modifier, Point, Trouble},
 };
 use std::{
@@ -190,21 +190,16 @@ pub fn drag(from: Point, to: Point) -> Done {
     go(from)?;
     sleep(ARRIVED);
     give(&[mouse(down, 0, 0, 0)])?;
-    sleep(Duration::from_millis(60));
-    let steps = 20;
+    sleep(dragging::TAKES);
     let mut dragged = Ok(());
-    for step in 1..=steps {
-        let share = |from: i32, to: i32| from + (to - from) * step / steps;
-        dragged = go(Point {
-            x: share(from.x, to.x),
-            y: share(from.y, to.y),
-        });
+    for (at, stays) in dragging::path(from, to) {
+        dragged = go(at);
         if dragged.is_err() {
             break;
         }
-        sleep(Duration::from_millis(12));
+        sleep(stays);
     }
-    sleep(Duration::from_millis(80));
+    sleep(dragging::STAYS);
     // Whatever happened, the button is let go of.
     let left = give(&[mouse(up, 0, 0, 0)]);
     sleep(PRESSED);

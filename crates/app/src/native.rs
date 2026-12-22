@@ -19,6 +19,19 @@ mod system;
 use screen::machine::Area;
 pub use system::{Native, pointer, pressing, screens};
 
+/// The system it runs on, and its version when it says it.
+pub fn system() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        let told = objc2_foundation::NSProcessInfo::processInfo().operatingSystemVersionString();
+        format!("macOS, {told}")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        std::env::consts::OS.into()
+    }
+}
+
 /// A key looked at while something written is shown, and only then. It isn't
 /// taken from the program the user is in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -81,6 +81,7 @@ jobs:
       # is whether macOS does what it is asked.
       - name: Try it on this Mac
         continue-on-error: true
+        timeout-minutes: 6
         run: sh scripts/try-macos.sh
       - uses: actions/upload-artifact@v4
         if: always()

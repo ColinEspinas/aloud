@@ -26,11 +26,19 @@ mod shortcut;
 mod words;
 
 use home::{Home, Start};
-use std::{fs, io::Write as _, path::PathBuf, process::ExitCode, sync::OnceLock};
+use std::{
+    fs,
+    io::Write as _,
+    path::{Path, PathBuf},
+    process::ExitCode,
+    sync::{LazyLock, OnceLock},
+    time::Instant,
+};
 
 /// Where the log is kept, for a user to say what went wrong: outside
 /// development, there is no terminal.
 static KEPT: OnceLock<fs::File> = OnceLock::new();
+static STARTED: LazyLock<Instant> = LazyLock::new(Instant::now);
 
 struct Log;
 
@@ -41,7 +49,8 @@ impl log::Log for Log {
 
     fn log(&self, record: &log::Record) {
         if self.enabled(record.metadata()) {
-            let line = format!("{:5} {}\n", record.level(), record.args());
+            let since = STARTED.elapsed().as_secs_f32();
+            let line = format!("{since:9.3} {:5} {}\n", record.level(), record.args());
             // With no terminal, there is nowhere to write to.
             let _ = std::io::stderr().write_all(line.as_bytes());
             if let Some(mut kept) = KEPT.get() {
@@ -56,8 +65,9 @@ impl log::Log for Log {
 fn main() -> ExitCode {
     let level = match std::env::var("ALOUD_LOG").as_deref() {
         Ok("debug") => log::LevelFilter::Debug,
-        Ok("info") => log::LevelFilter::Info,
-        _ => log::LevelFilter::Warn,
+        Ok("warn") => log::LevelFilter::Warn,
+        // Nothing of what the user says, writes or sees is told at this one.
+        _ => log::LevelFilter::Info,
     };
     if log::set_logger(&Log).is_ok() {
         log::set_max_level(level);
@@ -97,9 +107,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    if let Ok(log) = fs::File::create(folder.join("log.txt")) {
-        let _ = KEPT.set(log);
-    }
+    keep_log(&folder);
     let start = Start {
         folder,
         trying,
@@ -133,6 +141,40 @@ fn main() -> ExitCode {
         }
     });
     ExitCode::SUCCESS
+}
+
+/// Keeps the log in `folder`, and the one of the time before beside it: it
+/// says why the application ended, once the user started it again.
+fn keep_log(folder: &Path) {
+    let file = folder.join("log.txt");
+    let _ = fs::rename(&file, folder.join("log-before.txt"));
+    if let Ok(log) = fs::File::create(&file) {
+        let _ = KEPT.set(log);
+    }
+    let told = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        let place = panic.location().map(ToString::to_string).unwrap_or_default();
+        let why = panic.payload();
+        let why = why
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| why.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("it didn't say why");
+        log::error!("it failed at {place}: {why}");
+        told(panic);
+    }));
+    log::info!(
+        "{} {} on {}, {}",
+        words::NAME,
+        env!("CARGO_PKG_VERSION"),
+        native::system(),
+        std::env::consts::ARCH
+    );
+    if screen::access::ASKED {
+        for need in screen::access::Need::ALL {
+            log::info!("permissions: {need:?}, {}", screen::access::has(need));
+        }
+    }
 }
 
 /// What follows `name` among the arguments.
