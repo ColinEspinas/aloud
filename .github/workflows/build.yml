@@ -32,9 +32,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
-      # The cache keeps that its build script has run, not what it downloaded.
+      # The cache keeps that its build script has run and an empty folder, not
+      # what it downloaded there.
       - name: Download the speech library again
-        run: cargo clean --release -p sherpa-onnx-sys
+        shell: bash
+        run: |
+          rm -rf target/sherpa-onnx-prebuilt
+          cargo clean --release -p sherpa-onnx-sys
       - name: Build
         run: cargo build --release --workspace
       - name: Test
@@ -58,7 +62,10 @@ jobs:
         with:
           cache-on-failure: true
       - name: Download the speech library again
-        run: cargo clean --release -p sherpa-onnx-sys
+        shell: bash
+        run: |
+          rm -rf target/sherpa-onnx-prebuilt
+          cargo clean --release -p sherpa-onnx-sys
       - name: Build
         run: cargo build --release --workspace
       - name: Test
@@ -91,7 +98,10 @@ jobs:
         with:
           cache-on-failure: true
       - name: Download the speech library again
-        run: cargo clean --release -p sherpa-onnx-sys
+        shell: bash
+        run: |
+          rm -rf target/sherpa-onnx-prebuilt
+          cargo clean --release -p sherpa-onnx-sys
       - name: Build
         run: cargo build --release --workspace
       - name: Test
