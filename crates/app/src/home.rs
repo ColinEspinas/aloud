@@ -1,7 +1,7 @@
 //! What the windows share: the conversation, the settings, and where they
 //! are kept.
 
-use crate::{secret::Secret, shortcut::Shortcut};
+use crate::{ball::Ball, secret::Secret, shortcut::Shortcut};
 use conversation::{
     Command, Engine, Settings,
     engine::{Places, Shown},
@@ -10,7 +10,11 @@ use fndn::{Mode, Theme};
 use futures::{StreamExt as _, channel::mpsc::unbounded};
 use gpui::{App, AppContext as _, Context, Entity};
 use speech::Language;
-use std::path::PathBuf;
+use std::{
+    cell::RefCell,
+    path::{Path, PathBuf},
+    rc::Rc,
+};
 
 /// How the application is started.
 #[derive(Clone, Debug)]
@@ -26,6 +30,8 @@ pub struct Start {
 
 pub struct Home {
     engine: Option<Engine>,
+    /// The ball, which the windows draw between them.
+    pub ball: Rc<RefCell<Ball>>,
     pub shown: Shown,
     pub settings: Settings,
     pub key: String,
@@ -43,17 +49,39 @@ pub struct Home {
     listened: bool,
 }
 
+/// The settings kept in `folder`, or those of a first start.
+pub fn settings(folder: &Path) -> Settings {
+    let file = folder.join(SETTINGS);
+    let first = !file.exists();
+    let mut settings = Settings::read(&file);
+    if first && sys_locale::get_locale().is_some_and(|locale| locale.starts_with("fr")) {
+        settings.manner.language = Language::French;
+    }
+    settings
+}
+
+pub fn apply_theme(settings: &Settings, cx: &mut App) {
+    let mode = match settings.theme.as_str() {
+        "light" => Mode::Light,
+        "dark" => Mode::Dark,
+        _ => Mode::from(cx.window_appearance()),
+    };
+    Theme::set_mode(mode, cx);
+    cx.refresh_windows();
+}
+
+const SETTINGS: &str = "settings.json";
+
 /// What a second copy leaves in the folder for the first one to show itself.
 pub const DOOR: &str = "show";
 
 impl Home {
-    pub fn open(start: &Start, cx: &mut App) -> anyhow::Result<Entity<Self>> {
-        let file = start.folder.join("settings.json");
-        let first = !file.exists();
-        let mut settings = Settings::read(&file);
-        if first && sys_locale::get_locale().is_some_and(|locale| locale.starts_with("fr")) {
-            settings.manner.language = Language::French;
-        }
+    pub fn open(
+        start: &Start,
+        settings: Settings,
+        cx: &mut App,
+    ) -> anyhow::Result<Entity<Self>> {
+        let file = start.folder.join(SETTINGS);
         let secret = Secret {
             kept: !start.trying,
         };
@@ -131,6 +159,7 @@ impl Home {
     ) -> Self {
         Self {
             engine,
+            ball: Rc::new(RefCell::new(Ball::new(settings.orb))),
             shown: Shown::default(),
             settings,
             key,
@@ -161,6 +190,11 @@ impl Home {
 
     pub fn language(&self) -> Language {
         self.settings.manner.language
+    }
+
+    /// Where everything is kept.
+    pub fn folder(&self) -> PathBuf {
+        self.file.parent().map(Path::to_path_buf).unwrap_or_default()
     }
 
     pub fn tell(&self, command: Command) {
@@ -195,7 +229,7 @@ impl Home {
     }
 
     /// The user wants the pill again, as it was.
-    fn come_back(&mut self, cx: &mut Context<Self>) {
+    pub fn come_back(&mut self, cx: &mut Context<Self>) {
         if self.listened {
             self.tell(Command::Mute(false));
         }
@@ -227,6 +261,7 @@ impl Home {
         if before.theme != self.settings.theme {
             self.apply_theme(cx);
         }
+        self.ball.borrow_mut().orb.is_made_of(self.settings.orb);
         self.tell(Command::Settings(Box::new(self.settings.clone())));
         cx.notify();
     }
@@ -247,12 +282,6 @@ impl Home {
     }
 
     pub fn apply_theme(&self, cx: &mut App) {
-        let mode = match self.settings.theme.as_str() {
-            "light" => Mode::Light,
-            "dark" => Mode::Dark,
-            _ => Mode::from(cx.window_appearance()),
-        };
-        Theme::set_mode(mode, cx);
-        cx.refresh_windows();
+        apply_theme(&self.settings, cx);
     }
 }

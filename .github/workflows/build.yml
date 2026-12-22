@@ -77,6 +77,17 @@ jobs:
           name: Aloud-macos-arm64
           path: dist/Aloud-macos-arm64.dmg
           if-no-files-found: error
+      # On the screen of the machine that builds it: what the tests can't say
+      # is whether macOS does what it is asked.
+      - name: Try it on this Mac
+        continue-on-error: true
+        run: sh scripts/try-macos.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Trial-macos
+          path: trial
+          if-no-files-found: warn
 
   # Not a system the application is made for first: its failure stops
   # nothing.

@@ -86,7 +86,7 @@ pub fn open(home: Entity<Home>, cx: &mut App) {
         kind: WindowKind::PopUp,
         focus: false,
         // Shown once it is without a frame.
-        show: !cfg!(windows),
+        show: !cfg!(any(windows, target_os = "macos")),
         is_resizable: false,
         is_minimizable: false,
         window_background: WindowBackgroundAppearance::Transparent,

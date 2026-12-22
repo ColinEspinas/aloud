@@ -1,8 +1,8 @@
 //! The window of the settings.
 
-mod row;
+pub mod row;
 
-use crate::{home::Home, shortcut, words};
+use crate::{home::Home, permissions, shortcut, words};
 use agents::AgentKind;
 use conversation::{
     Command, Settings,
@@ -63,6 +63,7 @@ pub fn open(home: &Entity<Home>, cx: &mut App) {
             .update(cx, |_, window, _| window.activate_window())
             .is_ok()
     {
+        cx.activate(true);
         return;
     }
     let language = home.read(cx).language();
@@ -86,7 +87,12 @@ pub fn open(home: &Entity<Home>, cx: &mut App) {
         cx.new(|cx| Preferences::new(home, window, cx))
     });
     cx.spawn(async move |cx| match opening.await {
-        Ok(window) => cx.update(|cx| cx.set_global(Opened(window))),
+        // From the pill, which leaves the program the user is in the active
+        // one, it would come behind it on macOS.
+        Ok(window) => cx.update(|cx| {
+            cx.set_global(Opened(window));
+            cx.activate(true);
+        }),
         Err(error) => log::warn!("settings: their window couldn't be opened: {error}"),
     })
     .detach();
@@ -660,6 +666,7 @@ impl Preferences {
         let home = self.home.read(cx);
         let l = home.language();
         let settings = home.settings.clone();
+        let folder = home.folder();
         let acts = self.switch("acts", settings.acts, cx, |settings, on| settings.acts = on);
         let asks = self.segments(
             "asks",
@@ -720,6 +727,19 @@ impl Preferences {
                     "La vitesse de son pointeur. Posé est plus facile à suivre.",
                 ),
                 pace,
+            ));
+        }
+        if screen::access::ASKED {
+            rows.push(SettingRow::new(
+                l.pick("Permissions of macOS", "Autorisations de macOS"),
+                l.pick(
+                    "The microphone, the screen, and acting in the other applications.",
+                    "Le microphone, l'écran, et agir dans les autres applications.",
+                ),
+                Button::new("permissions")
+                    .label(l.pick("Look at them", "Les voir"))
+                    .size(ButtonSize::Md)
+                    .on_click(move |_, _, cx| permissions::open(folder.clone(), l, true, cx)),
             ));
         }
         card(l.pick("On your screen", "Sur votre écran"), rows)

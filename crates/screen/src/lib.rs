@@ -13,6 +13,7 @@
 //!   first, and what can't be undone waits for their yes ([`risk`]), unless
 //!   it is what they asked for ([`leave`]).
 
+pub mod access;
 pub mod doer;
 pub mod leave;
 pub mod machine;
@@ -21,6 +22,10 @@ pub mod picture;
 pub mod risk;
 pub mod script;
 pub mod view;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(any(windows, target_os = "macos"))]
+mod names;
 #[cfg(windows)]
 mod windows;
 
@@ -40,8 +45,10 @@ pub fn borrows_pointer() -> bool {
 }
 
 /// Borrows the user's pointer for as long as it is held.
+#[cfg(any(windows, target_os = "macos", test))]
 struct Borrowed;
 
+#[cfg(any(windows, target_os = "macos", test))]
 impl Borrowed {
     fn new() -> Self {
         BORROWED.store(true, Ordering::SeqCst);
@@ -49,6 +56,7 @@ impl Borrowed {
     }
 }
 
+#[cfg(any(windows, target_os = "macos", test))]
 impl Drop for Borrowed {
     fn drop(&mut self) {
         BORROWED.store(false, Ordering::SeqCst);
@@ -61,7 +69,11 @@ pub fn this_computer() -> Option<Arc<dyn machine::Machine>> {
     {
         Some(Arc::new(windows::Computer::new()))
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        Some(Arc::new(macos::Computer::new()))
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         None
     }

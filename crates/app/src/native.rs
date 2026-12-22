@@ -9,14 +9,26 @@
 #[cfg(windows)]
 #[path = "native/windows.rs"]
 mod system;
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+#[path = "native/macos.rs"]
+mod system;
+#[cfg(not(any(windows, target_os = "macos")))]
 #[path = "native/other.rs"]
 mod system;
 
 use screen::machine::Area;
 pub use system::{Native, pointer, pressing, screens};
 
-/// A screen, in its own pixels.
+/// A key looked at while something written is shown, and only then. It isn't
+/// taken from the program the user is in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Key {
+    Escape,
+    Down,
+}
+
+/// A screen, in its own pixels, or in its points on macOS, which counts
+/// everything so: there, its scale is one, and isn't how sharp it is.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Screen {
     pub whole: Area,

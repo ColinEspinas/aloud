@@ -5,8 +5,10 @@
 //! user's pointer goes through, except on the words it is on: they can be
 //! put away.
 
+mod answer;
 mod lines;
 
+use self::answer::Answer;
 use crate::{
     home::Home,
     native::{self, Native, Screen},
@@ -304,6 +306,8 @@ async fn sheet(home: &Entity<Home>, screen: Screen, cx: &mut AsyncApp) -> anyhow
 pub struct Overlay {
     home: Entity<Home>,
     screen: Screen,
+    /// What is answered in writing.
+    answer: Answer,
     going: Option<Going>,
     marks: Vec<(Mark, Instant)>,
     /// Where the words are, by the number of what they are about.
@@ -317,6 +321,7 @@ impl Overlay {
         Self {
             home,
             screen,
+            answer: Answer::new(screen),
             going: None,
             marks: Vec::new(),
             words: HashMap::new(),
@@ -373,7 +378,15 @@ impl Overlay {
             cx.notify();
         }
         self.going = going;
-        self.over.is_some()
+        let pointer = (!screen::borrows_pointer())
+            .then(native::pointer)
+            .flatten()
+            .map(|at| (at.x as f32, at.y as f32));
+        let wants = self.answer.look(self.home.read(cx), pointer, Instant::now());
+        if wants.changed {
+            cx.notify();
+        }
+        self.over.is_some() || wants.held
     }
 
     /// A place of the desktop, in the points of this window.
@@ -629,6 +642,7 @@ impl Render for Overlay {
             .iter()
             .map(|(mark, place)| self.note(mark, *place, window, cx))
             .collect();
+        let answer = self.answer.render(&self.home.clone(), now, window, cx);
         // The pointer is over the words.
         let above = painted.split_off(
             painted
@@ -642,6 +656,7 @@ impl Render for Overlay {
             .font_family(family)
             .child(paint(painted))
             .children(notes)
+            .children(answer)
             .child(paint(above))
     }
 }

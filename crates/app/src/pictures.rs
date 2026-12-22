@@ -111,10 +111,38 @@ async fn list(folder: &Path, cx: &mut AsyncApp) -> anyhow::Result<()> {
     write(&folder.join("list.png"), window, cx).await
 }
 
+/// What a Mac asks the user, at its first start and halfway.
+async fn permissions(folder: &Path, cx: &mut AsyncApp) -> anyhow::Result<()> {
+    use crate::permissions::{Known, Permissions};
+    let known = |allowed, asked| Known { allowed, asked };
+    for (name, language, mode, states) in [
+        ("first", Language::English, Mode::Light, [known(false, false); 3]),
+        (
+            "halfway",
+            Language::French,
+            Mode::Dark,
+            [known(true, true), known(false, true), known(false, false)],
+        ),
+        ("done", Language::English, Mode::Light, [known(true, true); 3]),
+    ] {
+        cx.update(|cx| fndn::Theme::set_mode(mode, cx));
+        let window = cx
+            .update(|cx| {
+                cx.open_window(options(560., 560.), |_, cx| {
+                    cx.new(|_| Permissions::still(PathBuf::new(), language, false, states))
+                })
+            })
+            .await?;
+        write(&folder.join(format!("permissions-{name}.png")), window, cx).await?;
+    }
+    Ok(())
+}
+
 async fn all(folder: &Path, cx: &mut AsyncApp) -> anyhow::Result<()> {
     std::fs::create_dir_all(folder)?;
     list(folder, cx).await?;
     over_the_screen(folder, cx).await?;
+    permissions(folder, cx).await?;
 
     for (name, language, mode, shown) in pills() {
         let mut settings = Settings::default();

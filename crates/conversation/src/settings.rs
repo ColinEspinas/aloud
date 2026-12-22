@@ -54,6 +54,21 @@ pub enum Reading {
     Nothing,
 }
 
+/// What the ball is made of.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Orb {
+    /// A drop of something bright, that ripples as it talks.
+    #[default]
+    Drop,
+    /// Sheets of light that turn on themselves.
+    Veil,
+    /// Soft gel, with cheeks and a small mouth.
+    Mochi,
+    /// Dust and light, with two stars for eyes.
+    Nebula,
+}
+
 /// Where along the top of the screen the pill stays.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -77,6 +92,11 @@ pub struct Settings {
     pub voice: Voice,
     pub manner: Manner,
     pub reading: Reading,
+    /// The answers are written on the screen instead of said.
+    pub writes: bool,
+    /// The keys that go from answers said to answers written and back, from
+    /// any program, or nothing.
+    pub writes_shortcut: String,
     /// How the user wants to be talked to, in their words.
     pub style: String,
     /// The silence that ends what the user says, in milliseconds.
@@ -98,6 +118,7 @@ pub struct Settings {
     pub shortcut: String,
     /// Where the pill is, along the top of the screen.
     pub place: Place,
+    pub orb: Orb,
     /// `light`, `dark`, or the system's.
     pub theme: String,
 }
@@ -119,6 +140,8 @@ impl Default for Settings {
             voice: Voice::default(),
             manner: Manner::default(),
             reading: Reading::default(),
+            writes: false,
+            writes_shortcut: "alt+shift+t".into(),
             style: String::new(),
             patience: 400,
             interruptible: true,
@@ -131,6 +154,7 @@ impl Default for Settings {
             starts_muted: false,
             shortcut: "ctrl+shift+space".into(),
             place: Place::default(),
+            orb: Orb::default(),
             theme: "system".into(),
         }
     }

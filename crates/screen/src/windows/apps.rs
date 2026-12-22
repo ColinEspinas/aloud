@@ -1,6 +1,9 @@
 //! Opening an application, an address or a file.
 
-use crate::machine::{Done, Trouble};
+use crate::{
+    machine::{Done, Trouble},
+    names::{far, unknown},
+};
 use std::path::Path;
 use windows::{
     Win32::{
@@ -59,37 +62,6 @@ fn apps() -> windows::core::Result<Vec<App>> {
     Ok(found)
 }
 
-fn plain(name: &str) -> String {
-    name.to_lowercase()
-        .split(|letter: char| !letter.is_alphanumeric())
-        .filter(|word| !word.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-/// How well `name` answers to `wanted`: the least is the best, and `None`
-/// is not at all.
-fn far(name: &str, wanted: &str) -> Option<usize> {
-    let (name, wanted) = (plain(name), plain(wanted));
-    if wanted.is_empty() {
-        return None;
-    }
-    let extra = name.len().saturating_sub(wanted.len());
-    if name == wanted {
-        Some(0)
-    } else if name.replace(' ', "") == wanted.replace(' ', "") {
-        Some(1)
-    } else if name.starts_with(&format!("{wanted} ")) || name.ends_with(&format!(" {wanted}")) {
-        Some(10 + extra)
-    } else if wanted.split(' ').all(|word| name.split(' ').any(|had| had == word)) {
-        Some(100 + extra)
-    } else if wanted.len() >= 3 && name.starts_with(&wanted) {
-        Some(200 + extra)
-    } else {
-        None
-    }
-}
-
 fn execute(what: &str) -> Done {
     // SAFETY: the texts live for the time of the call.
     let answer = unsafe {
@@ -143,22 +115,7 @@ fn opened(what: &str) -> Done<String> {
         execute(&format!("shell:AppsFolder\\{}", app.id))?;
         return Ok(app.name.clone());
     }
-    let word = plain(what);
-    let word = word.split(' ').next().unwrap_or_default();
-    let like: Vec<&str> = apps
-        .iter()
-        .filter(|app| !word.is_empty() && plain(&app.name).contains(word))
-        .map(|app| app.name.as_str())
-        .take(8)
-        .collect();
-    Err(Trouble(if like.is_empty() {
-        format!("No application here is called “{what}”.")
-    } else {
-        format!(
-            "No application here is called “{what}”. There is: {}.",
-            like.join(", ")
-        )
-    }))
+    Err(Trouble(unknown(what, apps.iter().map(|app| app.name.as_str()))))
 }
 
 #[cfg(test)]

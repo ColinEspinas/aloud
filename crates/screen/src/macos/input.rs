@@ -1,0 +1,510 @@
+//! The pointer and the keyboard, moved for the agent.
+//!
+//! The user's pointer is borrowed for the time of a press, and put back.
+
+use super::{elements::allowed, frames, hands::OURS, on_main, place, pointer};
+use crate::{
+    Borrowed,
+    machine::{Button, Chord, Done, Key, Modifier, Point, Trouble},
+};
+use objc2_app_kit::{NSApplication, NSWindow};
+use objc2_core_foundation::{CFData, CFRetained};
+use objc2_core_graphics::{
+    CGEvent, CGEventField, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventTapLocation,
+    CGEventType, CGMouseButton, CGScrollEventUnit, CGWarpMouseCursorPosition,
+};
+use objc2_foundation::NSPoint;
+use std::{
+    ffi::c_void,
+    thread::sleep,
+    time::{Duration, Instant},
+};
+
+/// How long a window is given to take in where the pointer is.
+const ARRIVED: Duration = Duration::from_millis(25);
+/// How long a button is held down, and let go of before the next press.
+const HELD: Duration = Duration::from_millis(12);
+/// How long the pointer stays after a press: some open their menu where it
+/// is once they have taken the press in.
+const PRESSED: Duration = Duration::from_millis(60);
+const PRESSED_RIGHT: Duration = Duration::from_millis(160);
+/// How long the application's own windows are given to let the pointer
+/// through.
+const LETS_THROUGH: Duration = Duration::from_millis(250);
+/// The lines a notch of a wheel goes by.
+const NOTCH: i32 = 3;
+/// The characters written at once: macOS keeps no more of a key.
+const RUN: usize = 16;
+
+/// What the presses come from: they are marked, and don't mix with what the
+/// user holds down.
+fn source() -> Done<CFRetained<CGEventSource>> {
+    let source = CGEventSource::new(CGEventSourceStateID::Private)
+        .ok_or_else(|| Trouble("macOS refused it: the screen may be locked.".into()))?;
+    CGEventSource::set_user_data(Some(&source), OURS);
+    // Else the user's own hands would be ignored for a while after each.
+    CGEventSource::set_local_events_suppression_interval(Some(&source), 0.);
+    Ok(source)
+}
+
+fn give(event: Option<CFRetained<CGEvent>>) -> Done {
+    let event = event.ok_or_else(|| Trouble("macOS refused it.".into()))?;
+    CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
+    Ok(())
+}
+
+fn mouse(
+    source: &CGEventSource,
+    kind: CGEventType,
+    at: Point,
+    button: CGMouseButton,
+    nth: i64,
+    held: CGEventFlags,
+) -> Done {
+    let event = CGEvent::new_mouse_event(Some(source), kind, place(at), button);
+    if let Some(event) = &event {
+        CGEvent::set_integer_value_field(Some(event), CGEventField::MouseEventClickState, nth);
+        CGEvent::set_flags(Some(event), held);
+    }
+    give(event)
+}
+
+fn go(source: &CGEventSource, at: Point) -> Done {
+    let none = CGEventFlags::empty();
+    mouse(source, CGEventType::MouseMoved, at, CGMouseButton::Left, 0, none)?;
+    sleep(Duration::from_millis(3));
+    let now = pointer();
+    if (now.x - at.x).abs() > 1 || (now.y - at.y).abs() > 1 {
+        CGWarpMouseCursorPosition(place(at));
+    }
+    Ok(())
+}
+
+/// The user's pointer back where it was, unless they moved it since.
+fn back(source: &CGEventSource, before: Point, left_at: Point) {
+    let now = pointer();
+    if (now.x - left_at.x).abs() <= 2 && (now.y - left_at.y).abs() <= 2 {
+        let _ = go(source, before);
+    }
+}
+
+/// Whether one of the application's own windows would take a press at `at`.
+/// `None` when nothing says so.
+fn in_the_way(at: Point) -> Option<bool> {
+    on_main(move |main| {
+        let tall = objc2_app_kit::NSScreen::screens(main).iter().next()?.frame().size.height;
+        let there = NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(
+            // Counted from the bottom of the main screen.
+            NSPoint::new(f64::from(at.x), tall - f64::from(at.y)),
+            0,
+            main,
+        );
+        Some(NSApplication::sharedApplication(main).windowWithWindowNumber(there).is_some())
+    })
+    .flatten()
+}
+
+/// Borrows the pointer to do something at `at`: once none of the
+/// application's own windows is in the way there, and what is there is in
+/// front. A first press on what is behind would only bring it.
+fn borrowed(at: Point) -> Done<Borrowed> {
+    allowed()?;
+    let borrowed = Borrowed::new();
+    let until = Instant::now() + LETS_THROUGH;
+    while in_the_way(at) == Some(true) {
+        if Instant::now() >= until {
+            return Err(Trouble(
+                "The application's own window is over it. The user has to move it.".into(),
+            ));
+        }
+        sleep(Duration::from_millis(8));
+    }
+    if let Some(there) = frames::under(at)
+        && there.layer == 0
+    {
+        frames::bring(there.process, Some(there.id as isize));
+    }
+    Ok(borrowed)
+}
+
+fn kinds(button: Button) -> (CGEventType, CGEventType, CGMouseButton) {
+    match button {
+        Button::Left => (
+            CGEventType::LeftMouseDown,
+            CGEventType::LeftMouseUp,
+            CGMouseButton::Left,
+        ),
+        Button::Right => (
+            CGEventType::RightMouseDown,
+            CGEventType::RightMouseUp,
+            CGMouseButton::Right,
+        ),
+        Button::Middle => (
+            CGEventType::OtherMouseDown,
+            CGEventType::OtherMouseUp,
+            CGMouseButton::Center,
+        ),
+    }
+}
+
+fn flags(held: &[Modifier]) -> CGEventFlags {
+    held.iter().fold(CGEventFlags::empty(), |flags, held| {
+        flags
+            | match held {
+                Modifier::Control => CGEventFlags::MaskControl,
+                Modifier::Shift => CGEventFlags::MaskShift,
+                Modifier::Alt => CGEventFlags::MaskAlternate,
+                Modifier::System => CGEventFlags::MaskCommand,
+            }
+    })
+}
+
+pub fn press(at: Point, button: Button, times: u8, held: &[Modifier]) -> Done {
+    let _borrowed = borrowed(at)?;
+    let source = source()?;
+    let before = pointer();
+    go(&source, at)?;
+    sleep(ARRIVED);
+    let (down, up, which) = kinds(button);
+    let mut given = Ok(());
+    for nth in 1..=i64::from(times.clamp(1, 3)) {
+        given = given.and(mouse(&source, down, at, which, nth, flags(held)));
+        sleep(HELD);
+        // Whatever happened, the button is let go of.
+        given = given.and(mouse(&source, up, at, which, nth, flags(held)));
+        sleep(HELD);
+    }
+    sleep(if button == Button::Right {
+        PRESSED_RIGHT
+    } else {
+        PRESSED
+    });
+    back(&source, before, at);
+    given
+}
+
+pub fn hover(at: Point) -> Done {
+    let _borrowed = borrowed(at)?;
+    let source = source()?;
+    go(&source, at)
+}
+
+/// Drags as a hand does: what is dragged is lifted by a first small move,
+/// goes there by small steps, and is held a while over where it is dropped,
+/// for what is there to make room.
+pub fn drag(from: Point, to: Point) -> Done {
+    let _borrowed = borrowed(from)?;
+    let source = source()?;
+    let before = pointer();
+    let none = CGEventFlags::empty();
+    go(&source, from)?;
+    sleep(ARRIVED);
+    mouse(&source, CGEventType::LeftMouseDown, from, CGMouseButton::Left, 1, none)?;
+    sleep(Duration::from_millis(120));
+    let far = f64::from(to.x - from.x).hypot(f64::from(to.y - from.y));
+    let steps = ((far / 12.) as i32).clamp(24, 90);
+    let mut dragged = Ok(());
+    let along = (1..=steps)
+        .map(|step| {
+            // Slower at both ends.
+            let part = f64::from(step) / f64::from(steps);
+            let part = part * part * (3. - 2. * part);
+            let share = |from: i32, to: i32| from + (f64::from(to - from) * part).round() as i32;
+            Point {
+                x: share(from.x, to.x),
+                y: share(from.y, to.y),
+            }
+        })
+        // Over the place itself, it moves a little: some only look at where
+        // it is as it moves.
+        .chain([1, 0, -1, 0].map(|off| Point { x: to.x, y: to.y + off }));
+    for at in along {
+        let kind = CGEventType::LeftMouseDragged;
+        dragged = dragged.and(mouse(&source, kind, at, CGMouseButton::Left, 1, none));
+        sleep(Duration::from_millis(10));
+    }
+    sleep(Duration::from_millis(280));
+    // Whatever happened, the button is let go of.
+    let left = mouse(&source, CGEventType::LeftMouseUp, to, CGMouseButton::Left, 1, none);
+    sleep(PRESSED);
+    back(&source, before, to);
+    dragged.and(left)
+}
+
+pub fn scroll(at: Point, right: i32, down: i32) -> Done {
+    let _borrowed = borrowed(at)?;
+    let source = source()?;
+    let before = pointer();
+    go(&source, at)?;
+    sleep(ARRIVED);
+    let mut given = Ok(());
+    for (notches, across) in [(down, false), (right, true)] {
+        for _ in 0..notches.abs().min(60) {
+            // Up and left are positive.
+            let lines = -notches.signum() * NOTCH;
+            let (one, other) = if across { (0, lines) } else { (lines, 0) };
+            let event = CGEvent::new_scroll_wheel_event2(
+                Some(&source),
+                CGScrollEventUnit::Line,
+                2,
+                one,
+                other,
+                0,
+            );
+            if let Some(event) = &event {
+                CGEvent::set_location(Some(event), place(at));
+            }
+            given = given.and(give(event));
+            sleep(Duration::from_millis(8));
+        }
+    }
+    sleep(PRESSED);
+    back(&source, before, at);
+    given
+}
+
+const RETURN: u16 = 36;
+const TAB: u16 = 48;
+const COMMAND: u16 = 55;
+
+/// Presses the key of this number, or lets go of it.
+fn tap(source: &CGEventSource, key: u16, down: bool, held: CGEventFlags) -> Done {
+    let event = CGEvent::new_keyboard_event(Some(source), key, down);
+    if let Some(event) = &event {
+        // Those of the arrows and the like are kept.
+        let own = CGEvent::flags(Some(event))
+            & (CGEventFlags::MaskSecondaryFn | CGEventFlags::MaskNumericPad);
+        CGEvent::set_flags(Some(event), own | held);
+    }
+    give(event)
+}
+
+pub fn write(text: &str) -> Done {
+    allowed()?;
+    let source = source()?;
+    let none = CGEventFlags::empty();
+    let mut run: Vec<u16> = Vec::new();
+    let flush = |run: &mut Vec<u16>| -> Done {
+        if run.is_empty() {
+            return Ok(());
+        }
+        for down in [true, false] {
+            let event = CGEvent::new_keyboard_event(Some(&source), 0, down);
+            if let Some(event) = &event {
+                CGEvent::set_flags(Some(event), none);
+                // SAFETY: the letters are read during the call.
+                unsafe {
+                    CGEvent::keyboard_set_unicode_string(Some(event), run.len() as _, run.as_ptr());
+                }
+            }
+            give(event)?;
+        }
+        run.clear();
+        sleep(Duration::from_millis(6));
+        Ok(())
+    };
+    for letter in text.replace("\r\n", "\n").chars() {
+        let key = match letter {
+            '\n' | '\r' => RETURN,
+            '\t' => TAB,
+            letter => {
+                let mut units = [0; 2];
+                let units = letter.encode_utf16(&mut units);
+                if run.len() + units.len() > RUN {
+                    flush(&mut run)?;
+                }
+                run.extend_from_slice(units);
+                continue;
+            }
+        };
+        flush(&mut run)?;
+        tap(&source, key, true, none)?;
+        tap(&source, key, false, none)?;
+        sleep(Duration::from_millis(8));
+    }
+    flush(&mut run)
+}
+
+#[link(name = "Carbon", kind = "framework")]
+unsafe extern "C" {
+    static kTISPropertyUnicodeKeyLayoutData: *const c_void;
+    fn TISCopyCurrentKeyboardLayoutInputSource() -> *const c_void;
+    fn TISGetInputSourceProperty(source: *const c_void, name: *const c_void) -> *const c_void;
+    fn LMGetKbdType() -> u8;
+    fn UCKeyTranslate(
+        layout: *const c_void,
+        key: u16,
+        action: u16,
+        held: u32,
+        keyboard: u32,
+        options: u32,
+        dead: *mut u32,
+        room: usize,
+        length: *mut usize,
+        text: *mut u16,
+    ) -> i32;
+    fn CFRelease(what: *const c_void);
+}
+
+/// What each key of the user's keyboard writes: alone, with Shift and with
+/// Option.
+fn keyboard() -> Vec<(String, u16, Vec<Modifier>)> {
+    on_main(|_| {
+        let mut found = Vec::new();
+        // SAFETY: it is asked on the thread macOS wants it asked on; what was
+        // copied is given back once its layout, which it holds, was read.
+        unsafe {
+            let source = TISCopyCurrentKeyboardLayoutInputSource();
+            if source.is_null() {
+                return found;
+            }
+            let layout = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData);
+            if let Some(layout) = layout.cast::<CFData>().as_ref() {
+                let layout = layout.byte_ptr().cast::<c_void>();
+                let kind = u32::from(LMGetKbdType());
+                for (held, with) in [
+                    (0, vec![]),
+                    (2, vec![Modifier::Shift]),
+                    (8, vec![Modifier::Alt]),
+                    (10, vec![Modifier::Shift, Modifier::Alt]),
+                ] {
+                    for key in 0..=50_u16 {
+                        let (mut dead, mut length, mut text) = (0, 0, [0_u16; 4]);
+                        // Its press, without waiting for the letter an accent
+                        // goes on.
+                        let told = UCKeyTranslate(
+                            layout, key, 0, held, kind, 1, &mut dead, text.len(), &mut length,
+                            text.as_mut_ptr(),
+                        );
+                        if told == 0 && length > 0 {
+                            let text = String::from_utf16_lossy(&text[..length.min(4)]);
+                            found.push((text, key, with.clone()));
+                        }
+                    }
+                }
+            }
+            CFRelease(source);
+        }
+        found
+    })
+    .unwrap_or_default()
+}
+
+/// The keys of the digits, from 0.
+const DIGITS: [u16; 10] = [29, 18, 19, 20, 21, 23, 22, 26, 28, 25];
+/// The keys of the letters from a, where a keyboard of the United States has
+/// them, for one that can't be asked.
+const LETTERS: [u16; 26] = [
+    0, 11, 8, 2, 14, 3, 5, 4, 34, 38, 40, 37, 46, 45, 31, 35, 12, 15, 1, 17, 32, 9, 13, 7, 16, 6,
+];
+
+/// The key that writes `letter`, and what is held with it.
+fn writing(letter: char) -> Option<(u16, Vec<Modifier>)> {
+    // The keys of the digits are theirs whatever they write alone.
+    if let Some(digit) = letter.to_digit(10) {
+        return Some((DIGITS[digit as usize], Vec::new()));
+    }
+    let keyboard = keyboard();
+    if keyboard.is_empty() {
+        let at = letter.to_ascii_lowercase() as usize;
+        return LETTERS.get(at.checked_sub('a' as usize)?).map(|key| (*key, Vec::new()));
+    }
+    let wanted = letter.to_string();
+    keyboard
+        .into_iter()
+        .find(|(text, ..)| *text == wanted)
+        .map(|(_, key, with)| (key, with))
+}
+
+fn function(number: u8) -> Option<u16> {
+    [
+        122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111, 105, 107, 113, 106, 64, 79, 80, 90,
+    ]
+    .get(usize::from(number).checked_sub(1)?)
+    .copied()
+}
+
+pub fn key(chord: &Chord) -> Done {
+    allowed()?;
+    let mut held = chord.held.clone();
+    let key = match &chord.key {
+        Key::Writes(letter) => {
+            if held.is_empty() {
+                return write(&letter.to_string());
+            }
+            let (key, with) = writing(*letter)
+                .ok_or_else(|| Trouble(format!("This keyboard has no key for “{letter}”.")))?;
+            for with in with {
+                if !held.contains(&with) {
+                    held.push(with);
+                }
+            }
+            key
+        }
+        Key::Function(number) => function(*number)
+            .ok_or_else(|| Trouble(format!("A Mac has no key F{number}.")))?,
+        Key::Enter => RETURN,
+        Key::Tab => TAB,
+        Key::Escape => 53,
+        Key::Backspace => 51,
+        Key::Delete => 117,
+        Key::Insert => return Err(Trouble("A Mac has no Insert key.".into())),
+        Key::Space => 49,
+        Key::Up => 126,
+        Key::Down => 125,
+        Key::Left => 123,
+        Key::Right => 124,
+        Key::Home => 115,
+        Key::End => 119,
+        Key::PageUp => 116,
+        Key::PageDown => 121,
+        Key::System => {
+            return Err(Trouble(
+                "Command alone does nothing on a Mac: cmd+space looks for something to open.".into(),
+            ));
+        }
+    };
+    let source = source()?;
+    let number = |held: Modifier| match held {
+        Modifier::Control => 59,
+        Modifier::Shift => 56,
+        Modifier::Alt => 58,
+        Modifier::System => COMMAND,
+    };
+    let mut given = Ok(());
+    for at in 0..held.len() {
+        given = given.and(tap(&source, number(held[at]), true, flags(&held[..=at])));
+    }
+    sleep(Duration::from_millis(4));
+    for down in [true, false] {
+        given = given.and(tap(&source, key, down, flags(&held)));
+        sleep(HELD);
+    }
+    // Whatever happened, all are let go of.
+    for at in (0..held.len()).rev() {
+        given = given.and(tap(&source, number(held[at]), false, flags(&held[..at])));
+    }
+    given
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_have_the_numbers_of_a_mac() {
+        assert_eq!(function(1), Some(122));
+        assert_eq!(function(20), Some(90));
+        assert_eq!(function(21), None);
+        assert_eq!(writing('1'), Some((18, Vec::new())));
+        assert_eq!(LETTERS[(b'q' - b'a') as usize], 12);
+        assert_eq!(LETTERS[(b'v' - b'a') as usize], 9);
+    }
+
+    #[test]
+    fn what_is_held_is_told_with_the_press() {
+        let held = flags(&[Modifier::System, Modifier::Shift]);
+        assert!(held.contains(CGEventFlags::MaskCommand | CGEventFlags::MaskShift));
+        assert!(!held.contains(CGEventFlags::MaskControl));
+    }
+}

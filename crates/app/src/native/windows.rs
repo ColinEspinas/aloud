@@ -67,7 +67,13 @@ struct Beat {
     window: isize,
     /// It was told of a frame, and has yet to draw it.
     waits: AtomicBool,
+    /// When it was told of it.
+    told: Mutex<Option<Instant>>,
 }
+
+/// How long the windows are left as they are before the log tells of it: the
+/// user sees it by then.
+const HELD_UP: Duration = Duration::from_millis(500);
 
 /// Tells the windows of each frame of the screen, from its own thread.
 fn beat() {
@@ -86,14 +92,25 @@ fn beat() {
                 beating.retain(|beat| {
                     let Some(beat) = beat.upgrade() else { return false };
                     let window = HWND(beat.window as *mut c_void);
+                    let mut told = beat.told.lock().unwrap_or_else(PoisonError::into_inner);
                     // SAFETY: a window that is gone is refused by the system.
-                    unsafe {
-                        if IsWindowVisible(window).as_bool()
-                            && !beat.waits.swap(true, Ordering::AcqRel)
-                            && PostMessageW(Some(window), FRAME, WPARAM(0), LPARAM(0)).is_err()
-                        {
-                            beat.waits.store(false, Ordering::Release);
-                        }
+                    if !unsafe { IsWindowVisible(window) }.as_bool() {
+                        *told = None;
+                        return true;
+                    }
+                    if beat.waits.swap(true, Ordering::AcqRel) {
+                        return true;
+                    }
+                    // The frame before is drawn.
+                    if let Some(long) = told.map(|told| told.elapsed())
+                        && long >= HELD_UP
+                    {
+                        log::warn!("windows: one was held up for {} ms", long.as_millis());
+                    }
+                    *told = Some(Instant::now());
+                    // SAFETY: a window that is gone is refused by the system.
+                    if unsafe { PostMessageW(Some(window), FRAME, WPARAM(0), LPARAM(0)) }.is_err() {
+                        beat.waits.store(false, Ordering::Release);
                     }
                     true
                 });
@@ -141,6 +158,7 @@ impl Native {
             let frames = Arc::new(Beat {
                 window: self.0,
                 waits: AtomicBool::new(false),
+                told: Mutex::default(),
             });
             let kept = Arc::downgrade(&frames);
             // Given back as the window goes.

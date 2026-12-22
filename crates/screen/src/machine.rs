@@ -254,6 +254,10 @@ pub trait Machine: Send + Sync {
     /// windows.
     fn pixels(&self, area: Area) -> Done<Pixels>;
     fn pointer(&self) -> Point;
+    /// Where the application's own windows are, which `pixels` leaves out.
+    fn ours(&self) -> Vec<Area> {
+        Vec::new()
+    }
     /// The windows that can be seen or brought back, the front one first,
     /// without the application's own.
     fn frames(&self) -> Vec<Frame>;

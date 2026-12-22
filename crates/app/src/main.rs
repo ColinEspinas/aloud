@@ -8,9 +8,15 @@
 // No terminal window alongside it, outside development.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod ball;
 mod home;
+#[cfg(target_os = "macos")]
+mod menus;
+mod motion;
 mod native;
+mod orb;
 mod overlay;
+mod permissions;
 mod pill;
 #[cfg(feature = "pictures")]
 mod pictures;
@@ -99,21 +105,33 @@ fn main() -> ExitCode {
         trying,
         silent: std::env::args().any(|argument| argument == "--silent"),
     };
-    gpui_platform::application()
-        .with_assets(fndn::Assets)
-        .run(move |cx| {
-            fndn::init(cx);
-            match Home::open(&start, cx) {
-                Ok(home) => {
-                    overlay::open(&home, cx);
-                    pill::open(home, cx);
-                }
-                Err(error) => {
-                    log::error!("it could not start: {error:#}");
-                    cx.quit();
-                }
+    let application = gpui_platform::application().with_assets(fndn::Assets);
+    #[cfg(target_os = "macos")]
+    menus::bring_back(&application);
+    application.run(move |cx| {
+        fndn::init(cx);
+        let settings = home::settings(&start.folder);
+        home::apply_theme(&settings, cx);
+        #[cfg(target_os = "macos")]
+        menus::first(settings.manner.language, cx);
+        // Nothing is heard nor seen before the user allows it.
+        if screen::access::ASKED && !start.silent && permissions::wait(&start.folder) {
+            permissions::open(start.folder, settings.manner.language, false, cx);
+            return;
+        }
+        match Home::open(&start, settings, cx) {
+            Ok(home) => {
+                #[cfg(target_os = "macos")]
+                menus::whole(&home, cx);
+                overlay::open(&home, cx);
+                pill::open(home, cx);
             }
-        });
+            Err(error) => {
+                log::error!("it could not start: {error:#}");
+                cx.quit();
+            }
+        }
+    });
     ExitCode::SUCCESS
 }
 

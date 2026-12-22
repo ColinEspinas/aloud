@@ -52,7 +52,7 @@ cat > "$app/Contents/Info.plist" <<EOF
         <string>fr</string>
     </array>
     <key>LSMinimumSystemVersion</key>
-    <string>12.0</string>
+    <string>14.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSMicrophoneUsageDescription</key>
