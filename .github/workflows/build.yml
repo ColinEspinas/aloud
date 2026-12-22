@@ -35,7 +35,7 @@ jobs:
       - name: Build
         run: cargo build --release --workspace
       - name: Test
-        run: cargo test --release --workspace
+        run: cargo test --release --workspace --no-fail-fast
       - name: Package
         run: scripts/package-windows.ps1
       - uses: actions/upload-artifact@v4
@@ -57,7 +57,7 @@ jobs:
       - name: Build
         run: cargo build --release --workspace
       - name: Test
-        run: cargo test --release --workspace
+        run: cargo test --release --workspace --no-fail-fast
       - name: Package
         run: sh scripts/package-macos.sh
       - uses: actions/upload-artifact@v4
@@ -88,4 +88,4 @@ jobs:
       - name: Build
         run: cargo build --release --workspace
       - name: Test
-        run: cargo test --release --workspace
+        run: cargo test --release --workspace --no-fail-fast

@@ -6,7 +6,6 @@
 use agents::Ask;
 use screen::risk;
 use serde_json::Value;
-use std::path::{Component, Path};
 
 /// Whether `ask`, a tool of the agent's own, can be used without asking the
 /// user: it only looks, or changes a file of theirs that an agent is
@@ -25,7 +24,8 @@ pub fn harmless(ask: &Ask) -> bool {
 }
 
 /// Whether `file` is one of the user's work: not of the system's, nor one
-/// that says how programs run.
+/// that says how programs run. The paths of every system are read on each:
+/// what isn't understood would pass for harmless.
 fn ordinary(file: &str) -> bool {
     let named = |part: &str| {
         let part = part.to_lowercase();
@@ -46,11 +46,9 @@ fn ordinary(file: &str) -> bool {
             .contains(&part.as_str())
     };
     !risk::is_program_file(file)
-        && Path::new(file).components().all(|part| match part {
-            Component::Normal(part) => named(&part.to_string_lossy()),
-            Component::ParentDir => false,
-            _ => true,
-        })
+        && file
+            .split(['/', '\\'])
+            .all(|part| part == "." || named(part))
 }
 
 /// What an answer out loud means.
@@ -147,6 +145,7 @@ mod tests {
             ("fetch", Value::Null),
             ("edit", file("C:\\Users\\me\\projects\\site\\index.html")),
             ("edit", file("/home/me/notes.md")),
+            ("edit", file("./src/notes.md")),
             ("execute", command("git status")),
         ] {
             assert!(harmless(&ask(kind, input.clone())), "{kind} {input}");
@@ -156,6 +155,7 @@ mod tests {
             ("edit", file("C:\\Windows\\System32\\drivers\\hosts")),
             ("edit", file("/home/me/.bashrc")),
             ("edit", file("/home/me/work/../.bashrc")),
+            ("edit", file("notes/../../other.md")),
             ("edit", file("C:\\Users\\me\\run.ps1")),
             ("edit", Value::Null),
             ("execute", command("git push")),
