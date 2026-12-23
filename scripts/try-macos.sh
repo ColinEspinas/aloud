@@ -103,7 +103,7 @@ if cargo build --release -p aloud --features pictures,gpui_platform/test-support
         sleep 4
         drag 512 55 60 400 &
         sleep 0.6
-        photo 1-held
+        for at in a b c; do photo "1-held-$at"; done
         wait $!
         sleep 1.5
         photo 2-side
@@ -113,7 +113,7 @@ if cargo build --release -p aloud --features pictures,gpui_platform/test-support
         if [ $# -eq 4 ]; then
             drag $(($1 + $3 / 2)) $(($2 + $4 / 2)) 512 700 &
             sleep 0.6
-            photo 3-held
+            for at in a b c; do photo "3-held-$at"; done
             wait $!
             sleep 1.5
             photo 4-bottom
@@ -135,11 +135,12 @@ if cargo build --release -p aloud --features pictures,gpui_platform/test-support
     (sleep 60; kill "$looks") > /dev/null 2>&1 &
     wait "$looks"
     echo "voices: $(ls trial/voices | wc -l) pictures"
-    ALOUD_LOG=debug target/release/aloud --chosen "$voices" > trial/chosen.txt 2>&1 &
-    looks=$!
-    (sleep 120; kill "$looks") > /dev/null 2>&1 &
-    wait "$looks"
-    tail -3 trial/chosen.txt
+    open -n -W --stdout "$root/trial/chosen.txt" --stderr "$root/trial/chosen.txt" \
+        "$looks_app" --args --chosen "$voices" &
+    waits=$!
+    (sleep 300; kill "$(pgrep -f -- "--chosen $voices" | head -1)") > /dev/null 2>&1 &
+    wait "$waits"
+    echo "a hand that chooses: $(tail -1 trial/chosen.txt)"
     echo "photographed: $(grep -c ' step ' trial/looks.txt) steps, held up $(grep -c 'held up' trial/looks.txt) times"
 else
     tail -20 trial/looks-build.txt

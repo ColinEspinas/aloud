@@ -379,6 +379,11 @@ async fn chooses(home: &Entity<Home>, cx: &mut AsyncApp) -> anyhow::Result<()> {
     hands.sees("its end", "Computer English", cx)?;
     // The pointer chooses.
     hands.click(NAME, line(3), cx).await?;
+    // Where no voice is there yet, it comes first.
+    let asked = std::time::Instant::now();
+    while speaker(cx)[0] != "Olivia" && asked.elapsed() < Duration::from_secs(120) {
+        hands.wait(100, cx).await?;
+    }
     anyhow::ensure!(speaker(cx) == ["Olivia", "Estelle"], "a row chooses: {:?}", speaker(cx));
     // The keys go on from there.
     hands.key("down", cx).await?;

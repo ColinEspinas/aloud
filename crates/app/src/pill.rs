@@ -702,7 +702,8 @@ impl Pill {
         ball.orb.hears(levels.0, levels.1);
         let watched = self.watched(pointer, &mut ball, now, cx);
         ball.orb.looks_at(watched);
-        // At rest it breathes, all day: that needs no more than this look.
+        // At rest it breathes, all day: that needs no more than this look,
+        // and less often.
         // Anything else it does is drawn as often as the screen shows it.
         // So does a question nobody comes to answer.
         let mood = self.show.mood;
@@ -716,6 +717,8 @@ impl Pill {
         if ball.is_in_bar() || ball.moves() {
             cx.notify();
         }
+        let calm = !self.lively && !ball.moves();
+        let rest = ball.orb.rests().filter(|_| calm).map_or(LOOK, |rest| rest.max(LOOK));
         drop(ball);
         let moves = !matches!(self.way, Way::Rests);
         Wish {
@@ -728,7 +731,7 @@ impl Pill {
             wait: if moves || near(120.) {
                 CLOSE_LOOK
             } else {
-                LOOK
+                rest
             },
         }
     }
