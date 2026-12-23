@@ -21,7 +21,8 @@ const AFTER_MARK: f32 = 8.;
 /// A card, and its corners.
 pub const CARD: f32 = 356.;
 pub const CORNER: f32 = 14.;
-/// The one card, whose corners are those of the bar: it is the bar, opened.
+/// The one card and what is asked, whose corners are those of the bar: they are
+/// the bar, opened.
 pub const ONE: f32 = 372.;
 /// The room it leaves beside what a question is about, and over or under it.
 const BESIDE: f32 = 24.;
@@ -46,7 +47,7 @@ pub struct Holds {
     /// The buttons.
     pub ends: f32,
     pub card: Option<f32>,
-    /// The one card, as high as it says.
+    /// The one card or what is asked, as high as it says.
     pub one: Option<f32>,
     /// Where what a question is about is, in the window: its left, its top,
     /// its right and its bottom.
@@ -353,7 +354,7 @@ impl Bar {
         let card = if is_card { How::CARD } else { How::FOLD };
         go(&mut self.radius, if folds { 40 } else { 0 }, radius, card);
         if !holds.held {
-            let aside = if is_card { room.aside(wide, high, holds.about) } else { 0. };
+            let aside = if is_card || self.one { room.aside(wide, high, holds.about) } else { 0. };
             go(&mut self.aside, 0, aside, card);
         }
         let (line, wait, how) = if is_card || self.one {
@@ -655,25 +656,47 @@ mod tests {
     fn a_question_leaves_what_it_is_about_in_sight() {
         let at = |part: (f32, f32), (left, right, top): (f32, f32, f32)| {
             let room = room(part);
-            let left = room.left(CARD) + room.aside(CARD, 140., Some([left, top, right, top + 30.]));
-            (left, left + CARD)
+            let left = room.left(ONE) + room.aside(ONE, 140., Some([left, top, right, top + 30.]));
+            (left, left + ONE)
         };
         let of = |side: f32, about| at((side, 0.), about);
         // Right of the middle: the card goes to its left.
-        assert_eq!(of(0.5, (520., 600., 80.)), (520. - 24. - CARD, 496.));
-        assert_eq!(of(0.5, (400., 480., 80.)), (504., 504. + CARD));
+        assert_eq!(of(0.5, (520., 600., 80.)), (520. - 24. - ONE, 496.));
+        assert_eq!(of(0.5, (400., 480., 80.)), (504., 504. + ONE));
         // Far under it, or beside it, it stays where it is.
-        assert_eq!(of(0.5, (520., 600., 300.)).0, (1000. - CARD) / 2.);
-        assert_eq!(of(0.5, (20., 90., 60.)).0, (1000. - CARD) / 2.);
+        assert_eq!(of(0.5, (520., 600., 300.)).0, (1000. - ONE) / 2.);
+        assert_eq!(of(0.5, (20., 90., 60.)).0, (1000. - ONE) / 2.);
         // It has only one way to go from a corner.
         assert_eq!(of(0., (250., 330., 80.)).0, 354.);
         assert_eq!(of(1., (700., 760., 80.)).1, 676.);
         // Nothing to do about what is as wide as the room.
-        assert_eq!(of(0.5, (10., 990., 80.)).0, (1000. - CARD) / 2.);
+        assert_eq!(of(0.5, (10., 990., 80.)).0, (1000. - ONE) / 2.);
         // At the bottom, it is what is over it that is out of its way.
-        assert_eq!(at((0.5, 1.), (520., 600., 300.)).0, (1000. - CARD) / 2.);
-        assert_eq!(at((0.5, 1.), (520., 600., 480.)), (520. - 24. - CARD, 496.));
+        assert_eq!(at((0.5, 1.), (520., 600., 300.)).0, (1000. - ONE) / 2.);
+        assert_eq!(at((0.5, 1.), (520., 600., 480.)), (520. - 24. - ONE, 496.));
         assert_eq!(at((0., 0.5), (250., 330., 300.)).0, 354.);
+    }
+
+    #[test]
+    fn a_question_is_as_wide_whatever_there_is_to_read_and_its_line_stays() {
+        let start = Instant::now();
+        let mut bar = bar(start);
+        let mut holds = Holds { ball: true, one: Some(HIGH), ..Holds::default() };
+        bar.holds(&holds, &ROOM, start);
+        let line = bar.shape(&ROOM, later(start, 1500.));
+        assert_eq!((line.wide, line.high, line.radius), (ONE, HIGH, HIGH / 2.));
+        holds.one = Some(220.);
+        bar.holds(&holds, &ROOM, later(start, 1500.));
+        for frame in 0..200u16 {
+            let is = bar.shape(&ROOM, later(start, 1500. + f32::from(frame) * 6.));
+            for (is, was) in [(is.left, line.left), (is.top, line.top), (is.wide, ONE), (is.ball.0, line.ball.0), (is.ball.1, line.ball.1)] {
+                assert!((is - was).abs() < 0.01, "{frame}: {is} {was}");
+            }
+        }
+        // It steps aside from what it is about, as the field doesn't.
+        holds.about = Some([520., 80., 600., 110.]);
+        bar.holds(&holds, &ROOM, later(start, 3000.));
+        assert!((bar.shape(&ROOM, later(start, 4500.)).left - (520. - 24. - ONE)).abs() < 0.1);
     }
 
     #[test]
@@ -741,11 +764,11 @@ mod tests {
         }
         // Taken while it steps aside, it stays there, and goes back to its
         // place once let go of.
-        holds = Holds { card: Some(140.), about: Some([520., 80., 600., 110.]), ..holds };
+        holds = Holds { one: Some(140.), about: Some([520., 80., 600., 110.]), ..holds };
         bar.holds(&holds, &ROOM, now);
         let now = later(now, 1500.);
         let was = bar.shape(&ROOM, now);
-        assert!((was.left - 140.).abs() < 0.1);
+        assert!((was.left - 124.).abs() < 0.1);
         let held = bar.is_taken((200., 60.), &ROOM, now);
         holds = Holds { held: true, about: None, ..holds };
         bar.holds(&holds, &ROOM, now);
@@ -754,7 +777,7 @@ mod tests {
         }
         holds.held = false;
         bar.holds(&holds, &ROOM, now);
-        assert!((bar.shape(&ROOM, later(now, 1500.)).left - (1000. - CARD) / 2.).abs() < 0.1);
+        assert!((bar.shape(&ROOM, later(now, 1500.)).left - (1000. - ONE) / 2.).abs() < 0.1);
     }
 
     #[test]

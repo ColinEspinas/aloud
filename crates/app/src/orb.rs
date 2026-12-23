@@ -57,7 +57,7 @@ pub struct Orb {
 const FRAMES: usize = 3;
 /// How long it takes to melt from one matter into another, in seconds.
 const MELT: f32 = 0.32;
-/// How often it is drawn when it only breathes, and when it sleeps: nothing
+/// How often it is drawn when it only breathes, and when it sleeps fast: nothing
 /// moves by more than a small part of a pixel in between.
 const CALM: Duration = Duration::from_millis(33);
 const ASLEEP: Duration = Duration::from_millis(50);
@@ -191,7 +191,7 @@ impl Orb {
         } else if self.layers.len() > 1 || !life.is_calm() {
             Some(Duration::ZERO)
         } else {
-            let calm = if life.mood() == Mood::Sleeps {
+            let calm = if life.mood() == Mood::Sleeps && !life.stirs() {
                 ASLEEP
             } else {
                 CALM
@@ -548,8 +548,20 @@ mod pictures {
                 // An edge that goes a seventh of a pixel.
                 assert!(worst < 0.15, "{kind:?}, {mood:?}: {worst}");
                 // It looks around at first, then less and less.
-                let most = if mood == Mood::Sleeps { 30 } else { 130 };
+                let most = if mood == Mood::Sleeps { 50 } else { 130 };
                 assert!(frames / 40 < most, "{kind:?}, {mood:?}: {frames} frames");
+                if mood != Mood::Sleeps {
+                    continue;
+                }
+                // Quiet for long, it sleeps fast.
+                let (fast, mut frames) = (now, 0);
+                while now < fast + Duration::from_secs(120) {
+                    now += orb.rests().unwrap_or_default().max(FRAME);
+                    orb.lives(now);
+                    frames += 1;
+                }
+                println!("{kind:?}, fast asleep: {} frames a second", frames / 120);
+                assert!(frames / 120 < 32, "{kind:?}, fast asleep: {frames} frames");
             }
         }
     }
@@ -617,7 +629,7 @@ mod pictures {
             now += FRAME;
             orb.lives(now);
         }
-        assert_eq!(orb.rests(), Some(ASLEEP));
+        assert!(orb.rests() >= Some(CALM));
     }
 
     /// The light of both, one over the other, is that of one, wherever they

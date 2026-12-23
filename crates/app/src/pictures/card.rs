@@ -155,6 +155,66 @@ impl Goes {
         }))
     }
 
+    /// What is asked, from a line to all there can be to read, and while the
+    /// user writes.
+    fn questions(&self) -> Vec<(&'static str, Shown, Option<&'static str>)> {
+        let asks = |input| self.0.asks("", input, "execute", false);
+        let send = json!({ "question": self.says("Send it to Lina as it is?", "L'envoyer à Lina tel quel ?") });
+        let mut run = asks(json!({
+            "command": "cargo test --package parser",
+            "description": self.says("Run the parser's tests", "Lancer les tests du parseur"),
+        }));
+        if let Some((_, lasting)) = &mut run.view.asked {
+            *lasting = true;
+        }
+        let gone = json!({
+            "question": self.says("Delete these two files for good?", "Supprimer définitivement ces deux fichiers ?"),
+            "description": self.says("Budget 2024.xlsx, Old notes.txt", "Budget 2024.xlsx, Vieilles notes.txt"),
+        });
+        let form = json!({
+            "question": self.says(
+                "Send Milo's registration to the sports club?",
+                "Envoyer l'inscription de Milo au club de sport ?",
+            ),
+            "description": self.says(
+                "Swimming on Wednesdays, 120 a year, to be paid in September.",
+                "Natation le mercredi, 120 € par an, à payer en septembre.",
+            ),
+        });
+        let front = json!({ "question": "", "front": self.says("Registration", "Inscription") });
+        let words = self.says("Put the meeting of tomorrow at three", "Mets la réunion de demain à trois heures");
+        vec![
+            ("send", asks(send), None),
+            ("run", run.clone(), None),
+            ("gone", asks(gone), None),
+            ("form", self.asks(form), None),
+            ("front", self.asks(front), None),
+            ("first", self.first(), None),
+            ("writes", run, Some(words)),
+        ]
+    }
+
+    /// They come one after the other, each answered.
+    fn questioned(&self) -> (Scene, Part) {
+        let (mut steps, mut at) = (vec![step(0, self.calm())], RESTS + 500);
+        for (name, shown, writing) in self.questions() {
+            let calm = |from| Step { writing, ..step(from, self.calm()) };
+            if writing.is_some() {
+                steps.push(calm(at));
+                at += 1300;
+            }
+            steps.push(Step { writing, ..step(at, shown) });
+            at += match name {
+                "send" | "front" => 1700,
+                "form" | "first" => 3000,
+                _ => 2300,
+            };
+            steps.push(calm(at));
+            at += 900;
+        }
+        (film::video("questions", steps, RESTS, at + 500), (280., 0., 480., 316.))
+    }
+
     fn lesson(&self, step: &str, far: Option<(usize, usize)>) -> Shown {
         let lesson = UnderWay { now: step.into(), far, ..self.one(5, What::Lesson, "Hide the background") };
         Shown { under_way: vec![lesson], ..self.calm() }
@@ -189,11 +249,9 @@ impl Goes {
         written.under_way[0].name = self.says("Writing the notes", "Rédaction des notes").into();
         let mut held = Tells::is(Status::Hearing);
         held.held = true;
-        let first = (scene("first", vec![step(0, self.first())], vec![1600]), 210.);
         let mut busy = self.all_of_it();
         busy.view.status = Status::Working;
         busy.muted = true;
-        let front = json!({ "question": "", "front": self.says("Registration", "Inscription") });
         vec![
             card("one", self.all_of_it(), "", None, 340.),
             card("one, open", open.clone(), "", Some(1), 340.),
@@ -205,11 +263,9 @@ impl Goes {
             ), None, 380.),
             card("one, refused", refused.clone(), "", Some(4), 260.),
             (self.sends_scene(), 290.),
-            first,
             later("goes, later", form.clone()),
             one("goes", form),
             one("paused", paused),
-            one("front", self.asks(front)),
             one("filled", self.tells(self.says("The form is filled in", "Le formulaire est rempli"), Then::ShowMe)),
             one("quiet", self.quiet()),
             one("call", Shown { in_call: true, ..self.quiet() }),
@@ -394,12 +450,16 @@ impl Goes {
 }
 
 /// What moves, as a screen shows it: a folder of frames each, sixty a second.
-/// To make one a video:
+/// Only the one that is named after `--video`, when one is. To make one a video:
 /// `ffmpeg -framerate 60 -i opens/%04d.png -c:v libx264 -crf 16 -pix_fmt yuv420p -movflags +faststart opens.mp4`
 pub async fn videos(folder: &Path, cx: &mut AsyncApp) -> anyhow::Result<()> {
     let goes = Goes(Tells(Language::English));
-    for video in [Goes::opened, Goes::noted, Goes::answered] {
+    let only = std::env::args().skip_while(|argument| argument != "--video").nth(1);
+    for video in [Goes::opened, Goes::noted, Goes::answered, Goes::questioned] {
         let (mut scene, part) = video(&goes);
+        if only.as_ref().is_some_and(|only| only != scene.name) {
+            continue;
+        }
         scene.scale = Some(1.5);
         let frames = folder.join(scene.name);
         std::fs::create_dir_all(&frames)?;
@@ -421,6 +481,14 @@ pub async fn all(folder: &Path, cx: &mut AsyncApp) -> anyhow::Result<()> {
         ("fr-light-150", Language::French, Mode::Light, 1.5),
         ("fr-dark-100", Language::French, Mode::Dark, 1.),
     ] {
+        let mut questions = Vec::new();
+        for (name, shown, writing) in Goes(Tells(language)).questions() {
+            let step = Step { writing, ..step(0, shown) };
+            let mut scene = scene(name, vec![step], vec![1600]);
+            scene.scale = Some(scale);
+            questions.extend(film::play(&scene, language, mode, (300., 0., 440., 310.), cx).await?);
+        }
+        sheet(&questions, 3, mode).save(folder.join(format!("questions-{name}.png")))?;
         for place in [Place::Top, Place::Bottom] {
             let (mut cards, mut lines) = (Vec::new(), Vec::new());
             for (mut scene, high) in Goes(Tells(language)).states() {

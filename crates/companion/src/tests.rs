@@ -520,3 +520,152 @@ fn it_keeps_its_shape_for_hours() {
         }
     });
 }
+
+/// How many of its pixels are plainly not as they were, in the pill, on a
+/// screen at 125 %.
+fn moved(life: &Life, before: &[u8]) -> usize {
+    apart(before, &drawn(life, 17.5, 1.))
+        .filter(|parts| parts.iter().any(|part| *part > 0.1))
+        .count()
+}
+
+/// Quiet, it isn't taken for one that hangs: for as long as that lasts, it is
+/// plainly seen to move every few seconds.
+#[test]
+fn asleep_it_is_seen_to_live() {
+    std::thread::scope(|scope| {
+        for kind in KINDS {
+            scope.spawn(move || {
+                let mut life = settled(kind, Mood::Waits, None);
+                life.feels(Mood::Sleeps);
+                let mut least = usize::MAX;
+                // The first minutes, then hours later.
+                for later in [0., 3. * 3600.] {
+                    for _ in 0..(later * 10.) as u32 {
+                        life.lives(0.1);
+                    }
+                    for _ in 0..20 {
+                        let before = drawn(&life, 17.5, 1.);
+                        let mut most = 0;
+                        for _ in 0..80 {
+                            life.lives(0.05);
+                            most = most.max(moved(&life, &before));
+                        }
+                        least = least.min(most);
+                    }
+                }
+                println!("{kind:?}: {least} pixels in four seconds");
+                assert!(least > 60, "{kind:?}: only {least} pixels");
+            });
+        }
+    });
+}
+
+#[test]
+fn its_head_sinks_and_is_up_again_and_letters_leave_it() {
+    for kind in KINDS {
+        let mut life = settled(kind, Mood::Waits, None);
+        life.feels(Mood::Sleeps);
+        let upright = |pose: &Pose| pose.roll.abs() < 0.03;
+        let (mut sinks, mut down, mut zeds) = (0, false, 0);
+        for _ in 0..60 * 60 {
+            life.lives(1. / 60.);
+            let pose = life.pose(1.);
+            if pose.roll.abs() > 0.1 {
+                down = true;
+            } else if down && upright(&pose) {
+                (sinks, down) = (sinks + 1, false);
+            }
+            zeds += u32::from(pose.zeds.iter().any(|zed| zed.much > 0.5));
+        }
+        assert!(
+            (4..15).contains(&sinks),
+            "{kind:?}: {sinks} times in a minute"
+        );
+        assert!(zeds > 600, "{kind:?}: there for {zeds} frames");
+    }
+}
+
+/// Its eyes are open and its head is up before one has said a word.
+#[test]
+fn it_wakes_at_once() {
+    for kind in KINDS {
+        for slept in [0.4, 3., 5.5, 30.] {
+            for mood in [Mood::Waits, Mood::Listens] {
+                let mut life = settled(kind, Mood::Waits, None);
+                let open = life.pose(1.).left[1];
+                life.feels(Mood::Sleeps);
+                for _ in 0..(slept * 60.) as u32 {
+                    life.lives(1. / 60.);
+                }
+                life.feels(mood);
+                let mut opened = None;
+                for frame in 0..90 {
+                    life.lives(1. / 60.);
+                    let pose = life.pose(1.);
+                    if opened.is_none() && pose.left[1] > 0.8 * open {
+                        opened = Some(frame);
+                    }
+                }
+                let when = format!("{kind:?}, {mood:?} after {slept} s");
+                assert!(opened.is_some_and(|frame| frame < 24), "{when}: {opened:?}");
+                assert!(
+                    life.pose(1.).zeds.iter().all(|zed| zed.much < 0.1),
+                    "{when}: it still snores"
+                );
+            }
+        }
+    }
+}
+
+/// Under reduced motion it is told from one that is awake, and is still.
+#[test]
+fn kept_still_it_is_asleep_all_the_same() {
+    for kind in KINDS {
+        let mut life = settled(kind, Mood::Waits, None);
+        life.keeps_still(true);
+        life.feels(Mood::Sleeps);
+        for _ in 0..240 {
+            life.lives(1. / 60.);
+        }
+        let (before, pose) = (drawn(&life, 17.5, 1.), life.pose(1.));
+        assert_eq!(
+            pose.zeds.iter().filter(|zed| zed.much > 0.9).count(),
+            2,
+            "{kind:?}"
+        );
+        assert!(pose.roll.abs() > 0.1, "{kind:?}");
+        for _ in 0..600 {
+            life.lives(1. / 60.);
+        }
+        assert_eq!(moved(&life, &before), 0, "{kind:?}");
+    }
+}
+
+/// Two of them that touch are no letters any more.
+#[test]
+fn its_letters_keep_apart() {
+    for kind in KINDS {
+        for still in [false, true] {
+            let mut life = settled(kind, Mood::Waits, None);
+            life.keeps_still(still);
+            life.feels(Mood::Sleeps);
+            for frame in 0..120 * 60 {
+                life.lives(1. / 60.);
+                let zeds = life.pose(1.).zeds;
+                let seen: Vec<_> = zeds.iter().filter(|zed| zed.much > 0.1).collect();
+                for (at, one) in seen.iter().enumerate() {
+                    for other in &seen[at + 1..] {
+                        // Half of each, with its thickness.
+                        let both = 1.27 * (one.size + other.size);
+                        let apart = (one.x - other.x).abs().max((one.y - other.y).abs());
+                        assert!(
+                            apart > both,
+                            "{kind:?}, still: {still}, frame {frame}: {apart} of {both}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

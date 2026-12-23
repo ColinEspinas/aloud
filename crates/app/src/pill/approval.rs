@@ -1,34 +1,30 @@
-//! What the agent asks to do, waiting for a yes: fndn's approval card, which
-//! the bar becomes. A small thing is asked on its line.
+//! What waits for a yes. Every question has the same form: what is asked and
+//! its two answers are the first line, always in the same place, and what
+//! there is to read before answering unfolds under it.
 
-use super::{Pill, card::Pops, one::tall};
+use super::{Pill, bar, card::Pops, first, one::tall};
 use crate::{legible, words};
-use agents::Answer;
+use agents::{Answer, Ask};
 use conversation::{Command, Settings, engine::Shown, talk::QUESTION, under_way::Peek};
-use fndn::{ActiveTheme as _, Button, ButtonSize, ButtonVariant, Checkbox, ScrollArea, tokens};
+use fndn::{
+    ActiveTheme as _, Button, ButtonSize, ButtonVariant, Checkbox, Icon, IconName, ScrollArea, tokens,
+};
 use gpui::{
-    AnyElement, Context, InteractiveElement as _, IntoElement as _, ParentElement as _,
+    AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement as _, ParentElement as _, Role,
     StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, px,
 };
 use serde_json::Value;
 use speech::Language;
+use std::time::Duration;
 
 /// The room a command takes: it scrolls, for all of it to be read before it
 /// is allowed.
 const TALLEST: f32 = 160.;
 /// The most characters of it that can be laid out at once.
 const MOST: usize = 20_000;
-/// The most letters of a question asked on the line.
-const LINE: usize = 44;
-/// What can't be undone, or is secret, is never asked in passing.
-const GRAVE: [&str; 6] = [
-    "delet",
-    "remov",
-    "supprim",
-    "effac",
-    "password",
-    "mot de passe",
-];
+/// How long a question is there before an answer to it is one: its answers come
+/// where another button may have been, that was about to be pressed.
+const UNREAD: Duration = Duration::from_millis(400);
 
 /// What is given with a question whose answers have other words: a window is to
 /// be brought to the front, or notes to be taken for the first time.
@@ -36,14 +32,13 @@ const FRONT: &str = "front";
 const NOTES: &str = "notes";
 
 /// The picture of the window it is about, at the most.
-pub const PICTURE: (f32, f32) = (304., 132.);
+pub const PICTURE: (f32, f32) = (bar::ONE - bar::TO_WORDS - AFTER, 132.);
+/// What is left at the right of what there is to read.
+const AFTER: f32 = 10.;
 
-/// The words of the question before notes are taken for the first time, when
-/// that is what is asked: it has a card of its own.
-pub fn asked_for_notes(shown: &Shown) -> Option<String> {
-    let (ask, _) = shown.view.asked.as_ref()?;
-    ask.input.get(NOTES)?;
-    Some(ask.input.get(QUESTION)?.as_str()?.to_string())
+/// Whether it is asked if notes may be taken.
+pub fn is_for_notes(shown: &Shown) -> bool {
+    shown.view.asked.as_ref().is_some_and(|(ask, _)| ask.input.get(NOTES).is_some())
 }
 
 /// What the tool is given that the user is to read: the command as it will
@@ -59,21 +54,75 @@ pub fn detail(input: &Value) -> Option<String> {
     Some(detail)
 }
 
+/// `what` it is to do, as a question.
+fn asked(what: &str, language: Language) -> String {
+    match what.trim().trim_end_matches(['.', '…', ':', ' ']) {
+        "" => language.pick("Can I do this?", "Je peux le faire ?").into(),
+        what if what.ends_with('?') => what.into(),
+        what => format!("{what}{}", language.pick("?", " ?")),
+    }
+}
+
+/// Whether what is asked can't be undone, when it doesn't say so itself.
+fn is_gone(ask: &Ask, title: &str) -> bool {
+    let title = title.to_lowercase();
+    let says = |words: &[&str]| words.iter().any(|word| title.contains(word));
+    if says(&["undone", "irrevers", "irrévers"]) {
+        return false;
+    }
+    let for_good = says(&["for good", "permanently", "forever", "définitiv", "pour de bon", "pour toujours"]);
+    ask.kind == "delete"
+        || ask.input.get("command").and_then(Value::as_str).is_some_and(deletes)
+        || for_good && says(&["delet", "remov", "eras", "supprim", "effac"])
+        || empties(&title)
+}
+
+/// Whether the bin is what is emptied, and not where something empty goes.
+fn empties(title: &str) -> bool {
+    let mut words = title.split(|letter: char| !letter.is_alphanumeric()).filter(|word| !word.is_empty());
+    while let Some(word) = words.next() {
+        if ["empty", "emptying", "vider", "vide"].contains(&word) {
+            let mut after = words.clone().skip_while(|word| ["the", "your", "my", "la", "votre", "ma"].contains(word));
+            if after.next().is_some_and(|word| ["trash", "recycle", "bin", "corbeille"].contains(&word)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether a line of commands deletes files: none of these puts them in the
+/// bin.
+fn deletes(line: &str) -> bool {
+    const DELETES: [&str; 9] =
+        ["rm", "del", "erase", "rd", "rmdir", "ri", "remove-item", "unlink", "shred"];
+    const BEFORE: [&str; 4] = ["sudo", "doas", "xargs", "command"];
+    line.split([';', '|', '&', '\n', '(', '{', '`']).any(|one| {
+        let mut words = one.split_whitespace();
+        let first = words.find(|word| !BEFORE.contains(word) && !word.starts_with('-'));
+        first.is_some_and(|name| DELETES.contains(&name.to_lowercase().as_str()))
+            || first == Some("find") && words.any(|word| word == "-delete")
+    })
+}
+
 /// What is asked.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Approval {
     pub title: String,
-    who: String,
+    /// A sentence about it.
+    text: Option<String>,
     detail: Option<String>,
-    /// It is a question, and not something to allow.
-    asks: bool,
+    /// It can't be undone.
+    gone: bool,
     /// It can be allowed for good.
     lasting: bool,
-    /// It is to bring a window to the front.
-    pub front: bool,
+    /// It can wait: it is asked again later, and isn't refused.
+    waits: bool,
     /// Which of what is under way asks it, and what it sees of its window.
     by: Option<u64>,
     peek: Option<Peek>,
+    /// Who asks, for who doesn't see that something waits.
+    who: String,
 }
 
 impl Approval {
@@ -83,35 +132,56 @@ impl Approval {
         bare(self) == bare(other)
     }
 
-    /// All of its words, for who doesn't see it.
-    pub fn read(&self) -> String {
-        [self.title.as_str(), &self.who, self.detail.as_deref().unwrap_or_default()].join("\n")
+    /// All of its words, for who doesn't see it: that it waits for an answer
+    /// too, which its two buttons say to the others.
+    pub fn read(&self, language: Language) -> String {
+        let gone = self.gone.then(|| cant_be_undone(language));
+        let parts = [Some(self.title.as_str()), self.text.as_deref(), self.detail.as_deref(), gone, Some(&self.who)];
+        parts.into_iter().flatten().collect::<Vec<_>>().join("\n")
+    }
+
+    /// What there is to read before answering.
+    fn reads(&self) -> bool {
+        self.text.is_some() || self.detail.is_some() || self.peek.is_some() || self.gone || self.leaves()
+    }
+
+    /// Whether there is something else to press than its answers.
+    fn leaves(&self) -> bool {
+        self.lasting || self.by.is_some()
     }
 
     pub fn of(shown: &Shown, settings: &Settings) -> Option<Self> {
         let (ask, lasting) = shown.view.asked.as_ref()?;
         let language = settings.manner.language;
-        let text = |name: &str| ask.input.get(name).and_then(Value::as_str);
-        let filled = |text: &&str| !text.trim().is_empty();
-        // The name of a command is the command: it is under what it is for.
-        let front = text(FRONT).is_some();
-        let title = match (text(QUESTION), text("command"), text("description")) {
-            _ if front => language
-                .pick("It needs the window in front", "Il me faut la fenêtre devant")
-                .to_string(),
-            (Some(question), ..) => question.to_string(),
-            (_, Some(_), what) => what
-                .filter(filled)
-                .unwrap_or(language.pick("Run a command", "Lancer une commande"))
-                .to_string(),
-            _ => words::tool(&ask.tool),
-        };
         let agent = settings.agent().name();
+        let given = |name: &str| ask.input.get(name).and_then(Value::as_str);
+        let what = given("description").filter(|what| !what.trim().is_empty());
         // What asks is at something else than the conversation: what about.
         let by = shown.asks_for.and_then(|id| shown.under_way.iter().find(|one| one.id == id));
-        let about = by.map(|one| {
-            text("description").filter(filled).filter(|what| **what != title).unwrap_or(&one.name).to_string()
-        });
+        let name = by.map(|one| one.name.clone());
+        let front = given(FRONT).is_some();
+        let (title, text) = match (given(QUESTION), given("command")) {
+            _ if front => {
+                let title = language.pick("Bring the window to the front?", "Mettre la fenêtre devant ?");
+                (title.to_string(), None)
+            }
+            (Some(question), _) if ask.input.get(NOTES).is_some() => {
+                let (title, text) = first::says(question, agent, language);
+                (title, Some(text))
+            }
+            (Some(question), _) => {
+                (question.to_string(), what.filter(|what| *what != question).map(String::from).or(name))
+            }
+            // The name of a command is the command: it is under what it is for.
+            (_, Some(_)) => {
+                let runs = language.pick("Run this command", "Lancer cette commande");
+                (asked(what.unwrap_or(runs), language), name)
+            }
+            _ => {
+                let tool = words::tool(&ask.tool);
+                (asked(&tool, language), what.filter(|what| *what != tool).map(String::from).or(name))
+            }
+        };
         let who = match (settings.approves_aloud && !shown.muted, language) {
             (true, Language::English) => format!("{agent} is asking. You can say yes or no."),
             (true, Language::French) => {
@@ -120,29 +190,25 @@ impl Approval {
             (false, Language::English) => format!("{agent} is asking."),
             (false, Language::French) => format!("{agent} le demande."),
         };
+        // Yes shows the window already.
+        let by = shown.asks_for.filter(|_| !front);
         Some(Self {
-            title,
-            who: about.unwrap_or(who),
+            gone: is_gone(ask, &title),
+            // A question mark is never alone on its line.
+            title: title.replace(" ?", "\u{a0}?"),
+            text,
             detail: detail(&ask.input),
-            asks: text(QUESTION).is_some(),
             lasting: *lasting,
-            front,
-            by: shown.asks_for,
-            peek: shown.peek.clone().filter(|peek| Some(peek.id) == shown.asks_for),
+            waits: front,
+            by,
+            peek: shown.peek.clone().filter(|peek| Some(peek.id) == by),
+            who,
         })
     }
+}
 
-    /// Whether a line is enough to ask it.
-    pub fn is_small(&self) -> bool {
-        let title = self.title.to_lowercase();
-        self.front
-            || !self.lasting
-            // It has the window it is about to show.
-            && self.by.is_none()
-            && self.detail.is_none()
-            && self.title.chars().count() <= LINE
-            && !GRAVE.iter().any(|word| title.contains(word))
-    }
+fn cant_be_undone(language: Language) -> &'static str {
+    language.pick("This can't be undone.", "C'est irréversible.")
 }
 
 impl Pill {
@@ -154,163 +220,164 @@ impl Pill {
             answer
         };
         self.home.read(cx).tell(Command::Answer(answer));
+        #[cfg(feature = "pictures")]
+        self.answers.set(Some(answer));
         // The keyboard is for the program the user was in again.
         self.gives_keys_back();
     }
 
-    pub(super) fn approval(
-        &self,
-        asked: &Approval,
-        pops: &Pops,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let colors = cx.theme().colors();
-        let mono = cx.theme().mono_family();
+    /// One of its answers is pressed.
+    fn is_answered(&mut self, answer: Answer, cx: &gpui::App) {
+        if self.now().saturating_duration_since(self.asked) >= UNREAD {
+            self.answers(answer, cx);
+        }
+    }
+
+    pub(super) fn question(&self, asked: &Approval, pops: &Pops, cx: &mut Context<Self>) -> AnyElement {
         let language = self.home.read(cx).language();
-        let reading = self.reading.clone();
         let live = pops.live;
         let answer = |answer: Answer| {
             cx.listener(move |pill: &mut Self, _: &gpui::ClickEvent, _, cx| {
                 if live {
-                    pill.answers(answer, cx);
+                    pill.is_answered(answer, cx);
                 }
             })
         };
-        let (deny, allow) = (answer(Answer::Deny), answer(Answer::Allow));
-        let (no, yes) = if asked.asks {
-            (language.pick("No", "Non"), language.pick("Yes", "Oui"))
-        } else {
-            (
-                language.pick("Deny", "Refuser"),
-                language.pick("Allow", "Autoriser"),
+        let no = if asked.waits { language.pick("Later", "Plus tard") } else { language.pick("No", "Non") };
+        let answers = div()
+            .flex()
+            .gap(px(tokens::SPACE_1))
+            .child(
+                Button::new("no")
+                    .label(no)
+                    .variant(ButtonVariant::Ghost)
+                    .size(ButtonSize::Sm)
+                    .on_click(answer(Answer::Deny)),
             )
+            .child(
+                legible::yes(Button::new("yes"), cx.theme())
+                    .label(language.pick("Yes", "Oui"))
+                    .size(ButtonSize::Sm)
+                    .on_click(answer(Answer::Allow)),
+            );
+        let title = div()
+            .py(px(4.))
+            .text_size(px(tokens::TEXT_SM))
+            .line_height(px(20.))
+            .font_weight(FontWeight::MEDIUM)
+            .child(asked.title.clone());
+        div()
+            .id("question")
+            // Which question it is that they answer is heard with them.
+            .role(Role::Group)
+            .aria_label(asked.title.clone())
+            .w(px(bar::ONE))
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(px(tokens::SPACE_2))
+                    .p(px(4.))
+                    .pl(px(bar::TO_WORDS))
+                    .child(div().flex_1().min_w_0().child(pops.part(0, title)))
+                    .child(div().flex_none().child(pops.pressed(1, answers))),
+            )
+            .when(asked.reads(), |all| all.child(self.reads(asked, pops, cx)))
+            .into_any_element()
+    }
+
+    /// What there is to read under the question, one after the other.
+    fn reads(&self, asked: &Approval, pops: &Pops, cx: &mut Context<Self>) -> AnyElement {
+        let (colors, mono) = (cx.theme().colors(), cx.theme().mono_family());
+        let language = self.home.read(cx).language();
+        // They come after the question and its answers.
+        let mut part = 1;
+        let mut next = || {
+            part += 1;
+            part
         };
         div()
             .flex()
             .flex_col()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(tokens::SPACE_2))
-                    .p(px(tokens::SPACE_3))
-                    .pt(px(8.))
-                    .when(asked.by.is_some(), |all| all.gap(px(tokens::SPACE_1)))
-                    .child(pops.part(0, self.title(asked.title.clone(), cx)))
-                    .child(
-                        pops.part(
-                            1,
-                            div()
-                                .text_size(px(tokens::TEXT_SM))
-                                .line_height(px(19.5))
-                                .text_color(colors.ink_2)
-                                .child(asked.who.clone()),
-                        ),
-                    )
-                    .when_some(asked.peek.as_ref(), |all, peek| {
-                        let high = tall(peek, PICTURE);
-                        let picture = self.picture(Some(peek), PICTURE.0, high, cx);
-                        all.child(pops.part(2, div().pt(px(6.)).child(picture)))
-                    })
-                    .when_some(asked.detail.clone(), |action, detail| {
-                        action.child(
-                            pops.pressed(
-                                2,
-                                div()
-                                    .w_full()
-                                    .rounded(px(tokens::RADIUS_CONTROL))
-                                    .bg(colors.inset)
-                                    .font_family(mono)
-                                    .text_size(px(tokens::TEXT_XS))
-                                    .line_height(px(20.))
-                                    .child(Self::keeps(
-                                        ScrollArea::element(
-                                            "command-area",
-                                            div()
-                                                .id("command")
-                                                .max_h(px(TALLEST))
-                                                .overflow_y_scroll()
-                                                .track_scroll(&reading)
-                                                .child(
-                                                    div()
-                                                        .px(px(10.))
-                                                        .py(px(tokens::SPACE_2))
-                                                        .child(detail),
-                                                ),
-                                        )
-                                        .tracking(&reading),
-                                        Some(super::SCROLLS),
-                                        cx,
-                                    )),
-                            ),
-                        )
-                    }),
-            )
-            .child(
-                div()
+            .gap(px(tokens::SPACE_2))
+            .pl(px(bar::TO_WORDS))
+            .pr(px(AFTER))
+            .pt(px(2.))
+            .pb(px(12.))
+            .text_size(px(tokens::TEXT_SM))
+            .line_height(px(19.5))
+            .when_some(asked.text.clone(), |all, text| {
+                all.child(pops.part(next(), div().text_color(colors.ink_2).child(text)))
+            })
+            .when_some(asked.detail.clone(), |all, detail| {
+                let reading = &self.reading;
+                let detail = div().px(px(10.)).py(px(tokens::SPACE_2)).child(detail);
+                let area = div()
+                    .id("command")
+                    .max_h(px(TALLEST))
+                    .overflow_y_scroll()
+                    .track_scroll(reading)
+                    .child(detail);
+                let area = ScrollArea::element("command-area", area).tracking(reading);
+                let inside = div()
+                    .w_full()
+                    .rounded(px(tokens::RADIUS_CONTROL))
+                    .bg(colors.inset)
+                    .font_family(mono)
+                    .text_size(px(tokens::TEXT_XS))
+                    .line_height(px(20.))
+                    .child(Self::keeps(area, Some(super::SCROLLS), cx));
+                all.child(pops.pressed(next(), inside))
+            })
+            .when_some(asked.peek.as_ref(), |all, peek| {
+                all.child(pops.part(next(), self.picture(Some(peek), PICTURE.0, tall(peek, PICTURE), cx)))
+            })
+            .when(asked.gone, |all| {
+                let warns = div()
                     .flex()
                     .items_center()
-                    .gap(px(tokens::SPACE_3))
-                    .p(px(8.))
-                    .when_some(asked.by, |footer, by| {
-                        let shows = Button::new("show-me")
-                            .label(words::show_me(language))
-                            .variant(ButtonVariant::Ghost)
-                            .size(ButtonSize::Sm)
-                            .on_click(cx.listener(move |pill, _, _, cx| {
-                                if live {
-                                    pill.shows_me(by, cx);
-                                }
-                            }));
-                        footer.child(pops.pressed(3, div().ml(px(-28.)).child(shows)))
-                    })
-                    .when(asked.lasting, |footer| {
-                        footer.child(
-                            pops.pressed(
-                                3,
-                                div().pl(px(2.)).child(
-                                    Checkbox::new("always", self.always)
-                                        .label(language.pick("Always", "Toujours"))
-                                        .on_change({
-                                            let pill = cx.entity().downgrade();
-                                            move |always, _, cx| {
-                                                let _ = pill.update(cx, |pill, cx| {
-                                                    pill.always = always;
-                                                    cx.notify();
-                                                });
-                                            }
-                                        }),
-                                ),
-                            ),
-                        )
-                    })
-                    .child(div().flex_1())
-                    .child(
-                        div()
-                            .flex()
-                            .flex_none()
-                            .gap(px(6.))
-                            .child(
-                                pops.pressed(
-                                    4,
-                                    Button::new("deny")
-                                        .label(no)
-                                        .variant(ButtonVariant::Ghost)
-                                        .size(ButtonSize::Sm)
-                                        .on_click(deny),
-                                ),
-                            )
-                            .child(
-                                pops.pressed(
-                                    5,
-                                    legible::yes(Button::new("allow"), cx.theme())
-                                        .label(yes)
-                                        .size(ButtonSize::Sm)
-                                        .on_click(allow),
-                                ),
-                            ),
-                    ),
-            )
+                    .gap(px(6.))
+                    .child(Icon::new(IconName::Warning).size(px(14.)).color(colors.red))
+                    .child(cant_be_undone(language));
+                all.child(pops.part(next(), warns))
+            })
+            .when(asked.leaves(), |all| all.child(pops.part(next(), self.leaves(asked, pops.live, cx))))
+            .into_any_element()
+    }
+
+    /// What there is to press besides its answers.
+    fn leaves(&self, asked: &Approval, live: bool, cx: &mut Context<Self>) -> AnyElement {
+        let language = self.home.read(cx).language();
+        let always = asked.lasting.then(|| {
+            let pill = cx.entity().downgrade();
+            Checkbox::new("always", self.always)
+                .label(language.pick("Always", "Toujours"))
+                .on_change(move |always, _, cx| {
+                    let _ = pill.update(cx, |pill, cx| {
+                        pill.always = always;
+                        cx.notify();
+                    });
+                })
+        });
+        let shows = asked.by.map(|by| {
+            Button::new("show-me")
+                .label(words::show_me(language))
+                .variant(ButtonVariant::Ghost)
+                .size(ButtonSize::Sm)
+                .on_click(cx.listener(move |pill, _, _, cx| {
+                    if live {
+                        pill.shows_me(by, cx);
+                    }
+                }))
+        });
+        div()
+            .flex()
+            .items_center()
+            .gap(px(tokens::SPACE_3))
+            .min_h(px(20.))
+            .children(always.map(|always| div().occlude().child(always)))
+            // Its words are under the others.
+            .children(shows.map(|shows| div().ml(px(-12.)).occlude().child(shows)))
             .into_any_element()
     }
 }
@@ -320,15 +387,26 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn ask(input: Value) -> Ask {
+        Ask { tool: String::new(), input, kind: String::new(), name: String::new() }
+    }
+
+    fn of(ask: Ask, language: Language) -> Approval {
+        let mut shown = Shown::default();
+        shown.view.asked = Some((ask, false));
+        let mut settings = Settings::default();
+        settings.manner.language = language;
+        Approval::of(&shown, &settings).expect("a question")
+    }
+
     #[test]
     fn what_work_behind_asks_says_what_it_is_about() {
-        use agents::Ask;
         use conversation::under_way::{Stands, UnderWay, What};
         let mut shown = Shown::default();
         let mut asks = |input| {
-            let ask = Ask { tool: String::new(), input, kind: String::new(), name: String::new() };
-            shown.view.asked = Some((ask, false));
+            shown.view.asked = Some((ask(input), false));
             shown.asks_for = Some(3);
+            shown.peek = Some(Peek { id: 3, wide: 1, high: 1, pixels: vec![0; 4].into() });
             shown.under_way = vec![UnderWay {
                 id: 3,
                 what: What::Behind { window: "Registration".into() },
@@ -340,12 +418,83 @@ mod tests {
             Approval::of(&shown, &Settings::default()).expect("a question")
         };
         let bare = asks(json!({ QUESTION: "Send the registration?" }));
-        assert_eq!((bare.who.as_str(), bare.is_small()), ("Filling in the form", false));
+        assert_eq!((bare.text.as_deref(), bare.by), (Some("Filling in the form"), Some(3)));
+        assert!(bare.peek.is_some());
         let full = asks(json!({ QUESTION: "Send it?", "description": "Milo, 120 a year." }));
-        assert_eq!(full.who, "Milo, 120 a year.");
-        // The window it needs is asked for on the line, in the same words.
+        assert_eq!(full.text.as_deref(), Some("Milo, 120 a year."));
+        // The window it needs is a line, in the same words whatever it is: yes
+        // shows it, and no is only for now.
         let front = asks(json!({ QUESTION: "The form: can I bring it up?", FRONT: "Registration" }));
-        assert_eq!((front.title.as_str(), front.is_small()), ("It needs the window in front", true));
+        assert_eq!(front.title, "Bring the window to the front?");
+        assert!(front.waits && !front.reads());
+    }
+
+    #[test]
+    fn whatever_is_asked_is_a_question() {
+        let run = |what: &str| ask(json!({ "command": "cargo test", "description": what }));
+        let edit = Ask { tool: "Write `notes.md`".into(), ..ask(json!({ "file_path": "/home/me/notes.md" })) };
+        for (ask, english, french) in [
+            (run("Run the parser's tests."), "Run the parser's tests?", "Run the parser's tests\u{a0}?"),
+            (run("Shall I test it?"), "Shall I test it?", "Shall I test it?"),
+            (run(" "), "Run this command?", "Lancer cette commande\u{a0}?"),
+            (edit, "Write notes.md?", "Write notes.md\u{a0}?"),
+            (ask(Value::Null), "Can I do this?", "Je peux le faire\u{a0}?"),
+        ] {
+            assert_eq!(of(ask.clone(), Language::English).title, english);
+            assert_eq!(of(ask, Language::French).title, french);
+        }
+        // What there is to read is under it.
+        let runs = of(run("Run the tests"), Language::English);
+        assert_eq!((runs.detail.as_deref(), runs.text), (Some("cargo test"), None));
+        // The rest of what is said out loud too, before notes are taken.
+        let notes = json!({ NOTES: true, QUESTION: "Do the others know? All is written down." });
+        let notes = of(ask(notes), Language::English);
+        assert_eq!(notes.title, "Do the others know?");
+        assert!(notes.text.is_some_and(|text| text.starts_with("All is written down. ")));
+    }
+
+    #[test]
+    fn what_can_t_be_undone_says_so() {
+        let question = |words: &str| ask(json!({ QUESTION: words }));
+        let command = |line: &str| ask(json!({ "command": line }));
+        for ask in [
+            question("Can I delete this for good?"),
+            question("Je peux supprimer ceci définitivement ?"),
+            question("Vider la corbeille ?"),
+            question("Can I empty the Recycle Bin?"),
+            command("rm -rf build"),
+            command("cd a && sudo rm -r b"),
+            command("Get-ChildItem *.log | Remove-Item"),
+            command("find . -name '*.log' -print0 | xargs -0 rm"),
+            command("find . -name '*.log' -delete"),
+            Ask { kind: "delete".into(), ..ask(json!({ "file_path": "/home/me/notes.md" })) },
+        ] {
+            assert!(of(ask.clone(), Language::French).gone, "{ask:?}");
+        }
+        for ask in [
+            // It may be in the bin.
+            question("Delete the three drafts?"),
+            question("Move video.mp4 to the recycle bin?"),
+            question("Put the empty folder in the trash?"),
+            question("Send it for good?"),
+            question("It says: This can't be undone. Can I press Delete for good?"),
+            command("git rm a.txt"),
+            command("docker run --rm a"),
+            command("echo rm"),
+        ] {
+            assert!(!of(ask.clone(), Language::English).gone, "{ask:?}");
+        }
+    }
+
+    #[test]
+    fn who_doesn_t_see_it_is_told_that_it_waits() {
+        for language in Language::ALL {
+            let asked = of(ask(json!({ "command": "rm a.txt", "description": "Delete it" })), language);
+            let read = asked.read(language);
+            let parts: Vec<&str> = read.lines().collect();
+            assert_eq!(parts[..3], [asked.title.as_str(), "rm a.txt", cant_be_undone(language)]);
+            assert!(parts[3].starts_with("Claude "), "{read}");
+        }
     }
 
     #[test]

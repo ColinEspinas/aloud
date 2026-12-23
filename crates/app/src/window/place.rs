@@ -65,7 +65,7 @@ pub fn write(folder: &Path, left: &Left) {
             Page::Settings => "settings",
             Page::Entry(id) => id,
             // Its number means nothing at the next start.
-            Page::Left | Page::UnderWay(_) => "",
+            Page::Left | Page::All | Page::UnderWay(_) => "",
         },
     });
     if let Err(error) = fs::write(folder.join(FILE), kept.to_string()) {

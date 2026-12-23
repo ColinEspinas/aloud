@@ -147,6 +147,7 @@ pub struct Button {
     keys: Option<FocusHandle>,
     open: bool,
     caret: bool,
+    leads_on: bool,
     progress: Option<f32>,
     icon_size: Option<f32>,
     busy: bool,
@@ -175,6 +176,7 @@ impl Button {
             keys: None,
             open: false,
             caret: false,
+            leads_on: false,
             progress: None,
             icon_size: None,
             busy: false,
@@ -290,6 +292,13 @@ impl Button {
     /// the one chosen its label.
     pub fn caret(mut self, caret: bool) -> Self {
         self.caret = caret;
+        self
+    }
+
+    /// Ends the label with a caret to the right, in its ink: the button leads
+    /// to more of what it is beside.
+    pub fn leads_on(mut self) -> Self {
+        self.leads_on = true;
         self
     }
 
@@ -522,6 +531,9 @@ impl RenderOnce for Button {
                         .size(px(10.))
                         .color(colors.ink_3),
                 )
+            })
+            .when(self.leads_on, |button| {
+                button.child(Icon::new(IconName::CaretRight).size(px(11.)))
             })
             // The ring follows the button's corners, and is neither faded
             // nor part of the button's shape.

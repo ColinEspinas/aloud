@@ -248,6 +248,9 @@ async fn all(folder: &Path, cx: &mut AsyncApp) -> anyhow::Result<()> {
     if only("--edges") {
         return edges::all(folder, cx).await;
     }
+    if only("--asleep") {
+        return film::asleep(folder, cx).await;
+    }
     if only("--film") {
         return film::all(folder, cx).await;
     }
@@ -262,6 +265,12 @@ async fn all(folder: &Path, cx: &mut AsyncApp) -> anyhow::Result<()> {
     }
     if only("--voices") {
         return voices::all(folder, cx).await;
+    }
+    if only("--keys") {
+        return window::keys(folder, cx).await;
+    }
+    if only("--window") {
+        return window::all(folder, cx).await;
     }
     if only("--permissions") {
         return permissions(folder, cx).await;

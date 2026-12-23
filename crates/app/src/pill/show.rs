@@ -3,7 +3,7 @@
 
 use super::{
     approval::{self, Approval},
-    first,
+    bar,
     one::{self, Part},
     setup::{self, Does, Step},
     written,
@@ -58,11 +58,6 @@ pub enum End {
     /// Ends one of what is under way.
     Ends(u64),
     Retry,
-    No,
-    Yes,
-    /// The same answers, when a window is to be brought to the front.
-    Later,
-    BringUp,
     ShowMe(u64),
     Undo(u64),
     /// The window, on the notes that are ready.
@@ -86,12 +81,11 @@ pub enum Mark {
 /// What the bar becomes when a line isn't enough.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Card {
+    /// What waits for a yes, in the one form every question has.
     Approval(Approval),
     Step(Step),
     Told(String),
     Answer(String),
-    /// What taking notes asks of the user, said once.
-    First(String),
     /// The field to write in, and all there is behind the ball.
     One(Vec<Part>),
 }
@@ -109,15 +103,35 @@ impl Card {
 }
 
 impl Card {
+    /// How wide it is.
+    pub fn wide(&self) -> f32 {
+        match self {
+            Self::Approval(_) | Self::One(_) => bar::ONE,
+            Self::Step(_) | Self::Told(_) | Self::Answer(_) => bar::CARD,
+        }
+    }
+
+    /// What is asked, on a card of its own or over the field.
+    pub fn asked(&self) -> Option<&Approval> {
+        match self {
+            Self::Approval(asked) => Some(asked),
+            Self::One(parts) => parts.iter().find_map(|part| match part {
+                Part::Asks(asked) => Some(asked),
+                _ => None,
+            }),
+            _ => None,
+        }
+    }
+
     /// All of its words, for who doesn't see it.
     fn read(&self, language: Language) -> Option<String> {
         let all = match self {
-            Self::Approval(asked) => asked.read(),
+            Self::Approval(asked) => asked.read(language),
             Self::Step(step) => [step.title.as_str(), &step.why].join("\n"),
             Self::Told(words) | Self::Answer(words) => words.clone(),
-            Self::First(why) => format!("{}\n{why}", first::title(language)),
-            // Each of its parts says what it holds.
-            Self::One(_) => return None,
+            // Each of its parts says what it holds. That a question came is
+            // told all the same.
+            Self::One(_) => self.asked()?.read(language),
         };
         Some(all.trim().to_string())
     }
@@ -152,7 +166,7 @@ impl Show {
             return card.read(language).map(|words| (words, comes));
         }
         let calls = self.ends.iter().any(|end| {
-            matches!(end, End::Yes | End::BringUp | End::Retry | End::ShowMe(_) | End::Undo(_) | End::Open | End::TakeNotes)
+            matches!(end, End::Retry | End::ShowMe(_) | End::Undo(_) | End::Open | End::TakeNotes)
         });
         let words = match self.says.text.trim() {
             "" => words::status(status, language),
@@ -398,7 +412,7 @@ impl Past {
             self.offers = shown.in_call.then_some(None);
         }
         let taken = shown.under_way.iter().any(|one| matches!(one.what, What::Notes { .. }));
-        if taken || approval::asked_for_notes(shown).is_some() {
+        if taken || approval::is_for_notes(shown) {
             self.offers = None;
         }
         if self.done.is_some() && self.done != shown.news {
@@ -545,7 +559,7 @@ impl Past {
             Card::Told(_) => self.told = None,
             Card::Answer(answer) => self.read = Some(answer.clone()),
             Card::Step(step) => self.declined = Some(step.title.clone()),
-            Card::Approval(_) | Card::First(_) | Card::One(_) => {}
+            Card::Approval(_) | Card::One(_) => {}
         }
     }
 
@@ -579,16 +593,14 @@ impl Past {
     /// The card there is, whatever the words.
     fn card(&self, seen: &Seen) -> Option<Card> {
         let status = seen.shown.view.status;
+        let asked = Approval::of(seen.shown, seen.settings);
         if seen.writing {
             let language = seen.settings.manner.language;
-            return Some(Card::One(one::parts(seen.shown, seen.opened, seen.clock, language)));
+            let parts = one::parts(seen.shown, seen.opened, seen.clock, language);
+            return Some(Card::One(one::asked_over(parts, asked)));
         }
-        if let Some(asked) = approval::asked_for_notes(seen.shown) {
-            let language = seen.settings.manner.language;
-            return Some(Card::First(first::why(&asked, seen.settings.agent().name(), language)));
-        }
-        if let Some(asked) = Approval::of(seen.shown, seen.settings) {
-            return (!asked.is_small()).then_some(Card::Approval(asked));
+        if let Some(asked) = asked {
+            return Some(Card::Approval(asked));
         }
         if let Some((step, true)) = self.step(seen) {
             // What comes can wait for what is told to be read.
@@ -697,9 +709,6 @@ impl Past {
             shimmers: true,
         };
         let status = words::status(view.status, language);
-        if let Some(asked) = Approval::of(seen.shown, seen.settings) {
-            return (plain(&asked.title), None);
-        }
         if let Some((step, true)) = self.step(seen)
             && is_short(&step)
         {
@@ -772,13 +781,6 @@ impl Past {
 
     fn ends(&self, seen: &Seen) -> Vec<End> {
         let status = seen.shown.view.status;
-        if let Some(asked) = Approval::of(seen.shown, seen.settings) {
-            return match (asked.is_small(), asked.front) {
-                (false, _) => Vec::new(),
-                (_, true) => vec![End::Later, End::BringUp],
-                _ => vec![End::No, End::Yes],
-            };
-        }
         let mut ends = Vec::new();
         if let Some((step, true)) = self.step(seen)
             && is_short(&step)
@@ -1005,22 +1007,22 @@ mod tests {
     }
 
     #[test]
-    fn a_small_question_is_on_the_line_and_a_grave_one_a_card() {
+    fn every_question_has_the_same_form() {
         let mut asks = shown(Status::Asking, Vec::new());
-        asks.view.asked = Some((ask(json!({ "question": "Can I send it?" })), false));
-        let small = show(&asks);
-        assert_eq!(
-            (small.card, small.says.text.as_str()),
-            (None, "Can I send it?")
-        );
-        assert_eq!(small.ends, [End::No, End::Yes]);
         for (input, lasting) in [
+            (json!({ "question": "Can I send it?" }), false),
             (json!({ "question": "Can I delete this for good?" }), false),
-            (json!({ "command": "ls" }), false),
             (json!({ "question": "Can I send it?" }), true),
+            (json!({ "command": "ls" }), false),
+            // Whose answers had other words, or a card of its own.
+            (json!({ "question": "Can I?", "front": "Registration" }), false),
+            (json!({ "question": "Do they know? It is written.", "notes": true }), false),
         ] {
-            asks.view.asked = Some((ask(input), lasting));
-            assert!(matches!(show(&asks).card, Some(Card::Approval(_))));
+            asks.view.asked = Some((ask(input.clone()), lasting));
+            let show = show(&asks);
+            // Its answers are in it, and nothing is beside it.
+            assert!(matches!(show.card, Some(Card::Approval(_))), "{input}");
+            assert_eq!((show.card.map(|card| card.wide()), show.ends, show.says), (Some(bar::ONE), vec![], Says::default()));
         }
     }
 
@@ -1043,8 +1045,11 @@ mod tests {
             };
             past.shows(&seen, now).card
         };
-        assert!(matches!(card(&past, &all, true), Some(Card::One(_))));
-        assert!(matches!(card(&past, &all, false), Some(Card::Approval(_))));
+        // While they write, it comes over that.
+        let over = card(&past, &all, true).expect("the field");
+        assert!(matches!(&over, Card::One(parts) if parts.contains(&Part::Field { jots: false })));
+        let alone = card(&past, &all, false).expect("a question");
+        assert!(matches!(alone, Card::Approval(_)) && alone.asked() == over.asked());
         all.view.asked = None;
         let told = card(&past, &all, false).expect("what was told");
         assert_eq!(told, Card::Told("No network.".into()));
@@ -1407,20 +1412,6 @@ mod tests {
     }
 
     #[test]
-    fn a_window_needed_in_front_is_asked_for_on_the_line() {
-        let mut asks = shown(Status::Asking, Vec::new());
-        asks.view.asked = Some((ask(json!({ "question": "Can I?", "front": "Registration" })), false));
-        asks.asks_for = Some(1);
-        asks.under_way = vec![form()];
-        let line = show(&asks);
-        assert_eq!((line.says.text.as_str(), line.card), ("It needs the window in front", None));
-        assert_eq!(line.ends, [End::Later, End::BringUp]);
-        // And notes, for the first time, on a card that says what that asks.
-        asks.view.asked = Some((ask(json!({ "question": "Can I?", "notes": true })), false));
-        assert!(matches!(show(&asks).card, Some(Card::First(_))));
-    }
-
-    #[test]
     fn what_is_missing_waits_unless_it_can_do_without() {
         let mut missing = shown(Status::Starting, Vec::new());
         missing.missing = Model::needed(true).to_vec();
@@ -1580,10 +1571,18 @@ mod tests {
         assert_eq!(read(&is), ("No network.".into(), true));
         let mut asks = shown(Status::Asking, Vec::new());
         asks.view.asked = Some((ask(json!({ "question": "Can I send it?" })), false));
-        assert_eq!(read(&asks), ("Can I send it?".into(), true));
+        assert_eq!(read(&asks), ("Can I send it?\nClaude is asking. You can say yes or no.".into(), true));
         asks.view.asked = Some((ask(json!({ "command": "ls -a" })), false));
         let (words, says) = read(&asks);
-        assert!(says && words.ends_with("ls -a"), "{words}");
+        assert!(says && words.contains("ls -a\nClaude is asking."), "{words}");
+        // While they write too.
+        let settings = Settings::default();
+        let writes = Seen { writing: true, ..seen(&asks, &settings) };
+        let over = Past::default().shows(&writes, Instant::now());
+        assert_eq!(over.read(Status::Asking, Language::English), Some((words, true)));
+        let nothing = Seen { shown: &is, ..writes };
+        let over = Past::default().shows(&nothing, Instant::now());
+        assert_eq!(over.read(Status::Listening, Language::English), None);
         // The voice says these.
         let mut speaks = shown(Status::Speaking, Vec::new());
         speaks.saying = Some("Hello".into());

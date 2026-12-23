@@ -123,7 +123,7 @@ pub fn asked(question: risk::Question, language: Language) -> (Question, Ask) {
                 "It needs the window in front. Can I bring it up?",
                 "Il me faut la fenêtre devant. Je peux l'y mettre ?",
             );
-            // It is answered with "Later", or "Bring it up".
+            // It is answered with "Later", or yes.
             return (own(), ask(json!({ QUESTION: words, FRONT: title })));
         }
         Of::Said(words) => words,

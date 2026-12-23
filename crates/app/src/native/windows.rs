@@ -344,6 +344,16 @@ impl Native {
         let _ = unsafe { PostMessageW(Some(self.handle()), message, WPARAM(0), there) };
     }
 
+    /// Has the window take the pointer as there, at once, in its own pixels:
+    /// it is under it until the system says it isn't, which is right after.
+    #[cfg(feature = "pictures")]
+    pub fn is_pointed_at(self, x: u16, y: u16) {
+        use windows::Win32::UI::WindowsAndMessaging::WM_MOUSEMOVE;
+        let there = LPARAM((u32::from(x) | u32::from(y) << 16) as isize);
+        // SAFETY: the window is this thread's own.
+        unsafe { SendMessageW(self.handle(), WM_MOUSEMOVE, None, Some(there)) };
+    }
+
     pub fn area(self) -> Option<Area> {
         let mut rect = RECT::default();
         // SAFETY: `rect` is written to during the call only.

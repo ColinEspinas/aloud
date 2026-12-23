@@ -48,7 +48,6 @@ use crate::{
     window::{self, Page},
     words,
 };
-use agents::Answer;
 use conversation::{Command, Settings, Status, library::Of, settings::Place, talk::By, under_way::{Peek, What}};
 use fndn::{
     ActiveTheme as _, Button, ButtonSize, ButtonVariant, Elevated as _, Icon, IconName, Kbd,
@@ -368,6 +367,8 @@ pub struct Pill {
     /// seen.
     spoken: usize,
     asks: bool,
+    /// When what is asked was first shown.
+    asked: Instant,
     /// What sees them press the ball in it, which closes it.
     on_ball: bool,
     /// What work behind sees of its window, as it is drawn.
@@ -412,6 +413,9 @@ pub struct Pill {
     /// The instant it is drawn at, for a picture.
     #[cfg(feature = "pictures")]
     at: Option<Instant>,
+    /// The last answer given in it.
+    #[cfg(feature = "pictures")]
+    pub answers: std::cell::Cell<Option<agents::Answer>>,
 }
 
 /// The square of the button that stops, `.0` as large as it is to be, and of
@@ -504,6 +508,7 @@ impl Pill {
             opened: None,
             spoken: 0,
             asks: false,
+            asked: Instant::now(),
             on_ball: false,
             peeked: None,
             keyboard: None,
@@ -531,6 +536,8 @@ impl Pill {
             felt: None,
             #[cfg(feature = "pictures")]
             at: None,
+            #[cfg(feature = "pictures")]
+            answers: std::cell::Cell::new(None),
         }
     }
 
@@ -648,9 +655,6 @@ impl Pill {
     /// Takes in that the conversation changed.
     fn follow(&mut self, cx: &mut Context<Self>) {
         let home = self.home.read(cx);
-        if home.shown.view.asked.is_none() {
-            self.always = false;
-        }
         if home.hidden && (home.shown.view.asked.is_some() || one::takes_notes(&home.shown)) {
             // It waits for the user, who couldn't know of it. And what others
             // say is never written down without a sign of it.
@@ -667,8 +671,9 @@ impl Pill {
     }
 
     /// The card closes once the user said something with it open, or something
-    /// is asked of them: neither the answer nor the question would be seen
-    /// behind it. What they write in it keeps it.
+    /// is asked of them: the answer wouldn't be seen behind it, and the question
+    /// is all there is then. What they write in it keeps it: the question comes
+    /// over that.
     fn gives_room(&mut self, cx: &mut Context<Self>) {
         let view = &self.home.read(cx).shown.view;
         let spoken = view.lines.iter().filter(|line| line.by == By::User).count();
@@ -735,6 +740,17 @@ impl Pill {
         ball.says.clone_from(&show.says);
         drop(ball);
         let changed = show != self.show;
+        if changed {
+            let asked = [&self.show, &show].map(|show| show.card.as_ref().and_then(Card::asked));
+            let same = match asked {
+                [Some(was), Some(is)] => was.is_as(is),
+                [was, is] => was.is_none() && is.is_none(),
+            };
+            if !same {
+                // What was ticked was for the one before.
+                (self.asked, self.always) = (now, false);
+            }
+        }
         self.show = show;
         changed
     }
@@ -1276,10 +1292,11 @@ impl Pill {
     }
 
     /// Pressed where there is nothing else to press: the card opens, and closes
-    /// from the ball.
+    /// from the ball. So it does under what is asked.
     fn is_pressed(&mut self, cx: &mut Context<Self>) {
         match &self.show.card {
             None => self.write(true, cx),
+            Some(Card::Approval(_)) if self.on_ball => self.write(true, cx),
             Some(Card::One(_)) if self.on_ball => self.write(false, cx),
             _ => {}
         }
@@ -1290,7 +1307,8 @@ impl Pill {
         let bar = self.face.borrow().shapes.first().copied().unwrap_or_default();
         let ball = Bounds::new(bar.origin, size(px(bar::HIGH), px(bar::HIGH)));
         self.on_ball = ball.contains(&at);
-        self.show.card.is_none() || self.on_ball && matches!(self.show.card, Some(Card::One(_)))
+        self.show.card.is_none()
+            || self.on_ball && matches!(self.show.card, Some(Card::Approval(_) | Card::One(_)))
     }
 
     /// Opens the one card, or closes it.
@@ -1319,9 +1337,8 @@ impl Pill {
         cx.notify();
     }
 
-    /// Opens the window, on one of what was before when it is known.
-    fn opens_window(&mut self, entry: Option<&str>, cx: &mut Context<Self>) {
-        let page = entry.map_or(Page::Left, |id| Page::Entry(id.into()));
+    /// Opens the window on a page, and leaves the card.
+    fn opens_window(&mut self, page: Page, cx: &mut Context<Self>) {
         window::open(&self.home, page, cx);
         self.write(false, cx);
     }
@@ -1398,9 +1415,6 @@ impl Pill {
         let labelled = |id: &'static str, label: &'static str, variant: ButtonVariant| {
             Button::new(id).label(label).variant(variant).size(ButtonSize::Sm)
         };
-        let says = |id: &'static str, label: &'static str| {
-            legible::yes(Button::new(id), theme).label(label).size(ButtonSize::Sm)
-        };
         // As high as a button, for what isn't one.
         let beside = || div().flex().items_center().h(px(28.));
         // What is filled is a little further from the words than what isn't.
@@ -1468,18 +1482,6 @@ labelled("retry", language.pick("Try again", "Réessayer"), ButtonVariant::Secon
                 .on_click(on(|pill, cx| pill.home.read(cx).tell(Command::TryAgain)))
                 .into_any_element(),
             ),
-            End::No => labelled("no", language.pick("No", "Non"), ButtonVariant::Ghost)
-                .on_click(on(|pill, cx| pill.answers(Answer::Deny, cx)))
-                .into_any_element(),
-            End::Yes => says("yes", language.pick("Yes", "Oui"))
-                .on_click(on(|pill, cx| pill.answers(Answer::Allow, cx)))
-                .into_any_element(),
-            End::Later => labelled("later", language.pick("Later", "Plus tard"), ButtonVariant::Ghost)
-                .on_click(on(|pill, cx| pill.answers(Answer::Deny, cx)))
-                .into_any_element(),
-            End::BringUp => says("bring-up", language.pick("Bring it up", "La mettre devant"))
-                .on_click(on(|pill, cx| pill.answers(Answer::Allow, cx)))
-                .into_any_element(),
             End::ShowMe(one) => apart(
 labelled("shows", words::show_me(language), ButtonVariant::Secondary)
                 .on_click(on_one(one, |pill, one, cx| {
@@ -1501,12 +1503,14 @@ labelled("opens", language.pick("Open", "Ouvrir"), ButtonVariant::Secondary)
                     let earlier = &pill.home.read(cx).shown.earlier;
                     let last = earlier.iter().find(|entry| entry.of == Of::Meeting);
                     let last = last.map(|entry| entry.id.clone());
-                    pill.opens_window(last.as_deref(), cx);
+                    pill.opens_window(last.map_or(Page::All, Page::Entry), cx);
                 }))
                 .into_any_element(),
             ),
             End::TakeNotes => apart(
-says("take-notes", language.pick("Take notes", "Prendre des notes"))
+legible::yes(Button::new("take-notes"), theme)
+                .label(language.pick("Take notes", "Prendre des notes"))
+                .size(ButtonSize::Sm)
                 // The first time, it asks whether the others know.
                 .on_click(on(|pill, cx| pill.home.read(cx).tell(Command::TakeNotes)))
                 .into_any_element(),
@@ -1879,17 +1883,16 @@ impl Render for Pill {
                     .iter_mut()
                     .map(|end| f32::from(measured(end, None, window, cx).width))
                     .collect();
-                let high: Vec<f32> = cards
-                    .iter_mut()
-                    .map(|card| f32::from(measured(card, Some(bar::CARD), window, cx).height))
+                let pieces = face.pieces.0.iter().zip(&mut cards);
+                let high: Vec<f32> = pieces
+                    .map(|(piece, card)| f32::from(measured(card, Some(piece.card.wide()), window, cx).height))
                     .collect();
-                let card = face
-                    .pieces
-                    .0
-                    .iter()
-                    .zip(&high)
-                    .find(|(piece, _)| !piece.gone && !matches!(piece.card, Card::One(_)))
-                    .map(|(_, high)| *high);
+                let there = face.pieces.0.iter().zip(&high).filter(|(piece, _)| !piece.gone);
+                let high_of = |is: fn(&Card) -> bool| {
+                    there.clone().find(|(piece, _)| is(&piece.card)).map(|(_, high)| *high)
+                };
+                let asks = high_of(|card| matches!(card, Card::Approval(_)));
+                let card = high_of(|card| !matches!(card, Card::Approval(_) | Card::One(_)));
                 // On whole pixels, for the lines between them to be sharp.
                 let sharp = window.scale_factor();
                 let high: Vec<f32> = parts
@@ -1898,7 +1901,8 @@ impl Render for Pill {
                     .map(|high| (high * sharp).round() / sharp)
                     .collect();
                 let one = matches!(show.card, Some(Card::One(_)))
-                    .then(|| face.folds.measured(&high, still, now));
+                    .then(|| face.folds.measured(&high, still, now))
+                    .or(asks);
                 let holds_now = Holds {
                     ball: ball.is_home(now),
                     words: face.words.width(),
@@ -1912,7 +1916,8 @@ impl Render for Pill {
                     ends: face.row.measured(&wide, still, now),
                     card,
                     one,
-                    about,
+                    // Over what the user writes, it stays where they do.
+                    about: about.filter(|_| asks.is_some()),
                     held,
                 };
                 face.bar.holds(&holds_now, &rests, now);

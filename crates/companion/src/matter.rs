@@ -9,7 +9,7 @@ pub mod nebula;
 pub mod veil;
 
 use crate::Kind;
-use crate::life::{EVERY, HEARD, Pose};
+use crate::life::{EVERY, HEARD, Pose, ZEDS, Zed};
 use crate::wide::lanes::{Lanes, WIDEST};
 use crate::wide::{All as _, C, Colors as _, F, I, Light, Over, length, light, over};
 use std::f64::consts::TAU;
@@ -237,6 +237,9 @@ pub struct Scene<'a> {
     right: Eye,
     said: [f32; HEARD],
     heard: [f32; HEARD],
+    zeds: [Zed; ZEDS],
+    /// Their color.
+    pale: Light,
 }
 
 #[derive(Clone, Copy)]
@@ -304,7 +307,36 @@ impl<'a> Scene<'a> {
             right: eye(1., pose.right),
             said: pose.said.map(|loud| loud * pose.speaks.max(0.)),
             heard: pose.heard.map(|loud| loud * pose.listens.max(0.)),
+            zeds: pose.zeds,
+            pale: [0.; 3],
         }
+    }
+
+    /// The letters that leave it as it sleeps, over the rest.
+    #[inline(always)]
+    fn zeds<L: Lanes>(&self, x: F<L>, y: F<L>, under: Over<L>) -> Over<L> {
+        let mut all = under;
+        for zed in self.zeds.iter().filter(|zed| zed.much > 0.) {
+            let turn = Turn::by(zed.turn.into());
+            let (u, v) = turn.of(x - zed.x, y - zed.y);
+            // Two lines, and the one that goes from one to the other.
+            const HALF: f32 = std::f32::consts::FRAC_1_SQRT_2;
+            let lines = length((u.abs() - zed.size).max(0.), v.abs() - zed.size);
+            let (along, across) = ((u + v) * HALF, (u - v) * HALF);
+            let slant = length((along.abs() - zed.size / HALF).max(0.), across);
+            let thick = zed.size * 0.27;
+            let ink = (lines.min(slant) - thick).step(self.dot * 0.75, -self.dot * 0.75);
+            all = over((C::of(self.pale), ink * (zed.much * 0.85)), all);
+        }
+        all
+    }
+
+    /// Whether one of them is on a row of the picture.
+    fn has_zeds(&self, high: f32, low: f32) -> bool {
+        let is = |zed: &&Zed| {
+            zed.much > 0. && zed.y - 1.7 * zed.size < high && zed.y + 1.7 * zed.size > low
+        };
+        self.zeds.iter().any(|zed| is(&zed))
     }
 
     #[inline(always)]
@@ -406,6 +438,21 @@ pub trait Matter {
     fn at<L: Lanes>(&self, scene: &Scene, x: F<L>, y: F<L>) -> Over<L>;
 }
 
+/// The color of what leaves it asleep: one of its own, to be read on what the
+/// screen is of.
+fn pale(kind: Kind, dark: bool) -> Light {
+    match (kind, dark) {
+        (Kind::Drop, true) => light(0xff_c4_a0),
+        (Kind::Drop, false) => light(0xd8_3a_78),
+        (Kind::Veil, true) => light(0xa6_ec_e4),
+        (Kind::Veil, false) => light(0x1a_7f_c4),
+        (Kind::Mochi, true) => light(0xc3_cc_ff),
+        (Kind::Mochi, false) => light(0x65_70_e4),
+        (Kind::Nebula, true) => light(0xd3_b9_ff),
+        (Kind::Nebula, false) => light(0x6c_3e_e0),
+    }
+}
+
 /// Draws it whole on `out`, four bytes a pixel, as GPUI takes them: blue,
 /// green, red, and how much, by which the colors aren't multiplied.
 pub fn draw(kind: Kind, pose: &Pose, sheet: &Sheet, opacity: f32, out: &mut [u8]) {
@@ -416,6 +463,7 @@ pub fn draw(kind: Kind, pose: &Pose, sheet: &Sheet, opacity: f32, out: &mut [u8]
     let dot = if finely { 0.5 } else { 1. } / sheet.radius;
     let scene = Scene {
         opacity: opacity * pose.seen,
+        pale: pale(kind, sheet.dark),
         ..Scene::new(pose, sheet, view(kind), dot)
     };
     match kind {
@@ -481,11 +529,17 @@ fn rows<L: Lanes, M: Matter, const N: usize>(
     let mut sums = vec![[0.; 4]; sheet.wide];
     for (down, row) in out.chunks_exact_mut(sheet.wide * 4).enumerate() {
         sums.fill([0.; 4]);
+        let top = (sheet.y - down as f32) * by;
+        let zeds = scene.has_zeds(top + by, top - 2. * by);
         for line in 0..N {
             let y = (sheet.y - down as f32 - (line as f32 + 0.5) * part) * by;
             for from in (0..sheet.wide * N).step_by(L::WIDE) {
                 let x = F(L::of(across)) + (from as f32 * part - sheet.x) * by;
-                let (color, much) = matter.at(scene, x, y.all());
+                let mut all = matter.at(scene, x, y.all());
+                if zeds {
+                    all = scene.zeds(x, y.all(), all);
+                }
+                let (color, much) = all;
                 let (color, much) = (color.shown(), much.clamp(0., 1.));
                 let points = [
                     (color.b * much).told(),

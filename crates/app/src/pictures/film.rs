@@ -8,11 +8,11 @@ use crate::{
     overlay::{Overlay, Told},
     pill::Pill,
 };
-use agents::Ask;
+use agents::{Answer, Ask};
 use conversation::{
     Line, Settings, Status, View,
     engine::{Agent, Pointer, Shown},
-    settings::Place,
+    settings::{Orb as Kind, Place},
     talk::By,
 };
 use fndn::Mode;
@@ -70,6 +70,8 @@ pub fn step(from: u64, shown: Shown) -> Step {
 pub struct Scene {
     pub name: &'static str,
     writes: bool,
+    /// What the ball is made of.
+    pub kind: Kind,
     pub place: Place,
     /// How large the screen draws, when it isn't as this one does.
     pub scale: Option<f32>,
@@ -97,6 +99,7 @@ pub fn scene(name: &'static str, steps: Vec<Step>, looks: Vec<u64>) -> Scene {
     Scene {
         name,
         writes: false,
+        kind: Kind::default(),
         place: Place::Top,
         scale: None,
         steps,
@@ -227,6 +230,7 @@ pub async fn plays(
     let mut settings = Settings {
         theme: super::theme(mode),
         writes: scene.writes,
+        orb: scene.kind,
         place: scene.place,
         ..Settings::default()
     };
@@ -416,6 +420,48 @@ async fn presses(folder: &Path, cx: &mut AsyncApp) -> anyhow::Result<()> {
     rests(true, None, cx).await?;
     let held = press(534., 42., cx)?;
     anyhow::ensure!(!held && !opens(cx)?, "the microphone isn't where it is seen");
+    // What is asked is answered where its answers are seen, the same whatever
+    // there is to read, and once it could be: not by a press meant for what was
+    // there before. While the user writes, it is over that, which stays.
+    let tells = Tells(Language::English);
+    let run = json!({ "command": "cargo test --package parser", "description": "Run the parser's tests" });
+    let run = tells.asks("", run, "execute", true);
+    let (no, yes) = (520. + 372. / 2. - 72., 520. + 372. / 2. - 26.);
+    for (asked, writing) in [(tells.small(), None), (tells.grave(), None), (run.clone(), None), (run, Some("Half a"))] {
+        home.update(cx, |home, _| home.shown = Tells::is(Status::Listening));
+        rests(false, writing, cx).await?;
+        home.update(cx, |home, _| home.shown = asked);
+        bar.update(cx, |pill, _, _| pill.answers.set(None))?;
+        let start = Instant::now();
+        for (until, x, answer) in [(320, yes, None), (1500, yes, Some(Answer::Allow)), (1600, no, Some(Answer::Deny))] {
+            for at in (0..=until).step_by(8) {
+                bar.update(cx, |pill, window, cx| {
+                    pill.stands(start + Duration::from_millis(at), false, writing, None, screen, cx);
+                    window.refresh();
+                })?;
+                any.update(cx, |_, window, cx| window.draw(cx).clear(cx))?;
+            }
+            let held = press(x, 42., cx)?;
+            let is = bar.update(cx, |pill, _, _| pill.answers.get())?;
+            anyhow::ensure!(!held && is == answer, "at {until} ms, pressing {x} answers {is:?}");
+        }
+        let written = bar.update(cx, |pill, _, cx| pill.state(cx).2)?;
+        anyhow::ensure!(written == writing.unwrap_or_default(), "what was written is lost: {written:?}");
+    }
+    // The ball opens the field under it too, with what was begun in it.
+    home.update(cx, |home, _| home.shown = tells.small());
+    rests(false, None, cx).await?;
+    press(520. - 372. / 2. + 18., 42., cx)?;
+    for key in ["n", "o", "w"] {
+        any.update(cx, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.dispatch_keystroke(gpui::Keystroke::parse(key)?, cx);
+            anyhow::Ok(())
+        })??;
+    }
+    let written = bar.update(cx, |pill, _, cx| pill.state(cx).2)?;
+    anyhow::ensure!(written == "Half anow", "the field doesn't open under a question: {written:?}");
+    home.update(cx, |home, _| home.shown = Tells::is(Status::Listening));
     // The card gives room to what answers the user, but not while they write.
     let says = |cx: &mut AsyncApp| {
         home.update(cx, |home, cx| {
@@ -592,7 +638,7 @@ impl Tells {
         shown
     }
 
-    fn asks(&self, tool: &str, input: serde_json::Value, kind: &str, lasting: bool) -> Shown {
+    pub fn asks(&self, tool: &str, input: serde_json::Value, kind: &str, lasting: bool) -> Shown {
         let mut shown = Self::is(Status::Asking);
         let ask = Ask {
             tool: tool.into(),
@@ -908,6 +954,45 @@ impl Tells {
             ),
         ]
     }
+}
+
+/// Each of the balls as the microphone is turned off, for long enough for its
+/// head to sink and be up again, then turned on: a folder of frames each, sixty
+/// a second.
+pub async fn asleep(folder: &Path, cx: &mut AsyncApp) -> anyhow::Result<()> {
+    let waits = || Tells::is(Status::Listening);
+    let muted = || Shown {
+        muted: true,
+        ..Tells::is(Status::Muted)
+    };
+    // With nothing beside it: only its name wakes it.
+    let dozes = || Shown {
+        dozes: true,
+        ..waits()
+    };
+    let kinds = [
+        (Kind::Drop, "drop"),
+        (Kind::Veil, "veil"),
+        (Kind::Mochi, "mochi"),
+        (Kind::Nebula, "nebula"),
+    ];
+    for (kind, name) in kinds.into_iter().chain([(Kind::Mochi, "dozing")]) {
+        for (mode, shade) in [(Mode::Light, "light"), (Mode::Dark, "dark")] {
+            let steps = vec![step(0, waits()), step(3000, if name == "dozing" { dozes() } else { muted() }), step(12_500, waits())];
+            let mut scene = video("asleep", steps, 1700, 14_700);
+            (scene.kind, scene.scale) = (kind, Some(3.));
+            let frames = folder.join(format!("asleep-{name}-{shade}"));
+            std::fs::create_dir_all(&frames)?;
+            let mut at = 0;
+            let keeps = |mut picture| {
+                on_desk(&mut picture, mode);
+                at += 1;
+                Ok(picture.save(frames.join(format!("{at:04}.png")))?)
+            };
+            plays(&scene, Language::English, mode, ((WIDE - 180.) / 2., 0., 180., 62.), keeps, cx).await?;
+        }
+    }
+    Ok(())
 }
 
 pub async fn all(folder: &Path, cx: &mut AsyncApp) -> anyhow::Result<()> {

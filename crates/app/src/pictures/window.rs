@@ -736,7 +736,7 @@ impl Hands {
 }
 
 /// Goes through the window with the keys alone, and tells what came of it.
-async fn keys(folder: &Path, cx: &mut AsyncApp) -> anyhow::Result<()> {
+pub async fn keys(folder: &Path, cx: &mut AsyncApp) -> anyhow::Result<()> {
     let kept = kept(folder, "keys")?;
     write_all(&kept, Language::English)?;
     cx.update(|cx| fndn::Theme::set_mode(Mode::Light, cx));
@@ -846,8 +846,42 @@ async fn keys(folder: &Path, cx: &mut AsyncApp) -> anyhow::Result<()> {
         "a click ticks the second task:\n{notes}"
     );
     hands.closes(cx)?;
+    sees_all(folder, &kept, cx).await?;
     fs::remove_dir_all(&kept)?;
     log::info!("window: the keys and the pointer go through it");
+    Ok(())
+}
+
+/// "See all" leads to the list, also in a window too small to have it beside
+/// the page, and from the settings.
+async fn sees_all(folder: &Path, kept: &Path, cx: &mut AsyncApp) -> anyhow::Result<()> {
+    let l = Language::English;
+    for (size, over) in [((640., 520.), true), ((1060., 700.), false)] {
+        let hands = Hands::open(kept, settings(l, Mode::Light), shown(l), Page::All, size, cx).await?;
+        let unfolded = |cx: &mut AsyncApp| hands.window.update(cx, |main, _, _| main.is_unfolded());
+        let goes = |page: Page, cx: &mut AsyncApp| {
+            hands.window.update(cx, |main, window, cx| main.goes(page, None, window, cx))
+        };
+        // A hidden one has the size it was given once it is drawn.
+        hands.wait(600, cx).await?;
+        hands.window.update(cx, |main, window, cx| main.lists_early(window, cx))?;
+        hands.wait(400, cx).await?;
+        let page = hands.page(cx)?;
+        anyhow::ensure!(matches!(page, Page::Entry(_)), "the newest is beside the list: {page:?}");
+        anyhow::ensure!(unfolded(cx)? == over, "the list stays, {size:?}");
+        if over {
+            hands.shoot(&folder.join("see-all-small.png"), cx).await?;
+        }
+        goes(Page::Settings, cx)?;
+        hands.wait(400, cx).await?;
+        anyhow::ensure!(!unfolded(cx)?, "the settings are seen, {size:?}");
+        goes(Page::All, cx)?;
+        hands.wait(400, cx).await?;
+        let page = hands.page(cx)?;
+        anyhow::ensure!(matches!(page, Page::Entry(_)), "it leaves the settings: {page:?}");
+        anyhow::ensure!(unfolded(cx)? == over, "the list is there again, {size:?}");
+        hands.closes(cx)?;
+    }
     Ok(())
 }
 

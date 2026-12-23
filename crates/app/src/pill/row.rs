@@ -131,13 +131,13 @@ mod tests {
         let mut row = Row::default();
         row.holds(&[End::Stop], false, start);
         assert_eq!(row.measured(&[28.], false, start), 28.);
-        row.holds(&[End::Stop, End::No, End::Yes], false, later(900));
+        row.holds(&[End::Stop, End::Key, End::Retry], false, later(900));
         assert_eq!(row.measured(&[28., 28., 28.], false, later(900)), 88.);
         assert_eq!(row.slots[0].reach(later(900)), 28.);
         assert!((row.slots[0].reach(later(1900)) - 88.).abs() < 0.01);
         // The others came one after the other.
         let mut again = Row::default();
-        again.holds(&[End::No, End::Yes], false, start);
+        again.holds(&[End::Key, End::Retry], false, start);
         assert!(again.slots[1].now(later(120)).0 > again.slots[0].now(later(120)).0);
     }
 

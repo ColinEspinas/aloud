@@ -150,8 +150,8 @@ install the agent, to sign in to it, and to download the speech models (about
 600 MB). Then talk to it: "open Notepad and write hello", "where do I turn on dark
 mode?". Click the pill to write instead. Hold the right Ctrl key (the right Option
 key on a Mac) to talk when it isn't listening, and press it once for quiet. Drag
-the ball to any edge of a screen. The settings, and Quit, are in "Open Aloud",
-behind the ball.
+the ball to any edge of a screen. The settings, and Quit, are behind the gear at
+the foot of its card.
 
 It really clicks and types on your computer: seeing and acting can be turned off
 in the settings. `cargo run --release -p aloud -- --profile <folder>` runs a

@@ -955,6 +955,8 @@ pub struct Cleaner {
     gate: Gate,
     nearer: Nearer,
     beside: Beside,
+    /// The frames heard since the speakers were last told of.
+    unplayed: usize,
 }
 
 /// What the other programs play, while it is known: it reaches the
@@ -1144,8 +1146,13 @@ impl Cleaner {
             gate: Gate::default(),
             nearer: Nearer::default(),
             beside: Beside::new()?,
+            unplayed: 0,
         })
     }
+
+    /// After as many frames heard without one from the speakers, they play
+    /// nothing: there are none, or they stopped.
+    const MUTE: usize = 30;
 
     /// Takes in what this program plays.
     pub fn played(&mut self, samples: &[f32]) {
@@ -1191,6 +1198,7 @@ impl Cleaner {
 
     /// The speakers play `frame`.
     fn plays(&mut self, frame: &[f32]) {
+        self.unplayed = 0;
         self.gate.played(frame);
         if let Err(error) = self.pipeline.handle_render_frame(frame) {
             log::debug!("audio: a frame played was let go: {error}");
@@ -1203,6 +1211,13 @@ impl Cleaner {
         let mut words = Vec::new();
         let mut out = vec![0.0; FRAME];
         for frame in self.heard.frames(samples) {
+            // Without the speakers, no words are left of what is heard: they
+            // are told of as silent.
+            if self.unplayed >= Self::MUTE {
+                self.plays(&vec![0.0; FRAME]);
+                self.unplayed = Self::MUTE;
+            }
+            self.unplayed += 1;
             match self.pipeline.process_capture_frame(&frame, &mut out) {
                 Ok(true) => {
                     if !self.gate.open(&frame, &out) {
@@ -1244,6 +1259,29 @@ mod tests {
                 noise * swell * 0.3
             })
             .collect()
+    }
+
+    #[test]
+    fn what_is_said_is_heard_whatever_is_played() {
+        let said = babble(3 * RATE as usize, 7);
+        let words = |plays: fn(usize) -> bool| {
+            let mut cleaner = Cleaner::new(RATE, RATE).expect("a cleaner");
+            let mut words = Vec::new();
+            for (at, heard) in said.chunks(FRAME).enumerate() {
+                if plays(at) {
+                    cleaner.played(&[0.0; FRAME]);
+                }
+                words.extend(cleaner.heard(heard).words);
+            }
+            power(&words[words.len() / 3..])
+        };
+        let usual = words(|_| true);
+        assert!(usual > 1e-4, "{usual}");
+        // Without speakers, and with some that stop.
+        for (what, plays) in [("none", (|_| false) as fn(usize) -> bool), ("stopped", |at| at < 50)] {
+            let heard = words(plays);
+            assert!(heard > usual / 2.0, "speakers, {what}: {heard} for {usual}");
+        }
     }
 
     #[test]

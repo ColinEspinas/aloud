@@ -308,6 +308,37 @@ pub struct Crumb {
 
 pub const CRUMBS: usize = 5;
 
+/// A letter that leaves it as it sleeps: from the middle of the picture, in
+/// its radii, half as wide as `size`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Zed {
+    pub x: f32,
+    pub y: f32,
+    pub size: f32,
+    pub turn: f32,
+    /// How much of it is seen.
+    pub much: f32,
+}
+
+/// Those on their way, then those of one that keeps still.
+const RISING: usize = 2;
+pub const ZEDS: usize = RISING + 2;
+/// How long one is on its way.
+const RISES: f32 = 3.6;
+/// How long after the first the second leaves.
+const NEXT: f32 = 2.6;
+/// How deep it breathes asleep, for its height: enough to be seen in the
+/// pill, where it is 28 points wide. The one that has feet goes up by all of
+/// it.
+const DEEP: f32 = 0.15;
+const DEEP_ON_FEET: f32 = 0.09;
+/// How slowly its head sinks, and how quickly it is up again.
+const SINKS: Hold = (0.2, 0.95);
+const RIGHTS: Hold = (1.7, 0.5);
+/// It is fast asleep after as many seconds: its head stays down for longer,
+/// and fewer letters leave it.
+const DEEPLY: f32 = 40.;
+
 /// How it stands at an instant: all that is needed to draw it. Its radius is
 /// 1, up is up.
 #[derive(Clone, Debug, Default)]
@@ -354,6 +385,7 @@ pub struct Pose {
     /// How far a veil is wound on itself.
     pub wound: f32,
     pub crumbs: [Crumb; CRUMBS],
+    pub zeds: [Zed; ZEDS],
     pub seen: f32,
     /// Its clocks. They grow for as long as it lives: only their place in a
     /// turn is ever drawn.
@@ -432,6 +464,13 @@ impl Pose {
             all.push(("crumb x", crumb.x * self.wide * crumb.size, 2.4));
             all.push(("crumb y", crumb.y * self.tall * crumb.size, 2.4));
         }
+        for zed in &self.zeds {
+            let much = zed.much * zed.size;
+            all.push(("zed", much, 2.));
+            all.push(("zed x", zed.x * much, 2.4));
+            all.push(("zed y", zed.y * much, 4.));
+            all.push(("zed turn", zed.turn * much, 2.));
+        }
         all
     }
 }
@@ -492,6 +531,16 @@ pub struct Life {
     blink: Event,
     blink_in: f32,
     nod: Event,
+    /// Asleep, how far its head has sunk, to which side, and when that
+    /// changes: down, then up with a start.
+    sinks: Part,
+    sunk: bool,
+    side: f32,
+    sinks_in: f32,
+    zeds: [Event; RISING],
+    zed_in: [f32; RISING],
+    /// It is woken: its eyes open wide.
+    starts: Event,
     shake: Event,
     hop: Event,
     hops: u8,
@@ -604,6 +653,13 @@ impl Life {
             blink: Event::default(),
             blink_in: 2.,
             nod: Event::default(),
+            sinks: Part::default(),
+            sunk: false,
+            side: 1.,
+            sinks_in: 0.,
+            zeds: [Event::default(); RISING],
+            zed_in: [f32::MAX; RISING],
+            starts: Event::default(),
             shake: Event::default(),
             hop: Event::default(),
             hops: 0,
@@ -705,6 +761,16 @@ impl Life {
                 ring.struck(much, hold, 1.4);
             }
         }
+        if was == Mood::Sleeps {
+            // It is up at once. What pleases it has a hop of its own.
+            self.sunk = false;
+            self.zed_in = [f32::MAX; RISING];
+            self.starts.begins(0.7);
+            if mood != Mood::Pleased && self.hop.since.is_none() {
+                self.hops = 1;
+                self.hops_once(0.5);
+            }
+        }
         match mood {
             Mood::Pleased => {
                 if self.hop.since.is_none() {
@@ -713,7 +779,9 @@ impl Life {
                 }
             }
             Mood::Sleeps => {
-                self.nod.begins(0.62);
+                self.nod.begins(1.1);
+                (self.sunk, self.sinks_in) = (false, 1.4);
+                self.zed_in = [1.6, 1.6 + NEXT];
             }
             Mood::Wrong => {
                 self.shake.begins(0.85);
@@ -860,8 +928,16 @@ impl Life {
             && body.all(|part| part.rests(0.06))
             && face.all(|part| part.rests(0.25))
             && self.rings.iter().all(|part| part.rests(1.))
+            && self.sinks.rests(0.7)
             && [
-                self.blink, self.nod, self.shake, self.hop, self.beads, self.burst, self.flash,
+                self.blink,
+                self.nod,
+                self.shake,
+                self.hop,
+                self.beads,
+                self.burst,
+                self.flash,
+                self.starts,
             ]
             .iter()
             .chain(&self.crumbs)
@@ -871,10 +947,11 @@ impl Life {
 
     /// For how long nothing quick begins of itself, in seconds.
     pub fn stays_calm(&self) -> f32 {
-        let blinks = if self.mood == Mood::Sleeps {
-            f32::MAX
-        } else {
-            self.blink_in
+        let blinks = match self.mood {
+            // Its head goes up at once.
+            Mood::Sleeps if self.sunk && !self.still => self.sinks_in,
+            Mood::Sleeps => f32::MAX,
+            _ => self.blink_in,
         };
         let glances = if self.glances() {
             self.glance_in
@@ -884,9 +961,29 @@ impl Life {
         blinks.min(glances).clamp(0., 60.)
     }
 
+    /// Whether it moves in its sleep, more than with its breath: a letter is
+    /// on its way, or its head.
+    pub fn stirs(&self) -> bool {
+        self.zeds.iter().any(|zed| zed.since.is_some()) || !self.sinks.rests(0.12)
+    }
+
     /// How far it and its light go from its middle: left, right, down, up.
     pub fn reach(&self) -> [f32; 4] {
         let pose = self.pose(1.);
+        let mut all = self.body_reach(&pose);
+        for zed in pose.zeds.iter().filter(|zed| zed.much > 0.) {
+            let far = zed.size * 1.7;
+            all = [
+                all[0].min(zed.x - far),
+                all[1].max(zed.x + far),
+                all[2].min(zed.y - far),
+                all[3].max(zed.y + far),
+            ];
+        }
+        all
+    }
+
+    fn body_reach(&self, pose: &Pose) -> [f32; 4] {
         let (x, y) = (pose.x, pose.y);
         // Pulled, it is longer. Its light keeps its size as it stretches:
         // what leaves it doesn't.
@@ -985,6 +1082,8 @@ impl Life {
         self.wound
             .goes(3. * wanted[Mood::Thinks as usize], (0.22, 0.95), step);
         self.nod.goes(step);
+        self.starts.goes(step);
+        self.sleeps(step);
         self.shake.goes(step);
         let cheers = self.hop.since.is_some_and(|since| since < 0.3);
         let slow = if cheers { 0.06 } else { 0.55 };
@@ -1018,13 +1117,13 @@ impl Life {
         let lively = f64::from(self.lively.at.clamp(0., 1.));
         let thinks = f64::from(self.calm.much(Mood::Thinks));
         let passed = f64::from(step) * lively;
-        self.breath += step / (n.breath.0 * (1. + 0.55 * asleep));
+        self.breath += step / (n.breath.0 * mix(1., SLOWER, asleep));
         self.breath -= self.breath.floor();
         #[cfg(test)]
         {
             self.age += f64::from(step);
             if self.fault == Some(Fault::BreathOfItsAge) {
-                let long = f64::from(n.breath.0 * (1. + 0.55 * asleep));
+                let long = f64::from(n.breath.0 * mix(1., SLOWER, asleep));
                 self.breath = (self.age / long).fract() as f32;
             }
         }
@@ -1051,6 +1150,44 @@ impl Life {
         };
         self.pull.1[0].goes(x * much, (6., 0.8), step);
         self.pull.1[1].goes(y * much, (6., 0.8), step);
+    }
+
+    /// Its head sinks, little by little, and it rights itself with a start,
+    /// half awake; letters leave it as it breathes out.
+    fn sleeps(&mut self, step: f32) {
+        let asleep = self.mood == Mood::Sleeps && !self.still;
+        let deeply = eased(self.idle, DEEPLY * 0.5, DEEPLY * 1.5);
+        if asleep {
+            self.sinks_in -= step;
+            if self.sinks_in <= 0. {
+                self.sunk = !self.sunk;
+                if self.sunk {
+                    self.side = if self.chance.next() < 0.5 { -1. } else { 1. };
+                    self.sinks_in = self.chance.between(3.6, 5.) * (1. + deeply);
+                } else {
+                    self.sinks_in = self.chance.between(2.4, 4.5) * (1. + 4. * deeply);
+                    self.nod.begins(0.7);
+                    self.bounce.struck(0.07, self.nature.body, 0.15);
+                }
+            }
+        }
+        // It only leans the other way once it is upright.
+        let sunk = asleep && self.sunk;
+        let to = if sunk { self.side } else { 0. };
+        self.sinks.goes(to, if sunk { SINKS } else { RIGHTS }, step);
+
+        for (zed, wait) in self.zeds.iter_mut().zip(&mut self.zed_in) {
+            zed.goes(step);
+            if asleep {
+                *wait -= step;
+                if *wait <= 0. && zed.begins(RISES) {
+                    // With every breath, then with one of three.
+                    let breaths = if deeply > 0.5 { 3. } else { 1. };
+                    let breath = self.nature.breath.0 * SLOWER;
+                    *wait = breath * breaths * if breath < RISES + NEXT { 2. } else { 1. };
+                }
+            }
+        }
     }
 
     fn glances(&self) -> bool {
@@ -1398,7 +1535,9 @@ impl Life {
             (k * TAU * 2.5).sin() * (1. - eased(k, 0.35, 1.)) * eased(k, 0., 0.12)
         }) * lively;
         let works = e(Mood::Works);
+        let sinks = self.sinks.at * lively;
         let yaw = 0.3 * free * gaze(&self.looks, 0)
+            + 0.14 * sinks
             + 0.3 * e(Mood::Thinks) * self.ponders.at * lively
             + 0.16 * e(Mood::Listens)
             + 0.05 * wave(1.9, 0.) * talks
@@ -1414,7 +1553,7 @@ impl Life {
             + 0.05 * e(Mood::Listens) * wave(1.3, 0.)
             + 0.07 * e(Mood::Asks)
             + 0.1 * e(Mood::Pleased)
-            - 0.22 * e(Mood::Sleeps)
+            - (0.2 + 0.2 * sinks.abs()) * e(Mood::Sleeps)
             - 0.16 * e(Mood::Wrong)
             - 0.13 * e(Mood::Tidies)
             + 0.03 * talks * wave(2.7, 1.)
@@ -1431,8 +1570,13 @@ impl Life {
         } else {
             0.5 + 0.5 * ((self.breath - 0.4) / 0.6 * PI).cos()
         } - 0.5;
+        let deep = if self.kind == Kind::Mochi {
+            DEEP_ON_FEET
+        } else {
+            DEEP
+        };
         let breathes =
-            breath * n.breath.1 * (1. + 0.9 * c(Mood::Sleeps)) * (1. - 0.6 * talks) * lively;
+            breath * mix(n.breath.1, deep, c(Mood::Sleeps)) * (1. - 0.6 * talks) * lively;
 
         let leans = self.ponders_lean.at * l(Mood::Thinks) * lively;
         let toward = l(Mood::Works) * mix(0.3, self.gaze[0].at, minds);
@@ -1445,8 +1589,11 @@ impl Life {
             - 0.05 * leans
             - 0.09 * l(Mood::Wrong)
             - 0.05 * toward
-            + 0.05 * nods;
-        let x = 0.05 * l(Mood::Listens) + 0.05 * toward + 0.05 * nods;
+            + 0.05 * nods
+            // It leans the way it sinks. Still, it is as one who dropped off.
+            - 0.2 * sinks
+            - 0.14 * (1. - lively) * l(Mood::Sleeps);
+        let x = 0.05 * l(Mood::Listens) + 0.05 * toward + 0.05 * nods + 0.05 * sinks;
 
         let (hops, hop_tall) = self.hopping();
         let chews = (self.chew % 1.) as f32 * TAU;
@@ -1458,6 +1605,7 @@ impl Life {
             + 0.04 * b(Mood::Speaks)
             + 0.02 * b(Mood::Works)
             - 0.07 * b(Mood::Wrong)
+            - 0.03 * sinks.abs()
             + c(Mood::Tidies) * (-0.03 + 0.03 * chews.sin()) * lively;
         let mut size = 1. + 0.35 * breathes + 0.03 * b(Mood::Asks) + 0.04 * b(Mood::Listens)
             - 0.02 * b(Mood::Thinks)
@@ -1550,12 +1698,17 @@ impl Life {
             .nod
             .since
             .map_or(0., |since| 0.55 * (since / self.nod.long * PI).sin());
+        let starts = self
+            .starts
+            .since
+            .map_or(0., |since| (since / self.starts.long * PI).sin().powi(2));
         let shut = self.shut().max(sleeps * (1. - nod)).max(0.45 * tidies);
         let open = 1. + 0.16 * e(Mood::Asks) + 0.1 * e(Mood::Listens)
             - 0.12 * e(Mood::Thinks)
             - 0.14 * works
             - 0.08 * sorry
-            + 0.03 * heavy;
+            + 0.03 * heavy
+            + 0.22 * starts * lively;
         let big = mix(1., n.big, small);
         let wakes = self.wakes.at.clamp(0., 1.);
         let eye = |side: f32| {
@@ -1620,6 +1773,30 @@ impl Life {
                 color: at as f32 / (CRUMBS - 1) as f32,
             }
         });
+        // They leave from beside its head, wherever that is, and rise in the
+        // air, not with what it does since. In the pill, they stay in it, over
+        // the words.
+        let mut zeds = [Zed::default(); ZEDS];
+        let sleeps = c(Mood::Sleeps);
+        // Seen from afar, they are to be read too.
+        let large = mix(0.72, 1., small);
+        let zed = |k: f32, size: f32, much: f32| Zed {
+            x: 0.84 + 0.6 * k + 0.04 * (k * 7.).sin(),
+            y: 0.48 + 0.56 * k,
+            size: size * large,
+            turn: 0.12 + 0.12 * (k * 5.).cos(),
+            much: much * sleeps,
+        };
+        for (at, event) in self.zeds.iter().enumerate() {
+            if let Some(since) = event.since {
+                let k = since / event.long;
+                let much = eased(k, 0., 0.16) * (1. - eased(k, 0.66, 1.));
+                zeds[at] = zed(k, 0.115 + 0.055 * k + 0.01 * at as f32, much * lively);
+            }
+        }
+        for (at, k) in [0.12, 0.92].into_iter().enumerate() {
+            zeds[RISING + at] = zed(k, 0.11 + 0.055 * k, 1. - lively);
+        }
         let burst = self.burst.since.map_or(0., |since| {
             let u = (since - 0.1).max(0.);
             1.26 * u * (-1.2 * u).exp() * (1. - eased(since, 1.6, 3.4))
@@ -1666,6 +1843,7 @@ impl Life {
             flash,
             wound: self.wound.at,
             crumbs,
+            zeds,
             seen: self.seen.at.clamp(0., 1.),
             time,
             flow: self.flow,
@@ -1675,6 +1853,8 @@ impl Life {
     }
 }
 
+/// How much longer a breath is asleep.
+const SLOWER: f32 = 1.45;
 /// It crouches for as long before it hops.
 const CROUCH: f32 = 0.12;
 /// The three ways the skin of a drop rings.

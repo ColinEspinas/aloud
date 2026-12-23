@@ -30,8 +30,10 @@ use std::{
 const BALL: (f32, f32) = (520., 42.);
 const FORM: (f32, f32) = (425., 105.);
 const LAST: (f32, f32) = (435., 235.);
+const SEE_ALL: (f32, f32) = (663., 208.);
+const GEAR: (f32, f32) = (683., 306.);
 /// With the form open.
-const OPEN_ALOUD: (f32, f32) = (648., 316.);
+const GEAR_UNDER: (f32, f32) = (683., 316.);
 
 struct Hands {
     home: Entity<Home>,
@@ -70,6 +72,32 @@ impl Hands {
         }
         self.bar.update(cx, |pill, _, cx| pill.lets_go(cx))?;
         self.waits(900, cx).await
+    }
+
+    /// The pointer rests there, and the picture is of that.
+    async fn points(&self, (x, y): (f32, f32), file: &Path, cx: &mut AsyncApp) -> anyhow::Result<()> {
+        let any: AnyWindowHandle = self.bar.into();
+        for _ in 0..24 {
+            cx.background_executor().timer(Duration::from_millis(16)).await;
+            // The hover is only seen while the system has the pointer over
+            // the window, which it is told just before each frame.
+            #[cfg(windows)]
+            if let (Some(native), scale) = any.update(cx, |_, window, _| (Native::of(window), window.scale_factor()))? {
+                native.is_pointed_at((x * scale) as u16, (y * scale) as u16);
+            }
+            #[cfg(not(windows))]
+            any.update(cx, |_, window, cx| {
+                let position = point(px(x), px(y));
+                let moved = MouseMoveEvent { position, pressed_button: None, modifiers: Modifiers::default() };
+                window.dispatch_event(PlatformInput::MouseMove(moved), cx)
+            })?;
+            self.bar.update(cx, |pill, window, cx| {
+                pill.goes_on(Instant::now(), self.screen, cx);
+                window.refresh();
+            })?;
+            any.update(cx, |_, window, cx| window.draw(cx).clear(cx))?;
+        }
+        self.shoots(file, cx)
     }
 
     async fn types(&self, key: &'static str, cx: &mut AsyncApp) -> anyhow::Result<()> {
@@ -139,19 +167,35 @@ pub async fn all(folder: &Path, cx: &mut AsyncApp) -> anyhow::Result<()> {
     let looks = |cx: &mut AsyncApp| hands.bar.update(cx, |pill, _, _| pill.looks_at());
     anyhow::ensure!(looks(cx)? == Some(1) && hands.has_card(cx)?, "what is under way opens in the card");
     hands.shoots(&folder.join("through-under-way.png"), cx)?;
-    hands.presses(OPEN_ALOUD, cx).await?;
+    hands.presses(GEAR_UNDER, cx).await?;
     anyhow::ensure!(!hands.has_card(cx)?, "the card leaves as the window comes");
-    anyhow::ensure!(hands.page(cx) == Some(on(0)), "the window is as it was left: {:?}", hands.page(cx));
+    anyhow::ensure!(hands.page(cx) == Some(Page::Settings), "the gear opens the settings: {:?}", hands.page(cx));
 
-    // The same with the keys: past what sends, the four of what is under way
-    // and the first of before.
+    hands.home.update(cx, |home, _| home.shown.peek = None);
+    hands.presses(BALL, cx).await?;
+    let (gear, see_all) = (folder.join("through-gear.png"), folder.join("through-see-all.png"));
+    hands.points(GEAR, &gear, cx).await?;
+    hands.points(SEE_ALL, &see_all, cx).await?;
+    // Each is lit under the pointer, and only then: a dot of its fill, beside
+    // what is written.
+    let (gear, see_all) = (image::open(gear)?.to_rgba8(), image::open(see_all)?.to_rgba8());
+    let dot = |(x, y): (f32, f32)| ((x * scale) as u32, (y * scale) as u32);
+    for (what, (x, y)) in [("the gear", dot((GEAR.0 - 11., GEAR.1))), ("the way to all", dot((SEE_ALL.0, SEE_ALL.1 - 10.)))] {
+        anyhow::ensure!(gear.get_pixel(x, y) != see_all.get_pixel(x, y), "{what} isn't lit under the pointer");
+    }
+    hands.presses(SEE_ALL, cx).await?;
+    anyhow::ensure!(!hands.has_card(cx)?, "the card leaves for the list");
+    anyhow::ensure!(hands.page(cx) == Some(on(0)), "all of before isn't the settings: {:?}", hands.page(cx));
+
+    // The same with the keys: past what sends, the four of what is under way,
+    // the way to all of before and the first of them.
     hands.bar.update(cx, |pill, _, cx| pill.takes_keys(cx))?;
     let any: AnyWindowHandle = hands.bar.into();
     any.update(cx, |_, window, cx| window.blur(cx))?;
     hands.types("enter", cx).await?;
     hands.waits(900, cx).await?;
     anyhow::ensure!(hands.has_card(cx)?, "Enter opens the card");
-    for _ in 0..7 {
+    for _ in 0..8 {
         hands.types("tab", cx).await?;
     }
     hands.shoots(&folder.join("through-keys.png"), cx)?;

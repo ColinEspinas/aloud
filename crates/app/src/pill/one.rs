@@ -3,10 +3,10 @@
 //! the window. It is the same whatever goes on; what is pressed in it opens
 //! there.
 
-use super::{Pill, bar, card::Pops};
+use super::{Pill, approval::Approval, bar, card::Pops};
 use crate::{
     legible,
-    window::{titled, when},
+    window::{Page, titled, when},
     words,
 };
 use conversation::{
@@ -91,6 +91,7 @@ pub struct Line {
 /// Tells one part from the others, however it changes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Key {
+    Asks,
     Field,
     Title(Title),
     UnderWay(u64),
@@ -111,6 +112,9 @@ pub enum Title {
 /// What it is made of, from top to bottom.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Part {
+    /// What waits for a yes, over the field: it is where it would be without
+    /// it.
+    Asks(Approval),
     /// The field to write in. While notes are looked at, what is written goes
     /// to them.
     Field { jots: bool },
@@ -131,6 +135,7 @@ pub enum Part {
 impl Part {
     pub fn key(&self) -> Key {
         match self {
+            Self::Asks(_) => Key::Asks,
             Self::Field { .. } => Key::Field,
             Self::Title(title) => Key::Title(*title),
             Self::Line(line) => line.key.clone(),
@@ -145,7 +150,7 @@ impl Part {
     /// Which of the parts that come one after the other it comes with.
     fn comes(&self) -> u32 {
         match self {
-            Self::Field { .. } => 0,
+            Self::Asks(_) | Self::Field { .. } => 0,
             Self::Title(Title::Earlier) => 2,
             Self::Line(line) if matches!(line.key, Key::Before(_)) => 2,
             Self::Foot { .. } => 3,
@@ -314,6 +319,16 @@ pub fn parts(shown: &Shown, opened: Option<u64>, clock: SystemTime, language: La
     parts
 }
 
+/// The same with what is asked, when something is while the user writes: it
+/// comes over what they write, which has the room with it.
+pub fn asked_over(mut parts: Vec<Part>, asked: Option<Approval>) -> Vec<Part> {
+    if let Some(asked) = asked {
+        parts.retain(|part| matches!(part, Part::Field { .. } | Part::Foot { .. }));
+        parts.insert(0, Part::Asks(asked));
+    }
+    parts
+}
+
 impl Pill {
     /// One of the parts, as high as it wants to be. `high` is the room it has
     /// meanwhile.
@@ -327,8 +342,16 @@ impl Pill {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let inside = match part {
+            Part::Asks(asked) => {
+                // It was there without the field, or comes with its room.
+                return div()
+                    .w(px(bar::ONE))
+                    .child(self.question(asked, &pops.there(live), cx))
+                    .child(div().h(px(1.)).mx(px(4.)).bg(cx.theme().colors().line_soft))
+                    .into_any_element();
+            }
             Part::Field { jots } => self.field(*jots, high, live, window, cx),
-            Part::Title(title) => self.section(*title, cx),
+            Part::Title(title) => self.section(*title, live, cx),
             Part::Line(line) => self.line(line, live, window, cx),
             Part::Works { id, now, peek } => self.works(*id, now, peek.as_ref(), live, cx),
             Part::Said { long, user, text, .. } => self.said(long, *user, text, cx),
@@ -410,14 +433,28 @@ impl Pill {
         self.keys.is_focused(window) || !self.keys.contains_focused(window, cx)
     }
 
-    /// The line over a section, and its name.
-    fn section(&self, title: Title, cx: &Context<Self>) -> AnyElement {
-        let colors = cx.theme().colors();
+    /// The line over a section, and its name. Those of before lead to the
+    /// rest of them.
+    fn section(&self, title: Title, live: bool, cx: &Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let colors = theme.colors();
         let language = self.home.read(cx).language();
         let name = match title {
             Title::UnderWay => language.pick("Under way", "En cours"),
             Title::Earlier => language.pick("Earlier", "Plus tôt"),
         };
+        let all = (title == Title::Earlier).then(|| {
+            legible::quiet(Button::new("see-all"), theme)
+                .label(language.pick("See all", "Tout voir"))
+                .leads_on()
+                .variant(ButtonVariant::Ghost)
+                .size(ButtonSize::Xs)
+                .on_click(cx.listener(move |pill, _, _, cx| {
+                    if live {
+                        pill.opens_window(Page::All, cx);
+                    }
+                }))
+        });
         div()
             .px(px(4.))
             // The field has its own room under it.
@@ -431,7 +468,12 @@ impl Pill {
                     .pb(px(2.))
                     .text_size(px(tokens::TEXT_XS))
                     .text_color(colors.ink_3)
-                    .child(name),
+                    .flex()
+                    .items_center()
+                    .child(div().flex_1().child(name))
+                    // It ends where the lines do, and takes no more height
+                    // than the name.
+                    .children(all.map(|all| div().occlude().my(px(-4.)).mr(px(-4.)).child(all))),
             )
             .into_any_element()
     }
@@ -538,7 +580,7 @@ impl Pill {
                 self.opens(opened, cx);
             }
             Press::ShowsMe(id) => self.shows_me(*id, cx),
-            Press::Window(id) => self.opens_window(Some(id), cx),
+            Press::Window(id) => self.opens_window(Page::Entry(id.into()), cx),
         }
     }
 
@@ -662,7 +704,7 @@ impl Pill {
     }
 
     /// The microphone, how it answers, the way out of sight, and the way to
-    /// the window.
+    /// the settings.
     fn foot(&self, hides: bool, live: bool, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let colors = theme.colors();
@@ -738,15 +780,15 @@ impl Pill {
                     )
                     .child(div().flex_1())
                     .child(
-                        div().occlude().child(Button::new("open-aloud")
-                            .label(language.pick("Open Aloud", "Ouvrir Aloud"))
-                            .variant(ButtonVariant::Ghost)
-                            .size(ButtonSize::Sm)
-                            .on_click(cx.listener(move |pill, _, _, cx| {
-                                if live {
-                                    pill.opens_window(None, cx);
-                                }
-                            }))),
+                        div().occlude().child(
+                            legible::quiet(Self::button("settings", IconName::GearSix), theme)
+                                .tooltip(language.pick("Settings", "Réglages"), None::<String>)
+                                .on_click(cx.listener(move |pill, _, _, cx| {
+                                    if live {
+                                        pill.opens_window(Page::Settings, cx);
+                                    }
+                                })),
+                        ),
                     ),
             )
             .into_any_element()
@@ -827,6 +869,19 @@ mod tests {
         // There is nothing to look at of what is waited for.
         assert_eq!(keys(&shown, Some(2)), keys(&shown, None));
         assert_eq!(keys(&shown, Some(9)), keys(&shown, None));
+    }
+
+    #[test]
+    fn what_is_asked_comes_over_what_the_user_writes() {
+        let mut shown = Shown { under_way: vec![behind(1)], earlier: vec![entry("a")], ..Shown::default() };
+        let input = serde_json::json!({ "question": "Send it?" });
+        let ask = agents::Ask { tool: String::new(), input, kind: String::new(), name: String::new() };
+        shown.view.asked = Some((ask, false));
+        let asked = Approval::of(&shown, &conversation::Settings::default());
+        let parts = || parts(&shown, None, SystemTime::UNIX_EPOCH, Language::English);
+        let keys = |parts: Vec<Part>| parts.iter().map(Part::key).collect::<Vec<_>>();
+        assert_eq!(keys(asked_over(parts(), asked)), [Key::Asks, Key::Field, Key::Foot]);
+        assert_eq!(asked_over(parts(), None), parts());
     }
 
     #[test]

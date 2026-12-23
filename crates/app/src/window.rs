@@ -35,6 +35,9 @@ use std::time::Duration;
 pub enum Page {
     /// What it was left on.
     Left,
+    /// All there is of before, in the side: what is beside it isn't what
+    /// was asked for, but never the settings.
+    All,
     Settings,
     /// One of before, by its id: a conversation, or a meeting.
     Entry(String),
@@ -95,17 +98,24 @@ pub fn open(home: &Entity<Home>, page: Page, cx: &mut App) {
         window_min_size: Some(place::LEAST),
         ..Default::default()
     };
+    let lists = page == Page::All;
     let page = match page {
         // It may have been deleted since.
-        Page::Left => left.map(|left| left.page).filter(|page| match page {
+        Page::Left | Page::All => left.map(|left| left.page).filter(|page| match page {
             Page::Entry(id) => Library::of(&folder).place(id).exists(),
-            _ => true,
+            _ => !lists,
         }),
         page => Some(page),
     };
     let (home, page) = (home.clone(), page.unwrap_or(Page::Left));
-    let opening = cx.open_window(options, |window, cx| {
-        cx.new(|cx| Main::new(home, page, window, cx))
+    let opening = cx.open_window(options, move |window, cx| {
+        cx.new(|cx| {
+            let mut main = Main::new(home, page, window, cx);
+            if lists {
+                main.lists(window, cx);
+            }
+            main
+        })
     });
     cx.spawn(async move |cx| match opening.await {
         // From the pill, which leaves the program the user is in the active
@@ -161,7 +171,12 @@ impl Main {
             if this.page == Page::Left
                 && let Some(newest) = side.read(cx).newest().map(String::from)
             {
+                let unfolded = this.unfolded;
                 this.goes(Page::Entry(newest), None, window, cx);
+                // It comes by itself: the side the user looks at stays.
+                if unfolded {
+                    this.unfolds(window, cx);
+                }
             }
             cx.notify();
         })
@@ -193,10 +208,11 @@ impl Main {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if page == Page::Left {
-            return;
+        match page {
+            Page::Left => return,
+            Page::All => return self.lists(window, cx),
+            _ => self.folds(window, cx),
         }
-        self.folds(window, cx);
         if page == self.page {
             if let (Beside::Entry(entry), true) = (&self.beside, line.is_some()) {
                 entry.update(cx, |entry, cx| entry.wants(line, cx));
@@ -226,11 +242,26 @@ impl Main {
                 .detach();
                 Beside::Entry(entry)
             }
-            Page::Left => Beside::Nothing,
+            Page::Left | Page::All => Beside::Nothing,
         };
         self.page = page.clone();
         self.side.update(cx, |side, cx| side.is_on(page, cx));
         self.is_moved(window, cx);
+        cx.notify();
+    }
+
+    /// Shows all there is of before: a small window has the side over the
+    /// page for it.
+    fn lists(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page == Page::Settings {
+            self.is_left(window, cx);
+        }
+        if window.viewport_size().width < px(FOLDS) {
+            return self.unfolds(window, cx);
+        }
+        // One that is opening may not have its size yet: a large one folds it
+        // as it is drawn.
+        self.unfolded = true;
         cx.notify();
     }
 
@@ -260,6 +291,20 @@ impl Main {
     #[cfg(feature = "pictures")]
     pub fn how_many(&self, cx: &gpui::App) -> usize {
         self.side.read(cx).how_many()
+    }
+
+    /// All of before is asked for while it is still being read.
+    #[cfg(feature = "pictures")]
+    pub fn lists_early(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.page = Page::Left;
+        self.beside = Beside::Nothing;
+        self.lists(window, cx);
+        self.side.update(cx, |_, cx| cx.notify());
+    }
+
+    #[cfg(feature = "pictures")]
+    pub fn is_unfolded(&self) -> bool {
+        self.unfolded
     }
 
     #[cfg(feature = "pictures")]
