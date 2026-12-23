@@ -9,7 +9,7 @@ use gpui::Window;
 use objc2::{MainThreadMarker, rc::Retained};
 use objc2_app_kit::{
     NSColor, NSEvent, NSPopUpMenuWindowLevel, NSScreen, NSView, NSWindow, NSWindowAnimationBehavior,
-    NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSWindowCollectionBehavior, NSWindowOrderingMode, NSWindowStyleMask,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -121,6 +121,32 @@ impl Native {
         });
     }
 
+    /// Moves it, as large as it is.
+    pub fn moves(self, x: i32, y: i32) {
+        let Some(tall) = tall() else { return };
+        self.with(|window| {
+            let high = window.frame().size.height;
+            window.setFrameOrigin(NSPoint::new(f64::from(x), tall - f64::from(y) - high));
+        });
+    }
+
+    /// Shows it where it is, right under `over`.
+    pub fn shows_under(self, over: Self) {
+        if let Some(over) = over.with(NSWindow::windowNumber) {
+            self.with(|window| {
+                window.orderWindow_relativeTo(NSWindowOrderingMode::Below, over);
+            });
+        }
+    }
+
+    /// All the screens are counted in the same points: there is nothing to
+    /// keep.
+    pub fn keeps_its_scale(self) {}
+
+    pub fn draws_for(self, _: f32, area: Area) {
+        self.place(area);
+    }
+
     pub fn area(self) -> Option<Area> {
         let tall = tall()?;
         self.with(|window| area(turned(window.frame(), tall)))
@@ -157,6 +183,11 @@ fn area(rect: NSRect) -> Area {
     }
 }
 
+/// The points of the desktop in one of the points it is drawn in.
+pub fn drawn_for(_: &Window) -> f32 {
+    1.
+}
+
 pub fn pointer() -> Option<Point> {
     let at = NSEvent::mouseLocation();
     Some(Point {
@@ -187,6 +218,13 @@ pub fn is_down(key: Key) -> bool {
     unsafe { CGEventSourceKeyState(HARDWARE, key) }
 }
 
+/// `free` without what is over `top`: a menu bar that hides leaves its room,
+/// and the notch is still in it.
+fn below(free: Area, top: i32) -> Area {
+    let over = (top - free.y).clamp(0, free.height);
+    Area { y: free.y + over, height: free.height - over, ..free }
+}
+
 /// The screens, the main one first.
 pub fn screens() -> Vec<Screen> {
     let Some((main, tall)) = MainThreadMarker::new().zip(tall()) else {
@@ -196,8 +234,13 @@ pub fn screens() -> Vec<Screen> {
         .iter()
         .map(|screen| Screen {
             whole: area(turned(screen.frame(), tall)),
-            free: area(turned(screen.visibleFrame(), tall)),
+            free: below(
+                area(turned(screen.visibleFrame(), tall)),
+                area(turned(screen.frame(), tall)).y + screen.safeAreaInsets().top.ceil() as i32,
+            ),
             scale: 1.,
+            // Two of the same kind are told apart in it.
+            known: super::known_by(&screen.localizedName().to_string()),
         })
         .collect()
 }
@@ -205,6 +248,19 @@ pub fn screens() -> Vec<Screen> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_notch_is_never_free() {
+        // The menu bar is there, and as tall; it hides; there is no notch.
+        let free = Area { x: 0, y: 38, width: 1512, height: 870 };
+        assert_eq!(below(free, 38), free);
+        let hides = Area { y: 0, height: 908, ..free };
+        assert_eq!(below(hides, 38), free);
+        assert_eq!(below(hides, 0), hides);
+        // Of a screen over the main one.
+        let over = Area { y: -900, height: 900, ..free };
+        assert_eq!(below(over, -862), Area { y: -862, height: 862, ..free });
+    }
 
     #[test]
     fn a_place_is_the_same_once_turned_twice() {

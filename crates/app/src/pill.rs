@@ -2,22 +2,30 @@
 //! there is to say, it becomes the question itself, and folds back around
 //! the next words.
 //!
-//! Its window is larger than what it shows, and never changes size: what
-//! moves in it moves by itself, without the window being drawn twice at two
-//! sizes. Everywhere else in it, the pointer goes through to the windows
-//! under.
+//! Its window is larger than what it shows, and keeps its size: what moves in
+//! it moves by itself, without the window being drawn twice at two sizes.
+//! Everywhere else in it, the pointer goes through to the windows under.
+//!
+//! It is held by any part of it, a button too, and goes where the hand does:
+//! see [`place`] for where it then lands.
 
 mod approval;
 mod bar;
 mod card;
+mod landing;
+mod place;
 mod row;
 mod setup;
 mod show;
 mod written;
 
+#[cfg(feature = "pictures")]
+pub use self::landing::{Goal, Print};
 use self::{
-    bar::{Bar, Holds, Room},
+    bar::{Bar, Holds},
     card::Pieces,
+    landing::Landing,
+    place::{AROUND, Hold, Lands, Stand, TALL, WIDTH, Way},
     row::Row,
     show::{End, Past, Seen, Show},
 };
@@ -26,22 +34,27 @@ use crate::{
     ball::{Calls, Spot},
     home::Home,
     motion::{How, Value},
-    native::{self, Native, Screen},
+    native::{self, Key, Native, Screen},
     orb::{Cast, Mood},
     preferences,
     saying::{Ink, Saying, Seen as InSight},
     words,
 };
 use agents::Answer;
-use conversation::{Command, Status, settings::Place};
+use conversation::{Command, Settings, Status, settings::Place};
 use fndn::{
     ActiveTheme as _, Button, ButtonSize, ButtonVariant, Elevated as _, IconName, SegmentedControl,
     TextArea, TextAreaEvent, elevation, tokens,
 };
+use futures::{
+    FutureExt as _, StreamExt as _,
+    channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded},
+};
 use gpui::{
-    AnyElement, App, AppContext as _, AvailableSpace, Bounds, ContentMask, Context, Entity,
-    Focusable as _, FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent,
-    MouseButton, ParentElement as _, Pixels, Render, ScrollHandle, Size,
+    AnyElement, App, AppContext as _, AvailableSpace, Bounds, BoxShadow, ContentMask, Context,
+    CursorStyle, DispatchPhase, Entity, Focusable as _, FontWeight, Hsla, InteractiveElement as _, IntoElement,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseUpEvent, ParentElement as _, Pixels,
+    PlatformInput, Render, RenderOnce, ScrollHandle, Size,
     StatefulInteractiveElement as _, Styled as _, Transformation, Window,
     WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, canvas, div, point,
     prelude::FluentBuilder as _, px, size, svg,
@@ -56,25 +69,28 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// The window: room for the bar to step aside, and for a card and its shadow.
-const WIDTH: f32 = 1040.;
-const TALL: f32 = 620.;
-const AROUND: f32 = 24.;
-/// From the edges of the screen.
-const EDGE: f32 = 12.;
-/// Between the bar and the notes under it.
+/// Between the bar and the notes under it, or over it at the bottom of the
+/// screen.
 const UNDER: f32 = 8.;
 /// How often it is looked at, and while the pointer is near.
 const LOOK: Duration = Duration::from_millis(16);
 const CLOSE_LOOK: Duration = Duration::from_millis(12);
-/// While its window moves.
-const HELD_LOOK: Duration = Duration::from_millis(5);
 /// While it is put away.
 const AWAY_LOOK: Duration = Duration::from_millis(40);
 /// Later than this, it is told in the log.
 const LATE: Duration = Duration::from_millis(250);
-/// How far the pointer goes before the bar goes with it.
-const HELD: i32 = 5;
+/// How often the screens are looked at, in looks, and while it is held: one
+/// may come or go.
+const SCREENS: usize = 60;
+const HELD_SCREENS: usize = 30;
+/// The room kept around it in its window where that one is on one screen at a
+/// time, while it goes from one to the other: the screen it is on is then the
+/// one the window is on.
+const SNUG: f32 = 120.;
+/// Where nothing is, for a press to end there.
+const NOWHERE: f32 = -10_000.;
+/// How wide what is held to scroll is, at the right of it.
+const SCROLLS: f32 = 12.;
 /// How long the buttons stay once the pointer left.
 const GRACE: Duration = Duration::from_millis(260);
 /// How long the ball asks with all its heart.
@@ -84,6 +100,31 @@ const SIGHT: f32 = 16.;
 /// What a question is about, around the tip of the pointer.
 const ABOUT: (f32, f32) = (52., 18.);
 
+/// Where the pill is on the screen it is on.
+pub fn place(settings: &Settings) -> Place {
+    place::rests(settings, &native::screens()).map_or(settings.place, |(_, place)| place)
+}
+
+/// Where the ball is on the desktop as the bar holds nothing else.
+pub fn home(settings: &Settings, screens: &[Screen]) -> Option<Spot> {
+    let (on, place) = place::rests(settings, screens)?;
+    let Screen { scale, .. } = screens[on];
+    let Stand { window, at, part } = Stand::rests(place, &screens[on], (WIDTH, TALL));
+    let middle = |from: i32, at: f32, part: f32| {
+        from as f32 + (at + (0.5 - part) * bar::HIGH) * scale
+    };
+    Some((middle(window.x, at.0, part.0), middle(window.y, at.1, part.1)))
+}
+
+/// Has it be at `place` of that screen.
+pub fn puts(settings: &mut Settings, place: Place) {
+    let screens = native::screens();
+    match place::rests(settings, &screens) {
+        Some((on, _)) => settings.puts(place, &screens[on].name()),
+        None => settings.place = place,
+    }
+}
+
 pub fn open(home: Entity<Home>, cx: &mut App) {
     let whole = size(px(WIDTH), px(TALL));
     let screen = cx
@@ -92,7 +133,7 @@ pub fn open(home: Entity<Home>, cx: &mut App) {
         .unwrap_or_default();
     let place = point(
         screen.origin.x + (screen.size.width - whole.width) / 2.,
-        screen.origin.y + px(EDGE - AROUND),
+        screen.origin.y,
     );
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(place, whole))),
@@ -116,10 +157,12 @@ pub fn open(home: Entity<Home>, cx: &mut App) {
         let opened = opening.await.and_then(|window| {
             let any: gpui::AnyWindowHandle = window.into();
             let native = any.update(cx, |_, window, _| Native::of(window))?;
-            let pill = window.update(cx, |_, _, cx| cx.weak_entity())?;
-            Ok((native, pill))
+            let (pill, frames) = window.update(cx, |pill, _, cx| {
+                (cx.weak_entity(), std::mem::replace(&mut pill.frames.1, unbounded().1))
+            })?;
+            Ok((any, native, pill, frames))
         });
-        let (native, pill) = match opened {
+        let (any, native, pill, mut frames) = match opened {
             Ok(opened) => opened,
             Err(error) => {
                 log::error!("the pill could not be opened: {error:#}");
@@ -127,14 +170,22 @@ pub fn open(home: Entity<Home>, cx: &mut App) {
                 return;
             }
         };
+        let mut landing = None;
         if let Some(native) = native {
             native.float();
-            native.show(true);
+            native.keeps_its_scale();
+            landing = match Landing::new(cx).await {
+                Ok(landing) => Some(landing),
+                Err(error) => {
+                    log::warn!("where the pill lands can't be shown: {error:#}");
+                    None
+                }
+            };
         }
         // From here on, the window is only changed from this loop: between
-        // two looks, GPUI is not at work.
+        // two looks, GPUI is not at work. It is shown once it is in its place.
         let mut passes = None;
-        let mut shown = true;
+        let mut shown = native.is_none();
         let mut due = Instant::now();
         loop {
             let late = Instant::now().saturating_duration_since(due);
@@ -145,8 +196,17 @@ pub fn open(home: Entity<Home>, cx: &mut App) {
                 break;
             };
             if let Some(native) = native {
-                if let Some(area) = wish.place {
-                    native.place(area);
+                match wish.place {
+                    Some((area, Put::Moved)) => native.moves(area.x, area.y),
+                    Some((area, Put::Becomes)) => native.place(area),
+                    Some((area, Put::DrawnFor(scale))) => native.draws_for(scale, area),
+                    None => {}
+                }
+                if wish.unhands {
+                    let _ = any.update(cx, |_, window, cx| unhand(window, cx));
+                }
+                if let Some(landing) = &mut landing {
+                    landing.shows(wish.goal, native, cx);
                 }
                 if shown != wish.shown {
                     shown = wish.shown;
@@ -161,28 +221,51 @@ pub fn open(home: Entity<Home>, cx: &mut App) {
                 }
             }
             due = Instant::now() + wish.wait;
-            cx.background_executor().timer(wish.wait).await;
+            // While it moves, it is looked at as each frame of the screen has
+            // been drawn: its window goes there for the same one.
+            let mut timer = cx.background_executor().timer(wish.wait).fuse();
+            futures::select_biased! {
+                _ = frames.next() => while frames.try_recv().is_ok() {},
+                () = timer => {}
+            }
         }
     })
     .detach();
 }
 
+/// Has GPUI take a press as over, away from anything: what was pressed isn't
+/// any more, without having been clicked.
+fn unhand(window: &mut Window, cx: &mut App) {
+    let up = MouseUpEvent {
+        button: MouseButton::Left,
+        position: point(px(NOWHERE), px(NOWHERE)),
+        ..Default::default()
+    };
+    window.dispatch_event(PlatformInput::MouseUp(up), cx);
+}
+
+/// How the window is put in its place.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Put {
+    /// As large as it is.
+    Moved,
+    Becomes,
+    /// It is on a screen of that scale from now on.
+    DrawnFor(f32),
+}
+
 /// What the window is to be made, once GPUI is done.
 struct Wish {
-    place: Option<Area>,
+    place: Option<(Area, Put)>,
+    /// What is pressed in it isn't any more.
+    unhands: bool,
+    /// Where it would land.
+    goal: Option<landing::Goal>,
     passes: bool,
     shown: bool,
     keyboard: Option<bool>,
     /// Until it is looked at again.
     wait: Duration,
-}
-
-/// The bar, held by the pointer.
-struct Hold {
-    /// Where the pointer took it, and where the window was then.
-    from: Pixel,
-    window: Area,
-    moved: bool,
 }
 
 /// A note under the bar, or on its way out.
@@ -202,7 +285,12 @@ struct Face {
     since: Saying,
     pieces: Pieces,
     notes: Vec<Note>,
-    /// What it shows, as last drawn: the rest lets the pointer through.
+    /// The notes are over the bar, and how much of them is there: they go
+    /// from one side to the other unseen.
+    above: bool,
+    beside: Value,
+    /// What it shows, as last drawn: the rest lets the pointer through. The
+    /// bar is the first.
     shapes: Vec<Bounds<Pixels>>,
 }
 
@@ -239,7 +327,7 @@ impl Goes {
 }
 
 pub struct Pill {
-    frames: Frames,
+    rate: Frames,
     home: Entity<Home>,
     composer: Entity<TextArea>,
     /// Of the command asked for, and of an answer.
@@ -258,11 +346,25 @@ pub struct Pill {
     /// The user writes.
     writing: bool,
     keyboard: Option<bool>,
-    hold: Option<Hold>,
-    /// On which side of its window the bar is, and where the window goes, as
-    /// it was let go of or sent elsewhere.
-    side: Value,
-    glides: Option<(Value, Value, Area)>,
+    /// Whether it rests, is held or lands, and where it rests, or will.
+    way: Way,
+    place: Place,
+    rests: Option<Stand>,
+    /// The place it would go to, let go of now.
+    goal: Option<(usize, Place)>,
+    /// It was put back while the button was still down, and the key that did
+    /// so still is: neither is for anything else.
+    spent: bool,
+    escapes: bool,
+    unhands: bool,
+    /// It was put somewhere, which is yet to be kept.
+    unkept: bool,
+    /// When it was last drawn, and for a window that is there.
+    drawn: Option<(Instant, Area)>,
+    /// Told of each frame while it moves.
+    frames: (UnboundedSender<()>, UnboundedReceiver<()>),
+    /// The pixels of the desktop in one of the points it is drawn in.
+    scale: f32,
     /// The screens, looked at now and then, and which one it is on.
     screens: Vec<Screen>,
     screen: usize,
@@ -276,11 +378,30 @@ pub struct Pill {
     at: Option<Instant>,
 }
 
-fn side(place: Place) -> f32 {
-    match place {
-        Place::Left => 0.,
-        Place::Middle => 0.5,
-        Place::Right => 1.,
+/// The square of the button that stops, `.0` as large as it is to be: small,
+/// with round corners as all that is around it, and of the colour of its
+/// button. The icon fndn has for it is larger, and its corners are sharp.
+#[derive(IntoElement)]
+struct Square(f32);
+
+impl Square {
+    const ACROSS: f32 = 8.;
+    const ROUND: f32 = 3.;
+
+    /// How wide it is on a screen of this scale, so that as many of its pixels
+    /// are left on each side of it in its button.
+    fn across(scale: f32) -> f32 {
+        let [button, across] = [28., Self::ACROSS].map(|long| (long * scale).round());
+        (across + (button - across) % 2.) / scale
+    }
+}
+
+impl RenderOnce for Square {
+    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
+        div()
+            .size(px(Self::across(window.scale_factor()) * self.0))
+            .rounded(px(Self::ROUND * self.0))
+            .bg(window.text_style().color)
     }
 }
 
@@ -312,7 +433,7 @@ impl Pill {
         .detach();
         let place = home.read(cx).settings.place;
         Self {
-            frames: Frames::of("pill"),
+            rate: Frames::of("pill"),
             home,
             composer,
             reading: ScrollHandle::new(),
@@ -324,6 +445,8 @@ impl Pill {
                 since: Saying::new(tokens::TEXT_SM, 20., FontWeight::NORMAL).letters(),
                 pieces: Pieces::default(),
                 notes: Vec::new(),
+                above: place::part(place).1 == 1.,
+                beside: Value::new(1.),
                 shapes: Vec::new(),
             })),
             past: Past::default(),
@@ -334,9 +457,17 @@ impl Pill {
             left: None,
             writing: false,
             keyboard: None,
-            hold: None,
-            side: Value::new(side(place)),
-            glides: None,
+            way: Way::Rests,
+            place,
+            rests: None,
+            goal: None,
+            spent: false,
+            escapes: false,
+            unhands: false,
+            unkept: false,
+            drawn: None,
+            frames: unbounded(),
+            scale: native::drawn_for(window),
             screens: Vec::new(),
             screen: 0,
             looks: 0,
@@ -353,6 +484,15 @@ impl Pill {
             return at;
         }
         Instant::now()
+    }
+
+    /// Where the user's pointer is: a picture has none.
+    fn pointer(&self) -> Option<Pixel> {
+        #[cfg(feature = "pictures")]
+        if self.at.is_some() {
+            return None;
+        }
+        native::pointer()
     }
 
     /// As it is at `now`, for a picture.
@@ -373,14 +513,46 @@ impl Pill {
                 .update(cx, |composer, cx| composer.set_text(words, cx));
         }
         self.screens = vec![screen];
+        self.scale = screen.scale;
+        self.way = Way::Rests;
+        // Its window is all that is seen of the screen.
+        self.place = self.home.read(cx).settings.place;
+        self.rests = Some(Stand::within(screen.whole, screen.scale, self.place));
         self.sees(now, cx);
     }
 
-    /// Whether it is held, what is in its card, and what was written in it.
+    /// It is in the user's hand, for a picture.
+    #[cfg(feature = "pictures")]
+    pub fn lifts(&mut self, held: bool, now: Instant) {
+        self.face.borrow_mut().bar.is_lifted(held, now);
+    }
+
+    /// Whether it is held where nothing is pressed, whether it has a card, and
+    /// what was written in it.
     #[cfg(feature = "pictures")]
     pub fn state(&self, cx: &App) -> (bool, bool, String) {
         let text = self.composer.read(cx).text().to_string();
-        (self.hold.is_some(), self.show.card.is_some(), text)
+        let opens = matches!(&self.way, Way::Held(hold) if hold.opens);
+        (opens, self.show.card.is_some(), text)
+    }
+
+    /// How large the bar is as it was last drawn, and where it is of its
+    /// window, in points.
+    #[cfg(all(feature = "pictures", windows))]
+    pub fn bar(&self) -> Option<Bounds<Pixels>> {
+        self.face.borrow().shapes.first().copied()
+    }
+
+    /// Closes the field.
+    #[cfg(all(feature = "pictures", windows))]
+    pub fn closes(&mut self, cx: &mut Context<Self>) {
+        self.write(false, cx);
+    }
+
+    /// Where it rests, or will, and whether it is there.
+    #[cfg(all(feature = "pictures", windows))]
+    pub fn rests_at(&self) -> (usize, Place, bool) {
+        (self.screen, self.place, matches!(self.way, Way::Rests))
     }
 
     /// Takes in that the conversation changed.
@@ -453,20 +625,20 @@ impl Pill {
     fn look(&mut self, native: Option<Native>, cx: &mut Context<Self>) -> Wish {
         self.looks = self.looks.wrapping_add(1);
         let now = self.now();
-        let (hidden, place, levels, ball) = {
+        let (hidden, levels, ball) = {
             let home = self.home.read(cx);
-            (
-                home.hidden,
-                home.settings.place,
-                home.levels(),
-                home.ball.clone(),
-            )
+            (home.hidden, home.levels(), home.ball.clone())
         };
         if self.sees(now, cx) {
             cx.notify();
         }
         let seen = { self.face.borrow_mut().bar.is_seen(now) };
         if !seen {
+            if matches!(self.way, Way::Held(_)) {
+                self.way = Way::Rests;
+            }
+            self.goal = None;
+            self.home.update(cx, |home, _| home.held = false);
             // Started again from the desktop, it comes back.
             if self.looks.is_multiple_of(10) {
                 self.home.update(cx, |home, cx| home.answer_the_door(cx));
@@ -479,6 +651,8 @@ impl Pill {
             };
             return Wish {
                 place: None,
+                unhands: false,
+                goal: None,
                 passes: true,
                 shown: false,
                 keyboard: self.keyboard.take(),
@@ -488,23 +662,12 @@ impl Pill {
 
         let area = native.and_then(Native::area);
         let pointer = native::pointer();
-        if self.screens.is_empty() || self.looks.is_multiple_of(60) || self.hold.is_some() {
+        let every = if matches!(self.way, Way::Held(_)) { HELD_SCREENS } else { SCREENS };
+        if self.screens.is_empty() || self.looks.is_multiple_of(every) {
             self.screens = native::screens();
         }
-        let mut goes = self.held(pointer, now, cx);
-        let screen = self
-            .screens
-            .get(self.screen)
-            .or(self.screens.first())
-            .copied();
-        if self.hold.is_none()
-            && let (Some(screen), Some(area)) = (screen, area)
-        {
-            // Another place was chosen, another scale, a screen went away.
-            goes = self.glides(area, placed(place, &screen), side(place), now, cx);
-        }
-
-        let scale = screen.map_or(1., |screen| screen.scale);
+        let place = area.and_then(|area| self.puts_window(area, pointer, now, cx));
+        let scale = self.scale;
         let near = |by: f32| {
             let (Some(area), Some(at)) = (area, pointer) else {
                 return false;
@@ -519,7 +682,7 @@ impl Pill {
                 .any(|shape| shape.dilate(px(by)).contains(&at))
         };
         let inside = near(0.) && !hidden && !screen::borrows_pointer();
-        let held = self.hold.is_some();
+        let held = matches!(self.way, Way::Held(_)) || self.spent;
         if inside || held {
             self.left = None;
         } else if self.over {
@@ -554,14 +717,15 @@ impl Pill {
             cx.notify();
         }
         drop(ball);
+        let moves = !matches!(self.way, Way::Rests);
         Wish {
-            place: goes,
+            place,
+            unhands: std::mem::take(&mut self.unhands),
+            goal: self.lands_at(),
             passes: !inside && !held,
             shown: true,
             keyboard: self.keyboard.take(),
-            wait: if held || self.glides.is_some() {
-                HELD_LOOK
-            } else if near(120.) {
+            wait: if moves || near(120.) {
                 CLOSE_LOOK
             } else {
                 LOOK
@@ -594,90 +758,289 @@ impl Pill {
         (at.0.hypot(at.1) < SIGHT && !screen::borrows_pointer()).then_some(at)
     }
 
-    /// Goes with the pointer that holds it.
-    fn held(
+    /// Where it is, in its window and with it, at `now`.
+    fn stand(&mut self, now: Instant) -> Stand {
+        match &mut self.way {
+            Way::Held(hold) => hold.stand(),
+            Way::Lands(lands) => lands.stand(now),
+            Way::Rests => self.rests.unwrap_or_else(|| {
+                // The system has it where it wants, at the top of the screen.
+                let whole = Area { x: 0, y: 0, width: WIDTH as i32, height: TALL as i32 };
+                Stand::within(whole, 1., self.place)
+            }),
+        }
+    }
+
+    /// Where its window, which is at `area`, is to go, and how.
+    fn puts_window(
         &mut self,
+        area: Area,
         pointer: Option<Pixel>,
         now: Instant,
         cx: &mut Context<Self>,
-    ) -> Option<Area> {
-        let (hold, at) = (self.hold.as_mut()?, pointer?);
-        let by = (at.x - hold.from.x, at.y - hold.from.y);
-        hold.moved |= by.0.abs().max(by.1.abs()) >= HELD;
-        let moved = hold.moved;
-        let window = Area {
-            x: hold.window.x + by.0,
-            y: hold.window.y + by.1,
-            ..hold.window
+    ) -> Option<(Area, Put)> {
+        let was = self.scale;
+        self.held(pointer, now, cx);
+        if !matches!(self.way, Way::Held(_)) {
+            self.settles(area, now, cx);
+        }
+        let window = match (&self.way, self.drawn) {
+            (Way::Held(hold), _) => hold.stand().window,
+            // Where it was just drawn for.
+            (Way::Lands(_), Some((then, drawn))) if now - then < CLOSE_LOOK => drawn,
+            _ => self.stand(now).window,
         };
-        if native::pressing() {
-            return moved.then_some(window);
+        if self.scale != was {
+            return Some((window, Put::DrawnFor(self.scale)));
         }
-        self.hold = None;
-        if moved {
-            self.let_go(at, cx);
-        } else if self.show.card.is_none() {
-            self.write(true, cx);
-        }
-        let _ = now;
-        None
+        let same = (window.width, window.height) == (area.width, area.height);
+        (window != area).then_some((window, if same { Put::Moved } else { Put::Becomes }))
     }
 
-    /// Where the window goes on its way to `wanted`: it glides there on its
-    /// screen, and is at once on another.
-    fn glides(
+    /// Taken by the pointer, wherever on the bar that is.
+    fn is_taken(&mut self, event: &MouseDownEvent, window: &Window, cx: &mut Context<Self>) {
+        let Some(area) = Native::of(window).and_then(Native::area) else { return };
+        let stand = self.stand(self.drawn.map_or_else(Instant::now, |(then, _)| then));
+        let (now, scale) = (self.now(), self.scale);
+        let at = (f32::from(event.position.x), f32::from(event.position.y));
+        let mut face = self.face.borrow_mut();
+        let on_it = face.shapes.first().is_some_and(|bar| bar.contains(&event.position));
+        if !on_it || matches!(self.way, Way::Held(_)) {
+            return;
+        }
+        let held = face.bar.is_taken(at, &stand.room(scale, self.place), now);
+        drop(face);
+        let pixels = |points: f32| (points * scale).round() as i32;
+        let from = Pixel { x: area.x + pixels(at.0), y: area.y + pixels(at.1) };
+        let stand = Stand { window: area, at: held.at, part: held.part };
+        self.way = Way::Held(Hold::new(from, stand, now));
+        let _ = self.frames.0.unbounded_send(());
+        cx.notify();
+    }
+
+    /// What was pressed keeps the pointer for itself: the bar stays.
+    fn is_not_taken(&mut self, cx: &mut Context<Self>) {
+        self.goes_back(self.now(), cx);
+    }
+
+    /// The button is up, before the bar has seen it: what it was pressed on
+    /// isn't told, once the bar was moved by it.
+    fn is_let_go(&mut self, event: &MouseUpEvent, window: &Window, cx: &mut Context<Self>) {
+        if event.position.x <= px(NOWHERE) {
+            return;
+        }
+        let far = match &self.way {
+            Way::Held(hold) => {
+                hold.moved || self.pointer().is_some_and(|at| hold.is_far(at, self.scale))
+            }
+            _ => self.spent,
+        };
+        if far {
+            cx.stop_propagation();
+            window.defer(cx, unhand);
+        }
+    }
+
+    /// Goes with the pointer that holds it, for as long as the button is down.
+    fn held(&mut self, pointer: Option<Pixel>, now: Instant, cx: &mut Context<Self>) {
+        let presses = native::pressing();
+        self.spent &= presses;
+        let escapes = native::is_down(Key::Escape);
+        self.escapes &= escapes;
+        self.home.update(cx, |home, _| home.held = self.spent || self.escapes);
+        let Way::Held(hold) = &mut self.way else { return };
+        let was = hold.moved;
+        let stand = match pointer {
+            Some(at) => hold.follows(at, self.scale, now),
+            None => hold.stand(),
+        };
+        let (moved, opens, speed) = (hold.moved, hold.opens, hold.speed());
+        if moved && !was {
+            // What it was pressed on isn't pressed: it is only held by it.
+            self.unhands = true;
+            self.face.borrow_mut().bar.is_lifted(true, now);
+            cx.notify();
+        }
+        self.home.update(cx, |home, _| home.held |= moved);
+        if !moved {
+            if !presses {
+                self.goes_back(now, cx);
+                if opens && self.show.card.is_none() {
+                    self.write(true, cx);
+                }
+            }
+            return;
+        }
+        if escapes {
+            (self.spent, self.escapes) = (presses, true);
+            self.goes_back(now, cx);
+            return;
+        }
+        self.goal = self.nearest(&stand, speed, cx);
+        if presses {
+            self.keeps_close();
+        } else if let Some((on, place)) = self.goal.take() {
+            self.lands(stand, speed, on, place, now, cx);
+        } else {
+            self.goes_back(now, cx);
+        }
+    }
+
+    /// The place it would go to from `stand`, at the speed it has.
+    fn nearest(&self, stand: &Stand, speed: Spot, cx: &App) -> Option<(usize, Place)> {
+        let bar = self.face.borrow().shapes.first().copied()?;
+        let long = (f32::from(bar.size.width), f32::from(bar.size.height));
+        let middle = (
+            stand.window.x as f32 + (stand.at.0 + (0.5 - stand.part.0) * long.0) * self.scale,
+            stand.window.y as f32 + (stand.at.1 + (0.5 - stand.part.1) * long.1) * self.scale,
+        );
+        let speed = if cx.theme().reduced_motion() { (0., 0.) } else { speed };
+        place::nearest(middle, speed, long, &self.screens, self.goal)
+    }
+
+    /// What is shown of where it would land.
+    fn lands_at(&self) -> Option<landing::Goal> {
+        let (on, place) = self.goal?;
+        let bar = self.face.borrow().shapes.first().copied()?;
+        let long = (f32::from(bar.size.width), f32::from(bar.size.height));
+        let radius = if long.1 > bar::HIGH * 1.5 { bar::CORNER } else { long.1 / 2. };
+        Some(landing::Goal { screen: *self.screens.get(on)?, place, long, radius })
+    }
+
+    /// Where a window is only on one screen, cuts it around what it shows
+    /// while it may go from one to the other: it is then where the bar is.
+    fn keeps_close(&mut self) {
+        let Way::Held(hold) = &mut self.way else { return };
+        if native::spans() || self.screens.len() < 2 {
+            return;
+        }
+        let face = self.face.borrow();
+        let window = hold.stand().window;
+        let long = |area: Area| (area.width, area.height);
+        let drawn = self.drawn.is_some_and(|(_, drawn)| long(drawn) == long(window));
+        let Some(all) = face.shapes.iter().copied().reduce(|all, one| all.union(&one)) else { return };
+        let whole = (window.width as f32 / self.scale, window.height as f32 / self.scale);
+        let near = all.dilate(px(AROUND));
+        let is_cut = self.rests.is_some_and(|rests| long(rests.window) != long(window));
+        let fits = near.left() >= px(-0.5)
+            && near.top() >= px(-0.5)
+            && near.right() <= px(whole.0 + 0.5)
+            && near.bottom() <= px(whole.1 + 0.5);
+        if drawn && !(is_cut && fits) {
+            let all = all.dilate(px(SNUG));
+            let to = [all.left(), all.top(), all.right(), all.bottom()].map(f32::from);
+            hold.cuts(to, self.scale);
+        }
+    }
+
+    /// It is put back where it was.
+    fn goes_back(&mut self, now: Instant, cx: &mut Context<Self>) {
+        self.goal = None;
+        let from = self.stand(now);
+        self.drawn = None;
+        self.face.borrow_mut().bar.is_lifted(false, now);
+        self.way = match self.rests {
+            Some(to) if from != to && !cx.theme().reduced_motion() => {
+                Way::Lands(Box::new(Lands::new(&from, self.as_large(to, &from), (0., 0.), self.scale, now)))
+            }
+            _ => Way::Rests,
+        };
+        cx.notify();
+    }
+
+    /// `to`, in a window as large as that of `from`: it takes its own size
+    /// once it is there.
+    fn as_large(&self, to: Stand, from: &Stand) -> Stand {
+        let long = |window: Area| (window.width as f32 / self.scale, window.height as f32 / self.scale);
+        match self.screens.get(self.screen) {
+            Some(screen) if long(from.window) != long(to.window) => {
+                Stand::rests(self.place, screen, long(from.window))
+            }
+            _ => to,
+        }
+    }
+
+    /// The hand let go of it: it goes to `place` of the screen `on`, as it
+    /// was thrown there.
+    fn lands(
         &mut self,
-        area: Area,
-        wanted: Area,
-        side: f32,
+        mut from: Stand,
+        speed: Spot,
+        on: usize,
+        place: Place,
         now: Instant,
-        cx: &App,
-    ) -> Option<Area> {
-        if self.side.target() != side || self.glides.is_some_and(|(.., to)| to != wanted) {
-            self.glides = None;
+        cx: &mut Context<Self>,
+    ) {
+        let screen = self.screens[on];
+        let to = Stand::rests(place, &screen, (WIDTH, TALL));
+        let long = |area: Area| (area.width, area.height);
+        let cut = self.rests.is_some_and(|rests| long(rests.window) != long(from.window));
+        self.drawn = None;
+        let mut face = self.face.borrow_mut();
+        face.bar.is_lifted(false, now);
+        if screen.scale != self.scale {
+            // Drawn for that screen from now on, the point it is held by
+            // stays under the pointer.
+            let by = self.scale - screen.scale;
+            from.window.x += (from.at.0 * by).round() as i32;
+            from.window.y += (from.at.1 * by).round() as i32;
+            face.bar.was_larger(self.scale / screen.scale, now);
+            self.scale = screen.scale;
         }
-        self.side.go(side, How::FOLD, now);
-        if area == wanted {
-            self.glides = None;
-            return None;
+        drop(face);
+        if !cut {
+            (from.window.width, from.window.height) = (to.window.width, to.window.height);
         }
-        let same = (area.width, area.height) == (wanted.width, wanted.height);
-        if !same || cx.theme().reduced_motion() {
-            self.side.set(side);
-            self.glides = None;
-            return Some(wanted);
-        }
-        let (x, y, _) = self.glides.get_or_insert_with(|| {
-            let (mut x, mut y) = (Value::new(area.x as f32), Value::new(area.y as f32));
-            x.go(wanted.x as f32, How::FOLD, now);
-            y.go(wanted.y as f32, How::FOLD, now);
-            (x, y, wanted)
-        });
-        Some(Area {
-            x: x.value(now).round() as i32,
-            y: y.value(now).round() as i32,
-            ..wanted
-        })
+        (self.screen, self.place, self.rests) = (on, place, Some(to));
+        self.home.update(cx, |home, cx| home.puts(place, &screen.name(), cx));
+        self.unkept = true;
+        self.way = if cx.theme().reduced_motion() {
+            Way::Rests
+        } else {
+            Way::Lands(Box::new(Lands::new(&from, self.as_large(to, &from), speed, self.scale, now)))
+        };
+        cx.notify();
     }
 
-    /// The user let go of the bar: it goes to the nearest of its places.
-    fn let_go(&mut self, at: Pixel, cx: &mut Context<Self>) {
-        let screens = &self.screens;
-        let nearest = (0..screens.len()).min_by_key(|screen| {
-            let near = screens[*screen].whole.nearest(at);
-            i64::from(near.x - at.x).pow(2) + i64::from(near.y - at.y).pow(2)
-        });
-        let Some(screen) = nearest else { return };
-        let free = screens[screen].free;
-        self.screen = screen;
-        let place = match (at.x - free.x) * 3 / free.width.max(1) {
-            ..=0 => Place::Left,
-            1 => Place::Middle,
-            _ => Place::Right,
+    /// Lands, stays where it is wanted, or goes there when that changed:
+    /// another place was chosen, a screen has another scale, or went away.
+    fn settles(&mut self, area: Area, now: Instant, cx: &mut Context<Self>) {
+        if matches!(&self.way, Way::Lands(lands) if !lands.moves()) {
+            self.way = Way::Rests;
+            if let Some(bar) = self.face.borrow().shapes.first() {
+                let on = |from: i32, at: Pixels| from + (f32::from(at) * self.scale).round() as i32;
+                let (x, y) = (on(area.x, bar.origin.x), on(area.y, bar.origin.y));
+                let [width, height] = [bar.size.width, bar.size.height].map(|long| on(0, long));
+                log::debug!("pill: it landed at {:?}: {x} {y} {width} {height}", self.place);
+            }
+            cx.notify();
+        }
+        if self.unkept && matches!(self.way, Way::Rests) {
+            self.unkept = false;
+            self.home.read(cx).keeps();
+        }
+        let rests = place::rests(&self.home.read(cx).settings, &self.screens);
+        let Some((on, place)) = rests else { return };
+        let screen = self.screens[on];
+        let to = Stand::rests(place, &screen, (WIDTH, TALL));
+        self.screen = on;
+        if self.rests == Some(to) && self.scale == screen.scale {
+            return;
+        }
+        let from = self.stand(now);
+        let first = self.rests.is_none();
+        let far = !self.screens.iter().any(|screen| screen.whole.within(area).is_some());
+        (self.place, self.rests, self.drawn) = (place, Some(to), None);
+        cx.notify();
+        self.way = if first || far || screen.scale != self.scale || cx.theme().reduced_motion() {
+            // It isn't seen on its way.
+            self.scale = screen.scale;
+            Way::Rests
+        } else {
+            let Area { width, height, .. } = to.window;
+            let from = Stand { window: Area { width, height, ..area }, ..from };
+            Way::Lands(Box::new(Lands::new(&from, to, (0., 0.), self.scale, now)))
         };
-        self.home.update(cx, |home, cx| {
-            home.change(|settings| settings.place = place, cx)
-        });
     }
 
     /// Opens the field to write in, or closes it.
@@ -740,6 +1103,15 @@ impl Pill {
         }
     }
 
+    /// The button that stops, quiet until the pointer is on it.
+    fn stop(id: &'static str, grown: Option<f32>) -> Button {
+        Button::new(id)
+            .picture(Square(grown.unwrap_or(1.)))
+            .variant(ButtonVariant::Ghost)
+            .size(ButtonSize::Sm)
+            .muted()
+    }
+
     fn end(&self, end: End, live: bool, grown: Option<f32>, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.theme().colors();
         let home = self.home.read(cx);
@@ -757,7 +1129,7 @@ impl Pill {
         };
         let quiet = Hsla::from(colors.ink_3);
         match end {
-            End::Stop => Self::grows("stop", IconName::Stop, grown, colors.ink.into())
+            End::Stop => Self::stop("stop", grown)
                 .tooltip(
                     language.pick("Stop", "Arrêter"),
                     Some(language.pick("Esc twice", "Échap deux fois")),
@@ -852,6 +1224,31 @@ impl Pill {
         }
     }
 
+    /// Where the pointer is for what is `inside`, a text that is written or
+    /// what scrolls: the bar isn't moved from there, or from no more than
+    /// `last` of it, at its right.
+    fn keeps(
+        inside: impl IntoElement,
+        last: Option<f32>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let pill = cx.entity().downgrade();
+        let presses = canvas(
+            |_, _, _| {},
+            move |bounds, (), window, _| {
+                let from = last.map_or(bounds.left(), |last| bounds.right() - px(last));
+                let kept = Bounds::from_corners(point(from, bounds.top()), bounds.bottom_right());
+                // Seen before what is inside, and after the bar took it.
+                window.on_mouse_event(move |event: &MouseDownEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Capture && kept.contains(&event.position) {
+                        let _ = pill.update(cx, |pill, cx| pill.is_not_taken(cx));
+                    }
+                });
+            },
+        );
+        div().relative().occlude().child(inside).child(presses.absolute().inset_0())
+    }
+
     /// The field to write in, in the bar.
     fn field(
         &self,
@@ -886,7 +1283,7 @@ impl Pill {
             .opacity(shown)
             .text_size(px(tokens::TEXT_SM))
             .line_height(px(18.))
-            .child(div().py(px(5.)).occlude().child(self.composer.clone()))
+            .child(Self::keeps(div().py(px(5.)).child(self.composer.clone()), None, cx))
             .child(
                 div().absolute().right(px(4.)).top(px(foot)).child(
                     pops.pressed(
@@ -961,6 +1358,21 @@ impl Pill {
         let theme = cx.theme();
         let (colors, shadows) = (theme.colors(), theme.shadows());
         let radius = px(tokens::RADIUS_WINDOW);
+        // They are on the side where there is room, and change sides unseen.
+        let above = place::part(self.place).1 == 1.;
+        if face.notes.is_empty() || still {
+            face.above = above;
+            face.beside.set(1.);
+        } else if face.above != above {
+            face.beside.go(0., How::HIDE, now);
+            if face.beside.value(now) <= 0.01 {
+                face.above = above;
+                face.beside.go(1., How::SHOW, now);
+            }
+        } else {
+            face.beside.go(1., How::SHOW, now);
+        }
+        let beside = face.beside.value(now);
         let all: Vec<(u64, String, f32, bool)> = face
             .notes
             .iter_mut()
@@ -968,7 +1380,7 @@ impl Pill {
                 (
                     note.id,
                     note.text.clone(),
-                    note.shown.value(now),
+                    note.shown.value(now) * beside,
                     !note.gone,
                 )
             })
@@ -1017,7 +1429,7 @@ impl Pill {
     }
 
     /// Where what the question is about is in the window.
-    fn about(&self, origin: Spot, scale: f32, cx: &App) -> Option<(f32, f32, f32)> {
+    fn about(&self, origin: Spot, scale: f32, cx: &App) -> Option<[f32; 4]> {
         let shown = &self.home.read(cx).shown;
         shown.view.asked.as_ref()?;
         let marked = shown.marks.iter().rev().find_map(|mark| match &mark.shape {
@@ -1030,36 +1442,18 @@ impl Pill {
         let x = |x: f32| (x - origin.0) / scale;
         let y = |y: f32| (y - origin.1) / scale;
         match (marked, shown.pointer) {
-            (Some(area), _) => Some((
+            (Some(area), _) => Some([
                 x(area.x as f32),
-                x((area.x + area.width) as f32),
                 y(area.y as f32),
-            )),
+                x((area.x + area.width) as f32),
+                y((area.y + area.height) as f32),
+            ]),
             (_, Some(pointer)) => {
-                let (middle, top) = (x(pointer.at.x as f32), y(pointer.at.y as f32));
-                Some((middle - ABOUT.0, middle + ABOUT.0, top - ABOUT.1))
+                let (x, y) = (x(pointer.at.x as f32), y(pointer.at.y as f32));
+                Some([x - ABOUT.0, y - ABOUT.1, x + ABOUT.0, y + ABOUT.1])
             }
             _ => None,
         }
-    }
-}
-
-/// Where the window goes for the bar to be at `place` of `screen`.
-fn placed(place: Place, screen: &Screen) -> Area {
-    let long = |points: f32| (points * screen.scale).round() as i32;
-    let free = screen.free;
-    let (width, height) = (long(WIDTH).min(free.width), long(TALL));
-    // What it shows is this far inside its window.
-    let out = long(EDGE - AROUND);
-    Area {
-        x: match place {
-            Place::Left => free.x + out,
-            Place::Middle => free.x + (free.width - width) / 2,
-            Place::Right => free.x + free.width - width - out,
-        },
-        y: free.y + out,
-        width,
-        height,
     }
 }
 
@@ -1083,7 +1477,7 @@ impl Render for Pill {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = {
             let mut ball = self.home.read(cx).ball.borrow_mut();
-            self.frames.drawn(Instant::now());
+            self.rate.drawn(Instant::now());
             ball.begins(crate::ball::Window::Bar, self.now())
         };
         self.sees(now, cx);
@@ -1093,14 +1487,19 @@ impl Render for Pill {
         let shadows = theme.shadows();
         // Of the places of the desktop, which aren't everywhere counted in the
         // pixels a window is drawn in.
-        let scale = self
-            .screens
-            .get(self.screen)
-            .map_or(1., |screen| screen.scale);
+        let scale = self.scale;
         let native = Native::of(window);
-        let area = native.and_then(Native::area);
+        // It is drawn for where its window will be as this is seen.
+        let stand = self.stand(now);
+        let area = native.is_some().then_some(stand.window);
+        self.drawn = area.map(|area| (now, area));
         let origin = area.map_or((0., 0.), |area| (area.x as f32, area.y as f32));
-        let about = self.about(origin, scale, cx);
+        let (room, rests) = (stand.room(scale, self.place), self.rests.unwrap_or(stand));
+        let about = self.about((rests.window.x as f32, rests.window.y as f32), scale, cx);
+        let rests = rests.room(scale, self.place);
+        let held = !matches!(self.way, Way::Rests | Way::Lands(_));
+        let carried = self.spent || matches!(&self.way, Way::Held(hold) if hold.moved);
+        let travels = !matches!(self.way, Way::Rests);
         let writes = self.home.read(cx).settings.writes;
         let ball = self.home.read(cx).ball.clone();
         let is_home = ball.borrow().is_home(now);
@@ -1146,7 +1545,7 @@ impl Render for Pill {
             .map(|(end, live, shown, grown)| {
                 let button = self.end(end, live, grown, cx);
                 div()
-                    // Apart from the bar, which is held anywhere else.
+                    // Apart from the bar, where a press opens the field.
                     .occlude()
                     .flex()
                     .opacity((shown * opacity).clamp(0., 1.))
@@ -1156,15 +1555,9 @@ impl Render for Pill {
             .collect();
         let mut cards = self.cards(still, now, window, cx);
         let mut notes = self.notes(still, now, cx);
-        let holds = cx.listener(|pill, _, window, cx| {
-            if let (Some(from), Some(area)) =
-                (native::pointer(), Native::of(window).and_then(Native::area))
-            {
-                pill.hold = Some(Hold {
-                    from,
-                    window: area,
-                    moved: false,
-                });
+        let holds = cx.listener(|pill, _, _, cx| {
+            if let Way::Held(hold) = &mut pill.way {
+                hold.opens = true;
                 pill.home.read(cx).ball.borrow_mut().orb.is_pushed();
             }
         });
@@ -1181,7 +1574,6 @@ impl Render for Pill {
             color: colors.ink_3.into(),
             unsure: colors.ink_3.into(),
         };
-        let side = self.side.value(now);
         let mark = if writes {
             IconName::TextAa
         } else {
@@ -1189,8 +1581,10 @@ impl Render for Pill {
         };
         let mark_color = Hsla::from(colors.ink_2);
         let field = show.card == Some(show::Card::Writes);
-        let glides = self.side.moves() || self.glides.is_some();
         let lively = self.lively;
+        let frames = self.frames.0.clone();
+        let taken = cx.entity().downgrade();
+        let let_go = taken.clone();
         let (face, painted) = (self.face.clone(), self.face.clone());
         let painted_ball = ball.clone();
 
@@ -1199,12 +1593,6 @@ impl Render for Pill {
                 let mut face = face.borrow_mut();
                 let face = &mut *face;
                 let mut ball = ball.borrow_mut();
-                let room = Room {
-                    wide: f32::from(bounds.size.width),
-                    top: AROUND,
-                    around: AROUND,
-                    side,
-                };
                 let wide: Vec<f32> = ends
                     .iter_mut()
                     .map(|end| f32::from(measured(end, None, window, cx).width))
@@ -1231,8 +1619,9 @@ impl Render for Pill {
                     card: card.filter(|_| !field),
                     field: card.filter(|_| field),
                     about,
+                    held,
                 };
-                face.bar.holds(&holds_now, &room, now);
+                face.bar.holds(&holds_now, &rests, now);
                 let shape = face.bar.shape(&room, now);
                 let mut goes = face.bar.clone();
                 ball.bar_goes(move |now| {
@@ -1265,7 +1654,7 @@ impl Render for Pill {
                             bar.on_click(clicks)
                         }
                     })
-                    .elevated(radius, elevation(shadows.overlay))
+                    .elevated(radius, raised(shadows, shape.lift))
                     .into_any_element();
                 let long = size(px(shape.wide), px(shape.high));
                 let within = Bounds::new(at(shape.left, shape.top), long);
@@ -1276,33 +1665,92 @@ impl Render for Pill {
                     cx,
                 );
                 window.with_content_mask(Some(ContentMask { bounds: within }), |window| {
+                    let (left, top, right) = shape.inside();
                     for (slot, end) in face.row.slots.iter_mut().zip(&mut ends) {
-                        let x = shape.left + shape.wide - 4. - slot.reach(now);
-                        end.prepaint_at(at(x, shape.top + 4.), window, cx);
+                        let x = right - 4. - slot.reach(now);
+                        end.prepaint_at(at(x, top + 4.), window, cx);
                     }
                     for card in &mut cards {
-                        card.prepaint_at(within.origin, window, cx);
+                        card.prepaint_at(at(left, top), window, cx);
                     }
                 });
                 face.shapes.clear();
                 face.shapes.push(within);
-                let mut top = shape.top + shape.high + UNDER;
-                for (note, element) in face.notes.iter_mut().zip(&mut notes) {
-                    let long = measured(element, Some(bar::CARD), window, cx);
-                    let x = room.around + (room.wide - 2. * room.around - bar::CARD) * room.side;
-                    let place = at(x, top + note.under.value(now));
+                let high: Vec<f32> = notes
+                    .iter_mut()
+                    .map(|note| f32::from(measured(note, Some(bar::CARD), window, cx).height))
+                    .collect();
+                // The oldest is left out where there is no room for all.
+                let above = face.above;
+                let there = if above {
+                    shape.top - UNDER
+                } else {
+                    room.tall - shape.top - shape.high - UNDER
+                };
+                let mut over: f32 = -there;
+                for (note, high) in face.notes.iter().zip(&high) {
+                    over += if note.gone { 0. } else { high + UNDER };
+                }
+                let mut fits = Vec::with_capacity(notes.len());
+                let mut far = UNDER;
+                let x = room.left(bar::CARD);
+                for ((note, element), high) in face.notes.iter_mut().zip(&mut notes).zip(&high) {
+                    let left_out = !note.gone && over > 0.;
+                    fits.push(!left_out);
+                    if left_out {
+                        over -= high + UNDER;
+                        continue;
+                    }
+                    let away = far + note.under.value(now);
+                    let y = if above { shape.top - away - high } else { shape.top + shape.high + away };
+                    let place = at(x, y);
                     element.prepaint_at(place, window, cx);
                     if !note.gone {
-                        face.shapes.push(Bounds::new(place, long));
-                        top += f32::from(long.height) + UNDER;
+                        face.shapes.push(Bounds::new(place, size(px(bar::CARD), px(*high))));
+                        far += high + UNDER;
                     }
                 }
-                (surface, ends, cards, notes, shape, within)
+                let mut fits = fits.into_iter();
+                notes.retain(|_| fits.next().unwrap_or(true));
+                // Carried, nothing in it is under the pointer.
+                let cover = carried.then(|| {
+                    let mut cover =
+                        div().size_full().occlude().cursor(CursorStyle::ClosedHand).into_any_element();
+                    let long = long.map(AvailableSpace::Definite);
+                    cover.prepaint_as_root(within.origin, long, window, cx);
+                    cover
+                });
+                if let Some(area) = area.filter(|_| !travels) {
+                    let pixels = |points: Pixels| (f32::from(points) * scale).round() as i32;
+                    let parts = face.shapes.iter().map(|shape| {
+                        let from = shape.origin - bounds.origin;
+                        Area {
+                            x: area.x + pixels(from.x),
+                            y: area.y + pixels(from.y),
+                            width: pixels(shape.size.width),
+                            height: pixels(shape.size.height),
+                        }
+                    });
+                    screen::quiet::shows(area, parts.collect());
+                }
+                (surface, ends, cards, notes, cover, shape, within)
             },
             move |bounds,
-                  (mut surface, mut ends, mut cards, mut notes, shape, within),
+                  (mut surface, mut ends, mut cards, mut notes, cover, shape, within),
                   window,
                   cx| {
+                // Heard of before what is pressed hears of it, buttons too:
+                // the bar is held by any part of it.
+                window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
+                        let _ = taken.update(cx, |pill, cx| pill.is_taken(event, window, cx));
+                    }
+                });
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
+                        let _ = let_go.update(cx, |pill, cx| pill.is_let_go(event, window, cx));
+                    }
+                });
                 let mut face = painted.borrow_mut();
                 let face = &mut *face;
                 let mut ball = painted_ball.borrow_mut();
@@ -1312,7 +1760,11 @@ impl Render for Pill {
                 surface.paint(window, cx);
                 window.with_content_mask(Some(ContentMask { bounds: within }), |window| {
                     let there = shape.line * shape.opacity;
-                    let at = |x: f32| within.origin + point(px(x), px((bar::HIGH - 20.) / 2.));
+                    let (left, top, right) = shape.inside();
+                    let wide = right - left;
+                    let at = |x: f32| {
+                        bounds.origin + point(px(left + x), px(top + (bar::HIGH - 20.) / 2.))
+                    };
                     // Never under what is at its end.
                     let end = face
                         .row
@@ -1322,7 +1774,7 @@ impl Render for Pill {
                         .fold(0., f32::max);
                     let since = face.since.width();
                     let taken = 4. + end + if end > 0. { 2. } else { 0. };
-                    let after = shape.wide - taken - if since > 0. { since + 12. } else { 0. };
+                    let after = wide - taken - if since > 0. { since + 12. } else { 0. };
                     let room = after - shape.words;
                     let reach = face.words.reach(now) - shape.gone;
                     let seen = InSight {
@@ -1333,7 +1785,7 @@ impl Render for Pill {
                         .paint(at(shape.words), ink, seen, there, now, window);
                     let reach = face.since.reach(now).max(since);
                     face.since.paint(
-                        at(shape.wide - taken - reach - if end > 0. { 6. } else { 8. }),
+                        at(wide - taken - reach - if end > 0. { 6. } else { 8. }),
                         quiet,
                         InSight::default(),
                         there,
@@ -1376,7 +1828,17 @@ impl Render for Pill {
                     let share = ball.bar_share(now);
                     ball.orb.paint_share(cast, share, window, cx);
                 }
-                let moves = glides
+                if let Some(mut cover) = cover {
+                    cover.paint(window, cx);
+                }
+                if travels {
+                    // Its window is to go where this was drawn for.
+                    window.on_next_frame(move |_, _| {
+                        let _ = frames.unbounded_send(());
+                    });
+                }
+                let moves = travels
+                    || face.beside.moves()
                     || lively && ball.is_in_bar()
                     || ball.moves()
                     || face.bar.moves()
@@ -1400,7 +1862,9 @@ impl Render for Pill {
             .text_color(colors.ink)
             .on_key_down(cx.listener(|pill, event: &KeyDownEvent, _, cx| {
                 if event.keystroke.key == "escape" {
-                    if pill.writing {
+                    if matches!(pill.way, Way::Held(_)) || pill.escapes {
+                        // It is put back where it was: see `held`.
+                    } else if pill.writing {
                         pill.write(false, cx);
                     } else {
                         pill.home.read(cx).tell(Command::Stop);
@@ -1409,6 +1873,20 @@ impl Render for Pill {
             }))
             .child(all)
     }
+}
+
+/// The shadow of the bar: that of what floats, and that of what is raised with
+/// it as it is lifted.
+fn raised(shadows: &tokens::Shadows, lift: f32) -> Vec<BoxShadow> {
+    let mut all = elevation(shadows.overlay);
+    if lift > 0. {
+        let more = elevation(shadows.raised).into_iter();
+        all.extend(more.filter(|shadow| shadow.blur_radius > px(0.)).map(|shadow| BoxShadow {
+            color: shadow.color.opacity(lift.min(1.)),
+            ..shadow
+        }));
+    }
+    all
 }
 
 /// As large as `share` of `place`, around its middle.
@@ -1425,46 +1903,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_bar_stays_on_its_screen() {
-        let screen = Screen {
-            whole: Area {
-                x: 3440,
-                y: -206,
-                width: 1920,
-                height: 1080,
-            },
-            free: Area {
-                x: 3440,
-                y: -206,
-                width: 1920,
-                height: 1040,
-            },
-            scale: 1.,
-        };
-        let left = placed(Place::Left, &screen);
-        assert_eq!(left.x as f32 + AROUND, 3440. + EDGE);
-        assert_eq!(left.y as f32 + AROUND, -206. + EDGE);
-        let right = placed(Place::Right, &screen);
-        assert_eq!((right.x + right.width) as f32 - AROUND, 5360. - EDGE);
-        let middle = placed(Place::Middle, &screen);
-        assert_eq!(middle.x + middle.width / 2, 3440 + 960);
-        let sharper = placed(
-            Place::Middle,
-            &Screen {
-                scale: 1.25,
-                ..screen
-            },
-        );
-        assert_eq!(sharper.width, 1300);
-        // Never wider than a small screen.
-        let small = Screen {
-            free: Area {
-                width: 900,
-                ..screen.free
-            },
-            ..screen
-        };
-        assert_eq!(placed(Place::Middle, &small).width, 900);
+    fn the_square_that_stops_is_in_the_middle_of_its_button() {
+        for scale in [1., 1.25, 1.5, 1.75, 2., 2.25, 3.] {
+            let across = (Square::across(scale) * scale).round();
+            let button = (28. * scale).round();
+            assert_eq!((button - across) % 2., 0., "at {scale}");
+            assert!((across - Square::ACROSS * scale).abs() <= 1.5, "at {scale}");
+        }
     }
 
     #[test]

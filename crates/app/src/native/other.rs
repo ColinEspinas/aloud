@@ -17,9 +17,18 @@ impl Native {
     pub fn takes_keyboard(self, _: bool) {}
     pub fn show(self, _: bool) {}
     pub fn place(self, _: Area) {}
+    pub fn moves(self, _: i32, _: i32) {}
+    pub fn shows_under(self, _: Self) {}
+    pub fn keeps_its_scale(self) {}
+    pub fn draws_for(self, _: f32, _: Area) {}
     pub fn area(self) -> Option<Area> {
         None
     }
+}
+
+/// The pixels of the desktop in one of the points it is drawn in.
+pub fn drawn_for(_: &Window) -> f32 {
+    1.
 }
 
 pub fn pointer() -> Option<Point> {

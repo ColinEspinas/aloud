@@ -21,6 +21,8 @@ struct Pretend {
     hands: Mutex<Hands>,
     /// What is on the screen changes at each step.
     still: AtomicBool,
+    /// Something small on it.
+    dot: Mutex<Option<Point>>,
     escaped: AtomicBool,
 }
 
@@ -53,10 +55,14 @@ impl Machine for Pretend {
         } else {
             lock(&self.done).len() as u8 * 40
         };
+        let mut bytes = vec![shade; area.width as usize * area.height as usize * 4];
+        if let Some(dot) = lock(&self.dot).filter(|dot| area.has(*dot)) {
+            bytes[((dot.y - area.y) * area.width + dot.x - area.x) as usize * 4] = 200;
+        }
         Ok(Pixels {
             width: area.width as u32,
             height: area.height as u32,
-            bytes: vec![shade; area.width as usize * area.height as usize * 4],
+            bytes,
         })
     }
     fn pointer(&self) -> Point {
@@ -444,6 +450,72 @@ fn it_waits_while_the_user_speaks_and_drops_all_when_stopped() {
     tried.machine.escaped.store(true, Ordering::SeqCst);
     tried.until(|what| *what == Happened::Stopped);
     assert_eq!(tried.done(), ["write other"]);
+}
+
+#[test]
+fn it_is_given_only_what_it_doesn_t_know_of_the_screen() {
+    let many: Vec<Element> =
+        (0..6).map(|at| element("button", &format!("Row {at}"), 10, 100 * at)).collect();
+    let tried = Tried::new("mail", many);
+    let look = || {
+        tried.doer.look();
+        let Happened::Seen(seen) = tried.until(|what| matches!(what, Happened::Seen(_))) else {
+            unreachable!()
+        };
+        seen.expect("a view")
+    };
+    // The first wasn't given: the user said something else since.
+    let all = look();
+    assert!(all.picture.is_some() && all.told().contains("Row 3"));
+    tried.doer.given(&all);
+    let same = look();
+    assert!(same.picture.is_none());
+    let told = same.told();
+    assert!(told.contains("There is no picture: the screen looks as in the pictures before."));
+    assert!(told.contains("as you were last told") && !told.contains("Row 3"), "{told}");
+    // A step can still be done on what isn't said again.
+    assert!(same.find(Target::Element(all.elements[3].number)).is_ok());
+
+    // Something small is another: only that is given, and stays so until the
+    // agent has it.
+    *lock(&tried.machine.dot) = Some(Point { x: 400, y: 300 });
+    lock(&tried.machine.elements)[3].name = "Another".into();
+    for _ in 0..2 {
+        let part = look();
+        let picture = part.picture.as_ref().expect("the part");
+        assert_eq!((picture.width, picture.height), (336, 224));
+        let told = part.told();
+        assert!(told.contains("The picture is the part that changed, up close: from 2"), "{told}");
+        assert!(told.contains("but for:") && told.contains("Another") && !told.contains("Row 2"));
+    }
+    let part = look();
+    tried.doer.given(&part);
+    assert_eq!(look().news, News::None);
+
+    // Up close, it is what it asked for, and nothing it doesn't see is taken
+    // for known.
+    *lock(&tried.machine.dot) = Some(Point { x: 10, y: 10 });
+    tried.write("/look 100,100 300,200");
+    let (told, view) = tried.outcome().next.expect("what it asked for");
+    assert!(told.contains("The picture is a part, up close"));
+    tried.doer.given(&view);
+    assert!(look().picture.is_some());
+
+    // It asks to see the screen, that it knows: it is shown all of it.
+    let known = look();
+    tried.doer.given(&known);
+    assert_eq!(look().news, News::None);
+    tried.write("/look");
+    let (_, view) = tried.outcome().next.expect("the screen");
+    assert!(view.news == News::All && view.picture.is_some());
+    tried.doer.given(&view);
+    assert_eq!(look().news, News::None);
+
+    // It remembers nothing: it is given all.
+    tried.doer.forgotten();
+    let again = look();
+    assert_eq!(again.news, News::All);
+    assert!(again.told().contains("Row 2"));
 }
 
 #[test]

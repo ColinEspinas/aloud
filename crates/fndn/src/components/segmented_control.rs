@@ -15,8 +15,8 @@ use crate::{
 };
 use gpui::{
     App, ElementId, FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
-    ParentElement as _, Pixels, RenderOnce, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Window, div, prelude::FluentBuilder as _, px, relative,
+    ParentElement as _, Pixels, RenderOnce, Role, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Toggled, Window, div, prelude::FluentBuilder as _, px, relative,
 };
 use std::{rc::Rc, sync::Arc};
 
@@ -168,6 +168,12 @@ impl RenderOnce for SegmentedControl {
                 let on_change = self.on_change.clone();
                 div()
                     .id(key)
+                    .role(Role::RadioButton)
+                    .aria_toggled(if chosen { Toggled::True } else { Toggled::False })
+                    .map(|option| match &face {
+                        Face::Label(label) => option.aria_label(label.clone()),
+                        Face::Icon(_) => option,
+                    })
                     .flex()
                     .map(|option| match fill {
                         true => option.flex_1(),
@@ -209,6 +215,7 @@ impl RenderOnce for SegmentedControl {
 
         div()
             .id(self.id)
+            .role(Role::RadioGroup)
             .when_some(on_arrow, |track, on_arrow| track.on_key_down(on_arrow))
             .flex()
             .flex_none()

@@ -7,6 +7,7 @@
 //! at once, wherever it is, and all of them are tried.
 
 use crate::machine::{Area, Pixels, Point};
+use std::sync::{Mutex, PoisonError};
 
 /// A place to write in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,8 +36,30 @@ pub struct Around {
     /// The window in front.
     pub front: Option<Area>,
     pub pointer: Point,
-    /// The application's own windows, which the picture is without.
+    /// What is seen of the application's own windows, which the picture is
+    /// without.
     pub ours: Vec<Area>,
+}
+
+/// The one of the application's own windows that is mostly clear, and what is
+/// seen in it.
+static CLEAR: Mutex<Option<(Area, Vec<Area>)>> = Mutex::new(None);
+
+/// Tells that no more is seen of the application's window that is there than
+/// `parts`: there is room beside them.
+pub fn shows(window: Area, parts: Vec<Area>) {
+    *CLEAR.lock().unwrap_or_else(PoisonError::into_inner) = Some((window, parts));
+}
+
+/// What is seen of the windows that are at `ours`.
+pub(crate) fn seen(ours: Vec<Area>) -> Vec<Area> {
+    let clear = CLEAR.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some((window, parts)) = &*clear else {
+        return ours;
+    };
+    ours.into_iter()
+        .flat_map(|area| if area == *window { parts.clone() } else { vec![area] })
+        .collect()
 }
 
 /// The rooms looked for, in points: the first is the best, and what a
@@ -67,9 +90,6 @@ const TOP: f32 = 64.;
 const BOTTOM: f32 = 72.;
 /// The room an answer that is longer than the others may take under its top.
 const DEEPEST: f32 = 330.;
-/// The most of one of the application's own windows that is kept free, from
-/// its top: the rest of it is clear.
-const OURS: f32 = 96.;
 
 fn luma(blue: u8, green: u8, red: u8) -> u8 {
     ((u32::from(blue) * 29 + u32::from(green) * 150 + u32::from(red) * 77) >> 8) as u8
@@ -176,8 +196,7 @@ pub fn find(pixels: &Pixels, around: &Around) -> Option<Quiet> {
         };
         // One that covers the screen is what is drawn over it.
         if i64::from(ours.width) * i64::from(ours.height) * 2 < whole {
-            let height = ours.height.min((OURS * around.scale) as i32);
-            taken.push(covered(Area { height, ..ours }, 0.));
+            taken.push(covered(ours, 0.));
         }
     }
     let tiles = Tiles::of(pixels, side, &taken);
@@ -360,6 +379,22 @@ mod tests {
         assert!(found.calm);
         assert_eq!(found.area.within(pill), None, "{found:?}");
         assert!(!found.area.has(pointer), "{found:?}");
+    }
+
+    #[test]
+    fn there_is_room_beside_what_the_pill_shows() {
+        let (window, pill) = (area(440, 448, 1040, 620), area(942, 1008, 36, 36));
+        let settings = area(20, 20, 300, 400);
+        assert_eq!(seen(vec![settings, window]), [settings, window]);
+        shows(window, vec![pill]);
+        assert_eq!(seen(vec![settings, window]), [settings, pill]);
+        let found = |ours| find(&plain(WHOLE, 255), &Around { ours, ..around(WHOLE) }).expect("a place");
+        // It would be in its window, and isn't on it.
+        let place = found(seen(vec![window])).area;
+        assert!(place.within(window).is_some() && place.within(pill).is_none(), "{place:?}");
+        // A card that opens upwards is left alone, all of it.
+        let card = area(782, 748, 356, 296);
+        assert_eq!(found(vec![card]).area.within(card), None);
     }
 
     #[test]

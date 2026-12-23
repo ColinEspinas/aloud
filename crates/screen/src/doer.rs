@@ -14,9 +14,10 @@
 
 use crate::{
     dragging,
+    given::{Given, Looked, News, Print},
     machine::{Area, Button, Chord, Done, Element, Handling, Key, Machine, Modifier, Point, Trouble},
     marks::{Color, Mark, Shape},
-    picture::Sharpness,
+    picture::{self, Sharpness, Sight},
     leave::{Leave, Request},
     risk::{self, Question},
     script::{Drawn, Look, Step, Target, Way},
@@ -142,6 +143,10 @@ enum Order {
     Remove(u64),
     /// Nothing more is done for now.
     Rest,
+    /// The agent was given what was looked at then.
+    Given(Instant),
+    /// It remembers none of what it was given.
+    Forgotten,
 }
 
 #[derive(Default)]
@@ -180,6 +185,8 @@ impl Doer {
                     manners: Manners::default(),
                     looker: Looker::default(),
                     view: None,
+                    looked: None,
+                    given: Given::default(),
                     sample: Vec::new(),
                     marks: Vec::new(),
                     drawn: 0,
@@ -286,6 +293,16 @@ impl Doer {
     pub fn rest(&self) {
         self.give(Order::Rest);
     }
+
+    /// The agent was given `view`: of the next, it is told what changed.
+    pub fn given(&self, view: &View) {
+        self.give(Order::Given(view.taken));
+    }
+
+    /// The agent remembers no screen: it is given all of the next.
+    pub fn forgotten(&self) {
+        self.give(Order::Forgotten);
+    }
 }
 
 /// Why a step isn't done.
@@ -335,6 +352,9 @@ struct Working {
     looker: Looker,
     /// What the agent last saw.
     view: Option<View>,
+    /// What it remembers if it is given that, and what it does until then.
+    looked: Option<Looked>,
+    given: Given,
     /// A few of the pixels of what it last saw, to tell a change.
     sample: Vec<u8>,
     marks: Vec<Mark>,
@@ -455,6 +475,15 @@ impl Working {
                 Order::Rest => {
                     self.watch(false);
                     self.yields(false);
+                }
+                Order::Given(taken) => {
+                    if let Some(looked) = self.looked.take_if(|looked| looked.taken == taken) {
+                        self.given = looked.given;
+                    }
+                }
+                Order::Forgotten => {
+                    self.looked = None;
+                    self.given = Given::default();
                 }
             }
         }
@@ -1102,26 +1131,60 @@ impl Working {
         if let Look::Screen(screen) = look {
             self.looker.choose(Some(screen));
         }
-        let wanted = Wanted {
-            sharpness: self.manners.sharpness,
-            picture: self.manners.pictures,
-        };
+        let sharpness = self.manners.sharpness;
+        let pictures = self.manners.pictures;
         // Most often it is the same screen as before: its pixels are taken
         // once, for the picture and for what tells a change.
-        let area = self.view.as_ref().map(|view| view.sight.area);
+        let area = self
+            .view
+            .as_ref()
+            .map(|view| view.sight.area)
+            .or_else(|| self.looker.area(&*self.machine));
         let taken = taken.or_else(|| self.sampled(area?));
-        let (sample, pixels) = taken.unzip();
+        let (mut sample, pixels) = taken.unzip();
+        let closer = matches!(look, Look::Closer(..)) && pictures;
+        let mut print = area.zip(pixels.as_ref()).map(|(area, pixels)| Print::of(area, pixels));
+        let mut news = match &print {
+            Some(print) if pictures && !closer => self.given.news(print),
+            _ => News::All,
+        };
+        let part = match (news, area.zip(pixels.as_ref())) {
+            (News::Part(part), Some((area, pixels))) => Some(picture::cut(pixels, area, part)),
+            _ => None,
+        };
+        let mut wanted = Wanted {
+            sharpness,
+            picture: pictures && !closer && news == News::All,
+        };
         let mut view = self.looker.look(&*self.machine, wanted, pixels)?;
+        if area != Some(view.sight.area) {
+            // It is of another screen than the one compared.
+            (sample, print) = (None, None);
+            if pictures && !closer {
+                news = News::All;
+                wanted.picture = true;
+                view = self.looker.look(&*self.machine, wanted, None)?;
+            }
+        }
+        if let (News::Part(area), Some(part)) = (news, &part) {
+            let sight = Sight::of(area, sharpness);
+            view.picture = Some(Arc::new(picture::take(&*self.machine, &sight, Some(part))?));
+        }
+        view.news = news;
+        view.known = self.given.lines(view.front.as_ref().map(|front| front.id));
         self.sample = sample
-            .filter(|_| area == Some(view.sight.area))
             .or_else(|| self.sampled(view.sight.area).map(|taken| taken.0))
             .unwrap_or_default();
         if let Look::Closer(from, to) = look
-            && self.manners.pictures
+            && pictures
         {
-            self.looker
-                .closer(&*self.machine, &mut view, from, to, self.manners.sharpness)?;
+            self.looker.closer(&*self.machine, &mut view, from, to, sharpness)?;
+            print = None;
         }
+        self.looked = Some(Looked {
+            taken: view.taken,
+            given: self.given.with(&view, print),
+        });
         self.view = Some(view.clone());
         Ok(view)
     }
@@ -1170,6 +1233,10 @@ impl Working {
             let front = self.machine.frames().into_iter().find(|frame| !frame.minimised);
             front.map(|front| self.machine.text(front.id)).unwrap_or_default()
         });
+        if batch.look.is_some() {
+            // It asked to see it: it is shown all of it.
+            self.given.unseen();
+        }
         let view = match self.look(batch.look.unwrap_or_default(), taken) {
             Ok(view) => view,
             Err(why) => {

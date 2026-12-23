@@ -11,7 +11,7 @@ use crate::{
     tokens,
 };
 use gpui::{
-    App, ElementId, InteractiveElement as _, IntoElement, ParentElement as _, RenderOnce,
+    App, ElementId, InteractiveElement as _, IntoElement, ParentElement as _, RenderOnce, Rgba,
     Styled as _, Window, div, px, relative,
 };
 use std::{sync::Arc, time::Instant};
@@ -35,6 +35,7 @@ pub struct Progress {
     id: ElementId,
     value: Option<f32>,
     size: ProgressSize,
+    color: Option<Rgba>,
 }
 
 impl Progress {
@@ -45,7 +46,16 @@ impl Progress {
             id: id.into(),
             value: value.map(|value| value.clamp(0., 1.)),
             size: ProgressSize::default(),
+            color: None,
         }
+    }
+
+    /// The colour of the bar, the accent's unless told: the recipe's tones
+    /// are orange for what is under way, green for what is done and red
+    /// for what went wrong.
+    pub fn color(mut self, color: Rgba) -> Self {
+        self.color = Some(color);
+        self
     }
 
     pub fn size(mut self, size: ProgressSize) -> Self {
@@ -69,7 +79,7 @@ impl RenderOnce for Progress {
                 .top_0()
                 .h_full()
                 .rounded(px(tokens::RADIUS_PILL))
-                .bg(colors.accent)
+                .bg(self.color.unwrap_or(colors.accent))
         };
         let track = div()
             .id(self.id.clone())

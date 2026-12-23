@@ -785,7 +785,7 @@ mod tests {
 
     fn screen(x: i32, width: i32, height: i32, scale: f32) -> Screen {
         let whole = Area { x, y: 0, width, height };
-        Screen { whole, free: whole, scale }
+        Screen { whole, free: whole, scale, known: 0 }
     }
 
     /// Those of the user: a wide one at 125 %, and a smaller one beside it.

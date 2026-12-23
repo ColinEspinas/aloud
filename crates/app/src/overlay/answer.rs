@@ -20,6 +20,7 @@ use crate::{
     motion::{How, Value},
     native::{self, Key, Screen},
 };
+use ::screen::machine::Point as Pixel;
 use conversation::{Command, Status};
 use fndn::{
     ActiveTheme as _, Button, ButtonSize, ButtonVariant, IconName, Kbd, Mode, elevation,
@@ -377,7 +378,7 @@ impl Answer {
         }
         // What the agent presses isn't for it.
         if !screen::borrows_pointer() {
-            let escape = native::is_down(Key::Escape);
+            let escape = native::is_down(Key::Escape) && !home.held;
             if escape && !std::mem::replace(&mut self.escape, escape) {
                 let twice = self.escaped.is_some_and(|before| now - before < TWICE);
                 self.escaped = Some(now);
@@ -421,7 +422,7 @@ impl Answer {
                 under: room.calm.then_some(room.under),
             });
         }
-        // Not known, it is on the main screen, which begins at 0, 0.
+        // Not known, it is on the screen the pill is on.
         let somewhere = home
             .shown
             .room
@@ -431,8 +432,15 @@ impl Answer {
                     .iter()
                     .any(|screen| screen.whole.has(room.area.middle()))
             });
-        let main = (whole.x, whole.y) == (0, 0);
-        (main && !somewhere).then(|| {
+        let ours = match home.ball.borrow().covered() {
+            Some([left, top, right, bottom]) => whole.has(Pixel {
+                x: ((left + right) / 2.) as i32,
+                y: ((top + bottom) / 2.) as i32,
+            }),
+            // The main one begins at 0, 0.
+            None => (whole.x, whole.y) == (0, 0),
+        };
+        (ours && !somewhere).then(|| {
             let width = (wide - 2. * INSIDE - TO_WORDS).min(WIDEST);
             Seat {
                 x: self.on_pixels((wide - width + TO_WORDS) / 2.),

@@ -92,6 +92,54 @@ if cargo build --release -p aloud --features pictures,gpui_platform/test-support
             "$(grep -o '[a-z]*: held up for [0-9]*' "$said" | sed 's/: held up for / /' | tr '\n' ',')" \
             "queue: $(grep -o 'queue: [0-9]*' "$said" | grep -o '[0-9]*' | tr '\n' ' ')"
     done
+    # The pill dragged to a side, then to the bottom, by a pointer that is the
+    # Mac's own, and the card that opens there.
+    drag() { target/release/examples/mac drag "$@" >> "$said" 2>&1; }
+    for how in drag-1 drag-2 drag-without; do
+        said="$root/trial/$how.txt"
+        photo() { screencapture -x -t jpg "$root/trial/$how-$1.jpg"; }
+        open -n --env ALOUD_HELD="$how" --env ALOUD_LOG=debug \
+            --stdout "$said" --stderr "$said" "$looks_app" --args --live 48
+        sleep 4
+        drag 512 55 60 400 &
+        sleep 0.6
+        photo 1-held
+        wait $!
+        sleep 1.5
+        photo 2-side
+        bar="$(grep -o 'it landed at.*' "$said" | tail -1 | sed 's/.*: //')"
+        # shellcheck disable=SC2086
+        set -- $bar
+        if [ $# -eq 4 ]; then
+            drag $(($1 + $3 / 2)) $(($2 + $4 / 2)) 512 700 &
+            sleep 0.6
+            photo 3-held
+            wait $!
+            sleep 1.5
+            photo 4-bottom
+            sleep 11
+            photo 5-asks
+        fi
+        looks="$(pgrep -f -- '--live 48' | head -1)"
+        [ -n "$looks" ] && kill "$looks"
+        echo "$how: $(grep -o 'it landed at.*' "$said" | tr '\n' ',') held up:" \
+            "$(grep -o '[a-z]*: held up for [0-9]*' "$said" | sed 's/: held up for / /' | tr '\n' ',')" \
+            "queue: $(grep -o 'queue: [0-9]*' "$said" | grep -o '[0-9]*' | tr '\n' ' ')"
+        sleep 1
+    done
+    # The voices as they are chosen: how it looks, then a hand that chooses.
+    voices="$(mktemp -d)"
+    mkdir -p trial/voices
+    ALOUD_LOG=debug target/release/aloud --pictures trial/voices voices > trial/voices.txt 2>&1 &
+    looks=$!
+    (sleep 60; kill "$looks") > /dev/null 2>&1 &
+    wait "$looks"
+    echo "voices: $(ls trial/voices | wc -l) pictures"
+    ALOUD_LOG=debug target/release/aloud --chosen "$voices" > trial/chosen.txt 2>&1 &
+    looks=$!
+    (sleep 120; kill "$looks") > /dev/null 2>&1 &
+    wait "$looks"
+    tail -3 trial/chosen.txt
     echo "photographed: $(grep -c ' step ' trial/looks.txt) steps, held up $(grep -c 'held up' trial/looks.txt) times"
 else
     tail -20 trial/looks-build.txt

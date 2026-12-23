@@ -1,7 +1,7 @@
 //! Tries on this Mac all that is done for the agent there: opens TextEdit,
 //! writes in it, reads it back, presses, drags, scrolls, looks. It says what
 //! worked and what didn't, and leaves pictures of the screen in the folder
-//! given.
+//! given. With `drag` and two places, it only drags from one to the other.
 //!
 //! It takes the pointer and the keyboard: it is for a Mac nobody is at, such
 //! as the one that builds the application.
@@ -187,6 +187,16 @@ mod trial {
             println!("FAILED nothing can be done here");
             return 1;
         };
+        if std::env::args().nth(1).as_deref() == Some("drag") {
+            let at: Vec<i32> = std::env::args().skip(2).filter_map(|at| at.parse().ok()).collect();
+            let [x, y, to_x, to_y] = at[..] else {
+                println!("FAILED two places are needed");
+                return 1;
+            };
+            let done = computer.drag(Point { x, y }, Point { x: to_x, y: to_y });
+            println!("dragged from {x}, {y} to {to_x}, {to_y}: {done:?}");
+            return usize::from(done.is_err());
+        }
         let folder = PathBuf::from(std::env::args().nth(1).unwrap_or_else(|| "trial".into()));
         let _ = std::fs::create_dir_all(&folder);
         let mut trial = Trial { computer: computer.clone(), folder, failed: 0, pictures: 0 };

@@ -39,6 +39,8 @@ impl How {
     pub const SHRINK: Self = spring(0.32, 0.92);
     pub const CARD: Self = spring(0.46, 0.72);
     pub const FOLD: Self = spring(0.34, 0.9);
+    /// What the hand let go of, on its way to its place.
+    pub const LAND: Self = spring(0.42, 0.82);
     /// What comes and goes.
     pub const POP: Self = spring(0.4, 0.58);
     pub const SHOW: Self = over(150, 0.25, 0.1, 0.25, 1.);

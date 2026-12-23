@@ -1,11 +1,19 @@
 //! Pictures of the application in the states that matter, for its look to
 //! be checked with no microphone, voice or agent.
 
+#[cfg(windows)]
+mod drag;
+mod edges;
 mod film;
 #[cfg(target_os = "macos")]
 mod held;
+mod voices;
 mod writing;
 
+#[cfg(windows)]
+pub use drag::tried as dragged;
+
+pub use voices::tried as chosen;
 pub use writing::tried as written;
 
 use crate::{
@@ -54,7 +62,12 @@ pub fn take(folder: PathBuf) {
             // Between two pictures, no window is open.
             cx.set_quit_mode(QuitMode::Explicit);
             cx.spawn(async move |cx| {
-                if let Err(error) = all(&folder, cx).await {
+                let only = std::env::args().skip_while(|argument| argument != "--pictures").nth(2);
+                let taken = match only.as_deref() {
+                    Some("voices") => voices::all(&folder, cx).await,
+                    _ => all(&folder, cx).await,
+                };
+                if let Err(error) = taken {
                     log::error!("pictures: {error:#}");
                 }
                 cx.update(|cx| cx.quit());
@@ -215,10 +228,18 @@ impl Render for Companions {
 
 async fn all(folder: &Path, cx: &mut AsyncApp) -> anyhow::Result<()> {
     std::fs::create_dir_all(folder)?;
+    let only = |part: &str| std::env::args().any(|argument| argument == part);
+    if only("--edges") {
+        return edges::all(folder, cx).await;
+    }
+    if only("--voices") {
+        return voices::all(folder, cx).await;
+    }
     writing::all(folder, cx).await?;
-    if std::env::args().any(|argument| argument == "--writing") {
+    if only("--writing") {
         return Ok(());
     }
+    voices::all(folder, cx).await?;
     for (name, mode) in [("companions-light.png", Mode::Light), ("companions-dark.png", Mode::Dark)] {
         cx.update(|cx| fndn::Theme::set_mode(mode, cx));
         let window = cx
@@ -232,6 +253,7 @@ async fn all(folder: &Path, cx: &mut AsyncApp) -> anyhow::Result<()> {
     costs(folder, cx).await?;
 
     film::all(folder, cx).await?;
+    edges::all(folder, cx).await?;
     for (name, language, mode, voice) in [
         ("settings-en.png", Language::English, Mode::Light, Voice::Computer),
         ("settings-fr.png", Language::French, Mode::Dark, Voice::Computer),
@@ -447,7 +469,7 @@ fn goes(x: i32, y: i32, moves: u64) -> Pointer {
 /// moves, and once nothing does.
 async fn costs(folder: &Path, cx: &mut AsyncApp) -> anyhow::Result<()> {
     let whole = Area { x: 0, y: 0, width: 3440, height: 1439 };
-    let screen = Screen { whole, free: whole, scale: 1.25 };
+    let screen = Screen { whole, free: whole, scale: 1.25, known: 0 };
     let home = cx.new(|_| Home::still(Settings::default(), Shown::default()));
     let sheet = home.clone();
     let window = cx
@@ -709,7 +731,7 @@ async fn over_the_screen(folder: &Path, cx: &mut AsyncApp) -> anyhow::Result<()>
             let writes = name == "answers";
             let (wide, tall) = if writes { (1180, 640) } else { (760, 400) };
             let whole = Area { x: 0, y: 0, width: wide, height: tall };
-            let screen = Screen { whole, free: whole, scale: 1. };
+            let screen = Screen { whole, free: whole, scale: 1., known: 0 };
             let settings = Settings { writes, ..Settings::default() };
             let home = cx.new(|_| Home::still(settings, Shown::default()));
             home.update(cx, |home, _| {

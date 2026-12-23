@@ -404,7 +404,7 @@ impl log::Log for Log {
         true
     }
     fn log(&self, record: &log::Record) {
-        let ours = ["screen", "conversation"]
+        let ours = ["screen", "conversation", "agents"]
             .iter()
             .any(|name| record.target().starts_with(name));
         if ours {

@@ -21,6 +21,10 @@ cp ../fndn-ui/spec/tokens.json crates/fndn/spec/tokens.json
 icon, its name to the SVG markup inside a 256 by 256 view box. The icons are
 [Phosphor](https://phosphoricons.com) bold (MIT).
 
+Five have another weight than the others, as fndn's own pages draw them:
+`cpu-regular`, `graphics-card-regular` and `wallet-regular`, what a voice
+needs, and `play-fill` and `stop-fill`, in a button that plays.
+
 Some icons here are not in fndn yet: `detective`, which stands for a
 private tab, `puzzle-piece`, for the extensions, `speaker-slash`, for a
 muted tab, `picture-in-picture`, for a video shown in a window of its

@@ -44,6 +44,12 @@ The echo of the speakers is taken out with aec3
 (https://crates.io/crates/aec3), a Rust port of code of the WebRTC project,
 under WebRTC's own license and patent grant.
 
+The recordings of ElevenLabs' voices are read with nanomp3
+(https://github.com/robbie01/nanomp3), MIT licensed, a Rust port of minimp3
+(https://github.com/lieff/minimp3), which is in the public domain.
+
+Copyright (c) 2025 Robert B. Langer.
+
 Speech models
 -------------
 The models are not part of this repository nor of the application: it
@@ -71,6 +77,9 @@ sherpa-onnx, exported to ONNX and quantised, by Duf-1:
 https://huggingface.co/Duf-1/pocket-tts-sherpa-onnx. Its voices, Estelle and
 Fabien, are made from recordings that come with it. It may not be used to
 impersonate someone without their consent, nor to deceive.
+
+The recordings in `crates/speech/samples`, for the voices to be heard before
+they are chosen, were made by those voices: nobody said them.
 
 Silero VAD, Copyright (c) 2020-present Silero Team, tells speech from
 silence. It is MIT licensed: https://github.com/snakers4/silero-vad

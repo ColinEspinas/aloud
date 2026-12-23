@@ -27,8 +27,8 @@ use gpui::{
     ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, Global,
     GlobalElementId, InspectorElementId, InteractiveElement as _, IntoElement, KeyBinding,
     LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad,
-    ParentElement as _, Pixels, Point, Render, ShapedLine, SharedString, Style, Styled as _, Task,
-    TextAlign, TextRun, UTF16Selection, UnderlineStyle, WeakEntity, Window, actions, div, fill,
+    ParentElement as _, Pixels, Point, Render, Role, ShapedLine, SharedString,
+    StatefulInteractiveElement as _, Style, Styled as _, Task, TextAlign, TextRun, UTF16Selection, UnderlineStyle, WeakEntity, Window, actions, div, fill,
     point, prelude::FluentBuilder as _, px, relative, size,
 };
 use std::{
@@ -361,8 +361,12 @@ impl TextField {
         placeholder: impl Into<SharedString>,
         cx: &mut Context<Self>,
     ) {
-        self.placeholder = placeholder.into();
-        cx.notify();
+        let placeholder = placeholder.into();
+        // Said again at each frame, it asks for no other.
+        if self.placeholder != placeholder {
+            self.placeholder = placeholder;
+            cx.notify();
+        }
     }
 
     /// Hides what is typed, as a password field does: the field draws a
@@ -1017,6 +1021,11 @@ impl Render for TextField {
             .items_center()
             .size_full()
             .key_context(KEY_CONTEXT)
+            .id("text-field")
+            // What is in it isn't told when it is a secret.
+            .role(if self.masked { Role::PasswordInput } else { Role::TextInput })
+            .aria_label(self.placeholder.clone())
+            .when(!self.masked, |field| field.aria_value(self.text().to_string()))
             .track_focus(&self.focus_handle)
             .cursor(CursorStyle::IBeam)
             .on_action(cx.listener(Self::backspace))

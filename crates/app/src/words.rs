@@ -1,6 +1,6 @@
 //! What the application is called, and what it says in both languages.
 
-use conversation::Status;
+use conversation::{Status, settings::Place};
 use speech::Language;
 
 /// The application's name, wherever it is shown or names something.
@@ -18,6 +18,21 @@ pub fn status(status: Status, language: Language) -> &'static str {
         Status::Asking => ("Needs your permission", "Demande votre accord"),
         Status::Yielding => ("Waiting for you", "Je vous laisse la main"),
         Status::Muted => ("Microphone off", "Micro coupé"),
+    };
+    language.pick(english, french)
+}
+
+/// The places of the screen the pill can be at.
+pub fn place(place: Place, language: Language) -> &'static str {
+    let (english, french) = match place {
+        Place::TopLeft => ("Top left", "En haut à gauche"),
+        Place::Top => ("Top", "En haut"),
+        Place::TopRight => ("Top right", "En haut à droite"),
+        Place::Left => ("Left", "À gauche"),
+        Place::Right => ("Right", "À droite"),
+        Place::BottomLeft => ("Bottom left", "En bas à gauche"),
+        Place::Bottom => ("Bottom", "En bas"),
+        Place::BottomRight => ("Bottom right", "En bas à droite"),
     };
     language.pick(english, french)
 }

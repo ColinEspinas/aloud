@@ -5,7 +5,9 @@
 //! tells [`Spoken`]: what plays the sound knows nothing of who made it.
 
 pub mod elevenlabs;
+pub mod known;
 pub mod local;
+pub mod natural;
 mod reading;
 
 use crate::Language;
@@ -65,6 +67,10 @@ pub struct Manner {
     /// The one that speaks French: those of [`local::FRENCH`] first, then
     /// the others.
     pub in_french: i32,
+    /// Which of [`known::NATURAL`] speaks, when a graphics card does.
+    pub natural: i32,
+    /// The one that speaks French.
+    pub natural_in_french: i32,
     /// 1 is the voice's own pace.
     pub speed: f32,
     /// The voice of ElevenLabs, by its id.
@@ -84,6 +90,8 @@ impl Default for Manner {
             language: Language::default(),
             speaker: 0,
             in_french: 0,
+            natural: 0,
+            natural_in_french: 0,
             speed: 1.05,
             elevenlabs_voice: String::new(),
             elevenlabs_model: elevenlabs::MODELS[0].0.into(),
@@ -99,6 +107,12 @@ impl Manner {
     pub fn from_france(&self) -> Option<usize> {
         let at = usize::try_from(self.in_french).unwrap_or_default();
         (self.language == Language::French && at < local::FRENCH.len()).then_some(at)
+    }
+
+    /// Which of [`known::NATURAL`] speaks the language.
+    pub fn natural_one(&self) -> usize {
+        let at = self.language.pick(self.natural, self.natural_in_french);
+        usize::try_from(at).unwrap_or_default().min(known::NATURAL.len() - 1)
     }
 
     /// Which of the other voices of this computer speaks.

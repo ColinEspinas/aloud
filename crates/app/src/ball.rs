@@ -254,6 +254,11 @@ impl Ball {
         self.covers = Some(covers);
     }
 
+    /// What the bar covers, as it was last told.
+    pub fn covered(&self) -> Option<[f32; 4]> {
+        self.covers.filter(|_| !self.put_away)
+    }
+
     /// What the window of the bar covers: it can't draw it further.
     pub fn bar_reaches(&mut self, window: Option<[f32; 4]>) {
         self.window = window;

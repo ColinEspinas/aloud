@@ -21,7 +21,8 @@ use windows::{
                 DWMWCP_DONOTROUND, DwmFlush, DwmSetWindowAttribute,
             },
             Gdi::{
-                EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, ValidateRect,
+                DISPLAY_DEVICEW, EnumDisplayDevicesW, EnumDisplayMonitors, GetMonitorInfoW, HDC,
+                HMONITOR, MONITORINFO, MONITORINFOEXW, ValidateRect,
             },
         },
         UI::{
@@ -34,14 +35,14 @@ use windows::{
                 GWL_EXSTYLE, GWL_STYLE, GetCursorPos, GetForegroundWindow, GetSystemMetrics,
                 GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, IsWindow, IsWindowVisible,
                 MA_NOACTIVATE, MONITORINFOF_PRIMARY, PostMessageW, SM_SWAPBUTTON, SW_HIDE,
-                SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+                SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_SHOWWINDOW, SendMessageW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
                 SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-                WM_APP, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_PAINT, WS_EX_LAYERED,
+                WM_APP, WM_DPICHANGED, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_PAINT, WS_EX_LAYERED,
                 WS_EX_NOACTIVATE, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
             },
         },
     },
-    core::BOOL,
+    core::{BOOL, PCWSTR},
 };
 
 /// A window of the application's own.
@@ -56,6 +57,10 @@ static BEATING: Mutex<Vec<Weak<Beat>>> = Mutex::new(Vec::new());
 /// What tells a window that it is time to draw: GPUI's own messages for a
 /// window are far under it.
 const FRAME: u32 = WM_APP + 0x2A10;
+/// What tells a window that it is drawn for the scale it is told, and which
+/// one.
+const KEEPS: u32 = WM_APP + 0x2A11;
+const SCALE: u32 = WM_APP + 0x2A12;
 
 /// A window's frames.
 ///
@@ -71,6 +76,9 @@ struct Beat {
     waits: AtomicBool,
     /// When it was told of it.
     told: Mutex<Option<Instant>>,
+    /// It isn't drawn for the scale of the screen it comes to until it is told
+    /// to be.
+    keeps: AtomicBool,
 }
 
 /// How long the windows are left as they are before the log tells of it: the
@@ -161,6 +169,7 @@ impl Native {
                 window: self.0,
                 waits: AtomicBool::new(false),
                 told: Mutex::default(),
+                keeps: AtomicBool::new(false),
             });
             let kept = Arc::downgrade(&frames);
             // Given back as the window goes.
@@ -251,6 +260,74 @@ impl Native {
         }
     }
 
+    /// Moves it, as large as it is.
+    pub fn moves(self, x: i32, y: i32) {
+        // SAFETY: the window is this thread's own.
+        unsafe {
+            let _ = SetWindowPos(
+                self.handle(),
+                None,
+                x,
+                y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    /// Shows it where it is, right under `over`.
+    pub fn shows_under(self, over: Self) {
+        let stays = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
+        // SAFETY: both windows are this thread's own.
+        let _ = unsafe { SetWindowPos(self.handle(), Some(over.handle()), 0, 0, 0, 0, stays) };
+    }
+
+    /// The system has a window change size as most of it comes to a screen of
+    /// another scale, wherever the pointer that moves it is. This one only
+    /// does when `draws_for` says so.
+    pub fn keeps_its_scale(self) {
+        // SAFETY: the window is this thread's own, and takes nothing with it.
+        unsafe { SendMessageW(self.handle(), KEEPS, None, None) };
+    }
+
+    /// Puts it there, drawn for that scale from now on, at once.
+    pub fn draws_for(self, scale: f32, area: Area) {
+        let dots = (scale * 96.).round() as usize;
+        let rect = RECT {
+            left: area.x,
+            top: area.y,
+            right: area.x + area.width,
+            bottom: area.y + area.height,
+        };
+        // SAFETY: the window is this thread's own: `rect` is read during the
+        // call.
+        unsafe {
+            let there = LPARAM(&raw const rect as isize);
+            SendMessageW(self.handle(), SCALE, Some(WPARAM(dots | dots << 16)), Some(there));
+        }
+        self.place(area);
+        // SAFETY: as above.
+        unsafe { SendMessageW(self.handle(), FRAME, None, None) };
+    }
+
+    /// Has the window, and nothing else, take the main button as down, up, or
+    /// the pointer as there: `at` is counted in the pixels of the desktop.
+    #[cfg(feature = "pictures")]
+    pub fn is_told(self, down: Option<bool>, at: Point) {
+        use windows::Win32::UI::WindowsAndMessaging::{WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE};
+        let Some(area) = self.area() else { return };
+        let (x, y) = ((at.x - area.x) as u16, (at.y - area.y) as u16);
+        let there = LPARAM((u32::from(x) | u32::from(y) << 16) as isize);
+        let message = match down {
+            Some(true) => WM_LBUTTONDOWN,
+            Some(false) => WM_LBUTTONUP,
+            None => WM_MOUSEMOVE,
+        };
+        // SAFETY: a window that is gone is refused by the system.
+        let _ = unsafe { PostMessageW(Some(self.handle()), message, WPARAM(0), there) };
+    }
+
     pub fn area(self) -> Option<Area> {
         let mut rect = RECT::default();
         // SAFETY: `rect` is written to during the call only.
@@ -282,6 +359,12 @@ unsafe extern "system" fn told(
                 let _ = ValidateRect(Some(window), None);
                 LRESULT(0)
             }
+            KEEPS => {
+                (*frames).keeps.store(true, Ordering::Release);
+                LRESULT(0)
+            }
+            SCALE => DefSubclassProc(window, WM_DPICHANGED, what, about),
+            WM_DPICHANGED if (*frames).keeps.load(Ordering::Acquire) => LRESULT(0),
             WM_MOUSEACTIVATE
                 if GetWindowLongPtrW(window, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE.0 != 0 =>
             {
@@ -304,6 +387,11 @@ fn area(rect: RECT) -> Area {
         width: rect.right - rect.left,
         height: rect.bottom - rect.top,
     }
+}
+
+/// The pixels of the desktop in one of the points it is drawn in.
+pub fn drawn_for(window: &Window) -> f32 {
+    window.scale_factor()
 }
 
 pub fn pointer() -> Option<Point> {
@@ -336,6 +424,34 @@ pub fn is_down(key: Key) -> bool {
     unsafe { GetAsyncKeyState(i32::from(key.0)) < 0 }
 }
 
+/// What the screen on that output is known by, looked up again now and then:
+/// the system takes its time to say it, and the screens are looked at often.
+fn known(output: [u16; 32], whole: Area) -> u64 {
+    const FRESH: Duration = Duration::from_secs(3);
+    type Known = ([u16; 32], Area, u64, Instant);
+    static KNOWN: Mutex<Vec<Known>> = Mutex::new(Vec::new());
+    let mut all = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
+    all.retain(|(.., since)| since.elapsed() < FRESH);
+    if let Some((.., known, _)) = all.iter().find(|(is, at, ..)| *is == output && *at == whole) {
+        return *known;
+    }
+    /// The name of the screen itself, and not of its place among the others.
+    const ITSELF: u32 = 1;
+    let mut told = DISPLAY_DEVICEW {
+        cb: size_of::<DISPLAY_DEVICEW>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: the name ends with a zero, as the system gave it; `told` is
+    // written to during the call only.
+    let found = unsafe { EnumDisplayDevicesW(PCWSTR(output.as_ptr()), 0, &mut told, ITSELF) };
+    let named = found.as_bool() && told.DeviceID[0] != 0;
+    let name: &[u16] = if named { &told.DeviceID } else { &output };
+    let end = name.iter().position(|letter| *letter == 0).unwrap_or(name.len());
+    let known = super::known_by(&String::from_utf16_lossy(&name[..end]));
+    all.push((output, whole, known, Instant::now()));
+    known
+}
+
 /// The screens, the main one first.
 pub fn screens() -> Vec<Screen> {
     unsafe extern "system" fn one(
@@ -346,21 +462,22 @@ pub fn screens() -> Vec<Screen> {
     ) -> BOOL {
         // SAFETY: `found` is the list given below, for the time of the call.
         let found = unsafe { &mut *(found.0 as *mut Vec<(bool, Screen)>) };
-        let mut told = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
+        let mut told = MONITORINFOEXW::default();
+        told.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
         let (mut across, mut down) = (96, 96);
-        // SAFETY: each value is written to during its call only.
+        // SAFETY: each value is written to during its call only. The longer
+        // form of what is told begins as the other, and says how long it is.
         unsafe {
-            if GetMonitorInfoW(monitor, &mut told).as_bool() {
+            if GetMonitorInfoW(monitor, (&raw mut told).cast::<MONITORINFO>()).as_bool() {
                 let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut across, &mut down);
+                let whole = area(told.monitorInfo.rcMonitor);
                 found.push((
-                    told.dwFlags & MONITORINFOF_PRIMARY != 0,
+                    told.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
                     Screen {
-                        whole: area(told.rcMonitor),
-                        free: area(told.rcWork),
+                        whole,
+                        free: area(told.monitorInfo.rcWork),
                         scale: across as f32 / 96.,
+                        known: known(told.szDevice, whole),
                     },
                 ));
             }

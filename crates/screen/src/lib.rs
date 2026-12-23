@@ -17,6 +17,7 @@
 pub mod access;
 pub mod command;
 pub mod doer;
+pub mod given;
 mod dragging;
 pub mod leave;
 pub mod machine;

@@ -10,6 +10,7 @@
 
 mod awake;
 mod ball;
+mod choice;
 mod home;
 #[cfg(target_os = "macos")]
 mod menus;
@@ -88,6 +89,21 @@ fn main() -> ExitCode {
             let _ = KEPT.set(log);
         }
         pictures::written(folder, requests.collect());
+        return ExitCode::SUCCESS;
+    }
+
+    #[cfg(all(feature = "pictures", windows))]
+    if let Some(folder) = after("--dragged") {
+        if let Ok(log) = fs::File::create(folder.join("log.txt")) {
+            let _ = KEPT.set(log);
+        }
+        pictures::dragged(folder);
+        return ExitCode::SUCCESS;
+    }
+
+    #[cfg(feature = "pictures")]
+    if let Some(folder) = after("--chosen") {
+        pictures::chosen(folder);
         return ExitCode::SUCCESS;
     }
 

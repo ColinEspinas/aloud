@@ -33,23 +33,25 @@ use std::{
 };
 
 /// The window of the bar, which is what is seen of the screen.
-const WIDE: f32 = 1040.;
-const HIGH: f32 = 620.;
+pub const WIDE: f32 = 1040.;
+pub const HIGH: f32 = 620.;
 /// Between two pictures of a film as it is worked out.
 const FRAME: u64 = 8;
 
 /// What goes on from some instant on, in milliseconds.
 #[derive(Clone)]
-struct Step {
+pub struct Step {
     from: u64,
     shown: Shown,
-    over: bool,
+    pub over: bool,
     writing: Option<&'static str>,
     hidden: bool,
     writes: Option<bool>,
+    /// In the user's hand.
+    pub held: bool,
 }
 
-fn step(from: u64, shown: Shown) -> Step {
+pub fn step(from: u64, shown: Shown) -> Step {
     Step {
         from,
         shown,
@@ -57,23 +59,24 @@ fn step(from: u64, shown: Shown) -> Step {
         writing: None,
         hidden: false,
         writes: None,
+        held: false,
     }
 }
 
-struct Scene {
-    name: &'static str,
+pub struct Scene {
+    pub name: &'static str,
     writes: bool,
-    place: Place,
+    pub place: Place,
     steps: Vec<Step>,
     /// When it is looked at.
     looks: Vec<u64>,
 }
 
-fn scene(name: &'static str, steps: Vec<Step>, looks: Vec<u64>) -> Scene {
+pub fn scene(name: &'static str, steps: Vec<Step>, looks: Vec<u64>) -> Scene {
     Scene {
         name,
         writes: false,
-        place: Place::Middle,
+        place: Place::Top,
         steps,
         looks,
     }
@@ -81,10 +84,10 @@ fn scene(name: &'static str, steps: Vec<Step>, looks: Vec<u64>) -> Scene {
 
 /// What is looked at of the window: from its left, its top, how wide, how
 /// high.
-type Part = (f32, f32, f32, f32);
+pub type Part = (f32, f32, f32, f32);
 
 /// Pictures side by side, on what could be a screen.
-fn sheet(pictures: &[RgbaImage], columns: usize, mode: Mode) -> RgbaImage {
+pub fn sheet(pictures: &[RgbaImage], columns: usize, mode: Mode) -> RgbaImage {
     let (desk, page) = match mode {
         Mode::Light => ([240, 241, 243], [251, 251, 252]),
         Mode::Dark => ([24, 25, 27], [12, 12, 14]),
@@ -148,12 +151,13 @@ fn whole(scale: f32) -> Screen {
         whole,
         free: whole,
         scale,
+        known: 0,
     }
 }
 
 /// Plays a scene, and hands out what is seen of it at the instants asked
 /// for.
-async fn play(
+pub async fn play(
     scene: &Scene,
     language: Language,
     mode: Mode,
@@ -226,6 +230,7 @@ async fn play(
         bar.update(cx, |pill, window, cx| {
             let screen = whole(window.scale_factor());
             pill.stands(now, over_it, writing, screen, cx);
+            pill.lifts(step.held, now);
             window.refresh();
         })?;
         let told = Told {
@@ -412,7 +417,7 @@ async fn presses(cx: &mut AsyncApp) -> anyhow::Result<()> {
 }
 
 /// What is said in one language or the other.
-struct Tells(Language);
+pub struct Tells(pub Language);
 
 impl Tells {
     fn says(&self, english: &'static str, french: &'static str) -> &'static str {
@@ -451,7 +456,7 @@ impl Tells {
         shown
     }
 
-    fn speaks(&self, words: &str) -> Shown {
+    pub fn speaks(&self, words: &str) -> Shown {
         let mut shown = Self::is(Status::Speaking);
         shown.saying = Some(words.into());
         shown
@@ -469,7 +474,7 @@ impl Tells {
         shown
     }
 
-    fn grave(&self) -> Shown {
+    pub fn grave(&self) -> Shown {
         let words = self.says(
             "Delete these two issues for good?",
             "Supprimer ces deux tickets pour de bon ?",
@@ -482,7 +487,7 @@ impl Tells {
         self.asks("", json!({ "question": words }), "other", false)
     }
 
-    fn states(&self) -> Vec<Scene> {
+    pub fn states(&self) -> Vec<Scene> {
         let one = |name, shown: Shown| scene(name, vec![step(0, shown)], vec![1600]);
         let over = |name, shown: Shown| {
             let mut scene = scene(
@@ -536,6 +541,8 @@ impl Tells {
                 .into(),
             color: Color::Orange,
         }];
+        let mut both = self.grave();
+        both.marks.clone_from(&noted.marks);
         let missing = |shown: Shown| Shown {
             agent: Agent::Missing,
             missing: Model::needed(false).to_vec(),
@@ -600,6 +607,7 @@ impl Tells {
             one("told", told),
             one("answered", answered),
             one("noted", noted),
+            one("asks, noted", both),
             one("missing", missing(Self::is(Status::Starting))),
             one("terms", terms),
         ]
@@ -785,6 +793,7 @@ pub async fn all(folder: &Path, cx: &mut AsyncApp) -> anyhow::Result<()> {
             let high = match scene.name {
                 "asks to edit" | "asks to run" | "answered" | "missing" | "terms" | "noted"
                 | "told" | "asks" => 250.,
+                "asks, noted" => 300.,
                 "downloads" | "works" | "field" | "field, words" => 150.,
                 _ => 74.,
             };

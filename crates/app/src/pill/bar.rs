@@ -20,9 +20,15 @@ pub const MARK: f32 = 16.;
 const AFTER_MARK: f32 = 8.;
 /// A card, and its corners.
 pub const CARD: f32 = 356.;
-const CORNER: f32 = 14.;
-/// The room it leaves beside what a question is about.
+pub const CORNER: f32 = 14.;
+/// The room it leaves beside what a question is about, and over or under it.
 const BESIDE: f32 = 24.;
+const CLEAR: f32 = 16.;
+/// How much larger on each side it is while it is held.
+const LIFTED: f32 = 1.5;
+/// From how far outside its place it comes, and how far it goes as it leaves.
+const COMES: f32 = 30.;
+const LEAVES: f32 = 22.;
 
 /// What it holds, in points.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -40,20 +46,25 @@ pub struct Holds {
     pub card: Option<f32>,
     /// The field to write in, as high as it says: the ball stays where it is.
     pub field: Option<f32>,
-    /// Where what a question is about is, in the window: its left, its
-    /// right and its top.
-    pub about: Option<(f32, f32, f32)>,
+    /// Where what a question is about is, in the window: its left, its top,
+    /// its right and its bottom.
+    pub about: Option<[f32; 4]>,
+    /// It is in the user's hand: it stays as it is in it.
+    pub held: bool,
 }
 
-/// Where it is in its window: how wide that is, how far down the bar is, and
-/// the room kept at the sides.
+/// Where it is in its window: how large that is, and the room kept around.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Room {
     pub wide: f32,
-    pub top: f32,
+    pub tall: f32,
     pub around: f32,
-    /// On which side it is, from 0 on the left to 1.
-    pub side: f32,
+    /// The point it is at, and which part of it is there, from 0, its left or
+    /// its top, to 1: whatever size it takes, it grows from there.
+    pub at: (f32, f32),
+    pub part: (f32, f32),
+    /// The way out of the screen: where it comes from.
+    pub out: (f32, f32),
 }
 
 /// As it is drawn.
@@ -76,6 +87,8 @@ pub struct Shape {
     pub mark: ((f32, f32), f32, f32),
     /// The ball: its middle in the window, and how wide it is.
     pub ball: (f32, f32, f32),
+    /// How far it is lifted, from 0 to 1.
+    pub lift: f32,
 }
 
 #[derive(Clone)]
@@ -84,8 +97,12 @@ pub struct Bar {
     high: Value,
     radius: Value,
     aside: Value,
-    down: Value,
+    away: Value,
     grown: Value,
+    /// It is held, and how much larger it still is than it is to be: it came
+    /// from a screen of another scale.
+    lift: Value,
+    zoom: Value,
     shown: Value,
     line: Value,
     ball: [Value; 2],
@@ -104,8 +121,10 @@ impl Default for Bar {
             high: Value::new(HIGH),
             radius: Value::new(HIGH / 2.),
             aside: Value::new(0.),
-            down: Value::new(-30.),
+            away: Value::new(COMES),
             grown: Value::new(0.7),
+            lift: Value::new(0.),
+            zoom: Value::new(1.),
             shown: Value::new(0.),
             line: Value::new(1.),
             ball: [Value::new(IN); 2],
@@ -150,19 +169,30 @@ fn around(holds: &Holds) -> f32 {
 }
 
 impl Room {
-    fn left(&self, wide: f32) -> f32 {
-        self.around + (self.wide - 2. * self.around - wide) * self.side
+    /// Where it begins, as wide as that: it never leaves its window, even held
+    /// by one end.
+    pub fn left(&self, wide: f32) -> f32 {
+        let most = self.wide - self.around - wide;
+        (self.at.0 - self.part.0 * wide).min(most).max(self.around)
+    }
+
+    pub fn top(&self, high: f32) -> f32 {
+        let most = self.tall - self.around - high;
+        (self.at.1 - self.part.1 * high).min(most).max(self.around)
     }
 
     /// How far it steps aside for a card of that size to leave what it is
     /// about in sight.
-    fn aside(&self, wide: f32, high: f32, about: Option<(f32, f32, f32)>) -> f32 {
+    fn aside(&self, wide: f32, high: f32, about: Option<[f32; 4]>) -> f32 {
         let rests = self.left(wide);
-        let Some((left, right, top)) = about else {
+        let Some([left, top, right, bottom]) = about else {
             return 0.;
         };
-        let clear =
-            top >= self.top + high + 16. || right <= rests - 20. || left >= rests + wide + 20.;
+        let from = self.top(high);
+        let clear = top >= from + high + CLEAR
+            || bottom <= from - CLEAR
+            || right <= rests - 20.
+            || left >= rests + wide + 20.;
         if clear {
             return 0.;
         }
@@ -202,11 +232,11 @@ impl Bar {
             }
         };
         if here {
-            go(&mut self.down, 0., How::POP);
+            go(&mut self.away, 0., How::POP);
             self.grown.go(1., How::POP, now);
             self.shown.go(1., How::SHOW, now);
         } else {
-            go(&mut self.down, -22., How::LEAVE);
+            go(&mut self.away, LEAVES, How::LEAVE);
             self.grown.go(0.8, How::LEAVE, now);
             self.shown.go(0., How::LEAVE, now);
         }
@@ -220,7 +250,54 @@ impl Bar {
         self.here || self.shown.value(now) > 0.01
     }
 
-    /// Goes for what it holds now.
+    /// It is taken in hand, or let go of.
+    pub fn is_lifted(&mut self, lifted: bool, now: Instant) {
+        let to = if lifted { 1. } else { 0. };
+        if self.still {
+            self.lift.set(to);
+        } else {
+            self.lift.go(to, if lifted { How::GROW } else { How::LAND }, now);
+        }
+    }
+
+    /// It is drawn for another screen from now on: what is on the screen was
+    /// `larger` than it now is, and gets to its size on its way.
+    pub fn was_larger(&mut self, larger: f32, now: Instant) {
+        if self.still {
+            return;
+        }
+        let zoom = self.zoom.value(now) * larger;
+        self.zoom.set(zoom);
+        self.zoom.go(1., How::LAND, now);
+        // Letters are of one size or the other: they come back at the new
+        // one.
+        let line = self.line.target();
+        self.line.set(0.);
+        self.line.go_after(Duration::from_millis(60), line, How::SHOW, now);
+    }
+
+    /// Taken at `point` of its window: the room for it to be held by that part
+    /// of it, and to stay where it is.
+    pub fn is_taken(&mut self, point: (f32, f32), room: &Room, now: Instant) -> Room {
+        let shape = self.shape(room, now);
+        let out = LIFTED * shape.lift;
+        let part = |at: f32, from: f32, long: f32| {
+            ((at - from - out) / (long - 2. * out).max(1.)).clamp(0., 1.)
+        };
+        // It no longer steps aside from anything.
+        let aside = self.aside.value(now);
+        self.aside.set(aside);
+        Room {
+            at: (point.0 - aside, point.1),
+            part: (
+                part(point.0, shape.left, shape.wide),
+                part(point.1, shape.top, shape.high),
+            ),
+            ..*room
+        }
+    }
+
+    /// Goes for what it holds now, in the room it has where it rests.
     pub fn holds(&mut self, holds: &Holds, room: &Room, now: Instant) {
         let still = self.still;
         let go = |value: &mut Value, wait: u64, to: f32, how: How| {
@@ -265,16 +342,10 @@ impl Bar {
         }
         let card = if is_card { How::CARD } else { How::FOLD };
         go(&mut self.radius, if folds { 40 } else { 0 }, radius, card);
-        go(
-            &mut self.aside,
-            0,
-            if is_card {
-                room.aside(wide, high, holds.about)
-            } else {
-                0.
-            },
-            card,
-        );
+        if !holds.held {
+            let aside = if is_card { room.aside(wide, high, holds.about) } else { 0. };
+            go(&mut self.aside, 0, aside, card);
+        }
         let (x, y) = if is_card { IN_CARD } else { (IN, IN) };
         go(&mut self.ball[0], 0, x, card);
         go(&mut self.ball[1], 0, y, card);
@@ -333,8 +404,10 @@ impl Bar {
             &self.high,
             &self.radius,
             &self.aside,
-            &self.down,
+            &self.away,
             &self.grown,
+            &self.lift,
+            &self.zoom,
             &self.shown,
             &self.line,
             &self.ball[0],
@@ -354,20 +427,22 @@ impl Bar {
             self.high.value(now).max(HIGH * 0.8),
         );
         let (grown, shown) = (self.grown.value(now), self.shown.value(now));
-        let left = room.left(wide) + self.aside.value(now);
-        let top = room.top + self.down.value(now);
+        let (aside, away) = (self.aside.value(now), self.away.value(now));
+        let left = room.left(wide) + aside + room.out.0 * away;
+        let top = room.top(high) + room.out.1 * away;
         let middle = (left + wide / 2., top + high / 2.);
         let within = |at: f32, long: f32| (at + BALL / 2. - long / 2.) * grown;
         let (x, y) = (self.ball[0].value(now), self.ball[1].value(now));
         let marked = self.marked.value(now);
         let mark_at = self.mark_at.value(now);
-        Shape {
+        let shape = Shape {
             left: middle.0 - wide * grown / 2.,
             top: middle.1 - high * grown / 2.,
             wide: wide * grown,
             high: high * grown,
             radius: self.radius.value(now).min(high / 2.) * grown,
             opacity: shown,
+            lift: 0.,
             line: self.line.value(now),
             words: TO_WORDS
                 + if mark_at > HIGH {
@@ -389,7 +464,54 @@ impl Bar {
                 middle.1 + within(y, high),
                 BALL * grown * (shown * 1.6).min(1.),
             ),
+        };
+        let zoom = self.zoom.value(now);
+        let shape = shape.zoomed(zoom, (room.at.0 + aside, room.at.1));
+        shape.lifted(self.lift.value(now))
+    }
+}
+
+impl Shape {
+    /// As much larger as that around `point`, which stays where it is.
+    fn zoomed(self, by: f32, point: (f32, f32)) -> Self {
+        if by == 1. {
+            return self;
         }
+        let x = |at: f32| point.0 + (at - point.0) * by;
+        let y = |at: f32| point.1 + (at - point.1) * by;
+        let ((mark_x, mark_y), mark, marked) = self.mark;
+        Self {
+            left: x(self.left),
+            top: y(self.top),
+            wide: self.wide * by,
+            high: self.high * by,
+            radius: self.radius * by,
+            words: self.words * by,
+            mark: ((x(mark_x), y(mark_y)), mark * by, marked),
+            ball: (x(self.ball.0), y(self.ball.1), self.ball.2 * by),
+            ..self
+        }
+    }
+
+    /// A little larger all around, what it holds being as it was.
+    fn lifted(self, lift: f32) -> Self {
+        let out = LIFTED * lift;
+        Self {
+            left: self.left - out,
+            top: self.top - out,
+            wide: self.wide + 2. * out,
+            high: self.high + 2. * out,
+            radius: self.radius + out,
+            lift,
+            ..self
+        }
+    }
+
+    /// Where what it holds begins, which doesn't grow with it: from its left
+    /// and its top, to its right.
+    pub fn inside(&self) -> (f32, f32, f32) {
+        let out = LIFTED * self.lift;
+        (self.left + out, self.top + out, self.left + self.wide - out)
     }
 }
 
@@ -399,10 +521,17 @@ mod tests {
 
     const ROOM: Room = Room {
         wide: 1000.,
-        top: 24.,
+        tall: 620.,
         around: 24.,
-        side: 0.5,
+        at: (500., 24.),
+        part: (0.5, 0.),
+        out: (0., -1.),
     };
+
+    /// The same, at another place of its window.
+    fn room(part: (f32, f32)) -> Room {
+        Room { at: (24. + 952. * part.0, 24. + 572. * part.1), part, ..ROOM }
+    }
 
     fn later(since: Instant, millis: f32) -> Instant {
         since + Duration::from_secs_f32(millis / 1000.)
@@ -493,10 +622,12 @@ mod tests {
                         card: (roll(3) == 0).then(|| 80. + roll(300) as f32),
                         field: (roll(9) == 0).then_some(54.),
                         about: (roll(2) == 0).then(|| {
-                            let left = roll(900) as f32;
-                            (left, left + 80., 60. + roll(300) as f32)
+                            let (left, top) = (roll(900) as f32, 60. + roll(300) as f32);
+                            [left, top, left + 80., top + 30.]
                         }),
+                        held: roll(6) == 0,
                     };
+                    bar.is_lifted(holds.held, now);
                 }
                 bar.holds(&holds, &ROOM, now);
                 let is = bar.shape(&ROOM, now);
@@ -522,11 +653,12 @@ mod tests {
 
     #[test]
     fn a_question_leaves_what_it_is_about_in_sight() {
-        let of = |side: f32, about: (f32, f32, f32)| {
-            let room = Room { side, ..ROOM };
-            let left = room.left(CARD) + room.aside(CARD, 140., Some(about));
+        let at = |part: (f32, f32), (left, right, top): (f32, f32, f32)| {
+            let room = room(part);
+            let left = room.left(CARD) + room.aside(CARD, 140., Some([left, top, right, top + 30.]));
             (left, left + CARD)
         };
+        let of = |side: f32, about| at((side, 0.), about);
         // Right of the middle: the card goes to its left.
         assert_eq!(of(0.5, (520., 600., 80.)), (520. - 24. - CARD, 496.));
         assert_eq!(of(0.5, (400., 480., 80.)), (504., 504. + CARD));
@@ -538,6 +670,90 @@ mod tests {
         assert_eq!(of(1., (700., 760., 80.)).1, 676.);
         // Nothing to do about what is as wide as the room.
         assert_eq!(of(0.5, (10., 990., 80.)).0, (1000. - CARD) / 2.);
+        // At the bottom, it is what is over it that is out of its way.
+        assert_eq!(at((0.5, 1.), (520., 600., 300.)).0, (1000. - CARD) / 2.);
+        assert_eq!(at((0.5, 1.), (520., 600., 480.)), (520. - 24. - CARD, 496.));
+        assert_eq!(at((0., 0.5), (250., 330., 300.)).0, 354.);
+    }
+
+    #[test]
+    fn it_grows_from_the_edge_it_is_on() {
+        let now = Instant::now();
+        for part in [(0., 0.), (0.5, 0.), (1., 0.5), (0., 0.5), (0.5, 1.), (1., 1.)] {
+            let room = room(part);
+            let mut bar = bar(now);
+            let mut holds = Holds { ball: true, ..Holds::default() };
+            bar.holds(&holds, &room, now);
+            let was = bar.shape(&room, later(now, 1500.));
+            holds.card = Some(240.);
+            bar.holds(&holds, &room, later(now, 1500.));
+            // At each frame, and not only once it is there.
+            for frame in 0..150u16 {
+                let is = bar.shape(&room, later(now, 1500. + f32::from(frame) * 6.));
+                let at = |from: f32, long: f32, part: f32| from + long * part;
+                let x = (at(is.left, is.wide, part.0), at(was.left, was.wide, part.0));
+                let y = (at(is.top, is.high, part.1), at(was.top, was.high, part.1));
+                assert!((x.0 - x.1).abs() < 0.1 && (y.0 - y.1).abs() < 0.1, "{part:?}: {x:?} {y:?}");
+            }
+            let is = bar.shape(&room, later(now, 4000.));
+            assert_eq!((is.wide, is.high), (CARD, 240.));
+        }
+    }
+
+    #[test]
+    fn taken_by_any_part_of_it_nothing_moves() {
+        let start = Instant::now();
+        let mut bar = bar(start);
+        let mut holds = Holds { ball: true, words: 90., ends: 120., ..Holds::default() };
+        bar.holds(&holds, &ROOM, start);
+        let now = later(start, 1500.);
+        let was = bar.shape(&ROOM, now);
+        for (x, y) in [(was.left + 5., 30.), (500., 40.), (was.left + was.wide - 3., 58.)] {
+            let mut taken = bar.clone();
+            let held = taken.is_taken((x, y), &ROOM, now);
+            assert_eq!(held.at, (x, y));
+            let is = taken.shape(&held, now);
+            assert!((is.left - was.left).abs() < 0.01 && (is.top - was.top).abs() < 0.01);
+            // Lifted, it grows all around, and the ball stays.
+            taken.is_lifted(true, now);
+            let up = taken.shape(&held, later(now, 900.));
+            assert!((up.left - was.left + LIFTED).abs() < 0.01 && (up.wide - was.wide - 2. * LIFTED).abs() < 0.01);
+            assert!((up.ball.0 - was.ball.0).abs() < 0.01 && up.inside().0 - was.left < 0.01);
+        }
+        // Taken while it steps aside, it stays there, and goes back to its
+        // place once let go of.
+        holds = Holds { card: Some(140.), about: Some([520., 80., 600., 110.]), ..holds };
+        bar.holds(&holds, &ROOM, now);
+        let now = later(now, 1500.);
+        let was = bar.shape(&ROOM, now);
+        assert!((was.left - 140.).abs() < 0.1);
+        let held = bar.is_taken((200., 60.), &ROOM, now);
+        holds = Holds { held: true, about: None, ..holds };
+        bar.holds(&holds, &ROOM, now);
+        for after in [0., 40., 400.] {
+            assert!((bar.shape(&held, later(now, after)).left - was.left).abs() < 0.01);
+        }
+        holds.held = false;
+        bar.holds(&holds, &ROOM, now);
+        assert!((bar.shape(&ROOM, later(now, 1500.)).left - (1000. - CARD) / 2.).abs() < 0.1);
+    }
+
+    #[test]
+    fn on_a_screen_of_another_scale_it_gets_to_its_size() {
+        let start = Instant::now();
+        let mut bar = bar(start);
+        let holds = Holds { ball: true, ends: 160., ..Holds::default() };
+        bar.holds(&holds, &ROOM, start);
+        let now = later(start, 1500.);
+        let was = bar.shape(&ROOM, now);
+        let held = bar.is_taken((was.left + 40., 40.), &ROOM, now);
+        bar.was_larger(1.25, now);
+        let is = bar.shape(&held, now);
+        assert!((is.wide - was.wide * 1.25).abs() < 0.01 && (is.ball.2 - BALL * 1.25).abs() < 0.01);
+        // The point it is held by is where it was.
+        assert!((is.left + 40. * 1.25 - (was.left + 40.)).abs() < 0.01);
+        let after = bar.shape(&held, later(now, 1500.));
+        assert_eq!((after.wide, after.line), (was.wide, 1.));
     }
 
     #[test]

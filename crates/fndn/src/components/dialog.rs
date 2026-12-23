@@ -68,6 +68,7 @@ pub struct Dialog {
     description: Option<SharedString>,
     size: DialogSize,
     closable: bool,
+    close: SharedString,
     dismissed_outside: bool,
     first_focus: Option<FocusHandle>,
     body: Vec<AnyElement>,
@@ -93,6 +94,7 @@ impl Dialog {
             description: None,
             size: DialogSize::default(),
             closable: true,
+            close: "Close".into(),
             dismissed_outside: true,
             first_focus: None,
             body: Vec::new(),
@@ -122,6 +124,12 @@ impl Dialog {
     /// one unless told otherwise.
     pub fn closable(mut self, closable: bool) -> Self {
         self.closable = closable;
+        self
+    }
+
+    /// What the button that closes it says, in the application's language.
+    pub fn close_label(mut self, label: impl Into<SharedString>) -> Self {
+        self.close = label.into();
         self
     }
 
@@ -259,7 +267,7 @@ impl RenderOnce for Dialog {
                                 .size(ButtonSize::Sm)
                                 .shape(Shape::Rounded)
                                 .muted()
-                                .tooltip("Close", None::<SharedString>)
+                                .tooltip(self.close, None::<SharedString>)
                                 .on_click(move |_, window, cx| dismiss(window, cx)),
                         ),
                 )

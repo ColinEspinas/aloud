@@ -4,7 +4,7 @@
 use agents::AgentKind;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use speech::voices::Manner;
+use speech::{Language, voices::Manner};
 use std::{
     collections::BTreeMap,
     io::Write as _,
@@ -18,6 +18,8 @@ pub enum Voice {
     /// This computer, with nothing sent.
     #[default]
     Computer,
+    /// Its graphics card, with nothing sent either.
+    Natural,
     ElevenLabs,
 }
 
@@ -67,14 +69,38 @@ pub enum Orb {
     Nebula,
 }
 
-/// Where along the top of the screen the pill stays.
+/// Where the pill stays: a corner of the screen, or the middle of an edge.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "kebab-case")]
 pub enum Place {
-    Left,
+    // It was only at the top at first: these three had other names.
+    #[serde(alias = "left")]
+    TopLeft,
     #[default]
-    Middle,
+    #[serde(alias = "middle")]
+    Top,
+    #[serde(alias = "right")]
+    TopRight,
+    #[serde(rename = "middle-left")]
+    Left,
+    #[serde(rename = "middle-right")]
     Right,
+    BottomLeft,
+    Bottom,
+    BottomRight,
+}
+
+impl Place {
+    pub const ALL: [Self; 8] = [
+        Self::TopLeft,
+        Self::Top,
+        Self::TopRight,
+        Self::Left,
+        Self::Right,
+        Self::BottomLeft,
+        Self::Bottom,
+        Self::BottomRight,
+    ];
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -88,6 +114,8 @@ pub struct Settings {
     /// agent's id then the option's.
     pub options: BTreeMap<String, BTreeMap<String, String>>,
     pub voice: Voice,
+    /// Who says them in French: the same when `None`.
+    pub voice_in_french: Option<Voice>,
     pub manner: Manner,
     pub reading: Reading,
     /// The answers are written on the screen instead of said.
@@ -114,8 +142,17 @@ pub struct Settings {
     /// The keys that open and close the microphone from any program, or
     /// nothing.
     pub shortcut: String,
-    /// Where the pill is, along the top of the screen.
+    /// Where the pill was last put, which is where it is on a screen it was
+    /// never on. A version from before it went everywhere would refuse all the
+    /// settings for a place it doesn't know: it finds none under the old name.
+    #[serde(rename = "seat", alias = "place")]
     pub place: Place,
+    /// Where it is on each screen it was put on, by the name the system gives
+    /// that one.
+    pub seats: BTreeMap<String, Place>,
+    /// The screen it was last put on. While that one isn't there, it is on the
+    /// main one.
+    pub screen: Option<String>,
     pub orb: Orb,
     /// `light`, `dark`, or the system's.
     pub theme: String,
@@ -136,6 +173,7 @@ impl Default for Settings {
             folder: None,
             options: BTreeMap::from([(AgentKind::ClaudeCode.id().to_string(), claude)]),
             voice: Voice::default(),
+            voice_in_french: None,
             manner: Manner::default(),
             reading: Reading::default(),
             writes: false,
@@ -158,6 +196,8 @@ impl Default for Settings {
             starts_muted: false,
             shortcut: "ctrl+shift+space".into(),
             place: Place::default(),
+            seats: BTreeMap::new(),
+            screen: None,
             orb: Orb::default(),
             theme: "system".into(),
         }
@@ -165,6 +205,30 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// Who speaks `language`.
+    pub fn voice_for(&self, language: Language) -> Voice {
+        match language {
+            Language::English => self.voice,
+            Language::French => self.voice_in_french.unwrap_or(self.voice),
+        }
+    }
+
+    /// Who speaks.
+    pub fn who(&self) -> Voice {
+        self.voice_for(self.manner.language)
+    }
+
+    /// Has `voice` speak `language`, and the other as before.
+    pub fn speaks_with(&mut self, language: Language, voice: Voice) {
+        match language {
+            Language::English => {
+                self.voice_in_french = Some(self.voice_for(Language::French));
+                self.voice = voice;
+            }
+            Language::French => self.voice_in_french = Some(voice),
+        }
+    }
+
     pub fn agent(&self) -> AgentKind {
         AgentKind::of(&self.agent).unwrap_or(AgentKind::ClaudeCode)
     }
@@ -176,6 +240,18 @@ impl Settings {
             .into_iter()
             .flatten()
             .map(|(id, value)| (id.as_str(), value.as_str()))
+    }
+
+    /// Where the pill is on `screen`.
+    pub fn place_on(&self, screen: &str) -> Place {
+        self.seats.get(screen).copied().unwrap_or(self.place)
+    }
+
+    /// The pill is put there, on `screen`.
+    pub fn puts(&mut self, place: Place, screen: &str) {
+        self.place = place;
+        self.seats.insert(screen.into(), place);
+        self.screen = Some(screen.into());
     }
 
     /// The settings kept in `file`, or those of a first start.
@@ -241,6 +317,17 @@ mod tests {
     }
 
     #[test]
+    fn each_language_may_have_its_own_voice() {
+        let mut settings = Settings { voice: Voice::ElevenLabs, ..Settings::default() };
+        assert_eq!(settings.voice_for(Language::French), Voice::ElevenLabs);
+        settings.speaks_with(Language::English, Voice::Natural);
+        assert_eq!((settings.who(), settings.voice_for(Language::French)), (Voice::Natural, Voice::ElevenLabs));
+        settings.speaks_with(Language::French, Voice::Computer);
+        settings.manner.language = Language::French;
+        assert_eq!((settings.who(), settings.voice), (Voice::Computer, Voice::Natural));
+    }
+
+    #[test]
     fn answers_that_were_only_written_still_are() {
         let folder = tempfile::tempdir().expect("a folder");
         let file = folder.path().join("settings.json");
@@ -259,6 +346,33 @@ mod tests {
         std::fs::write(&file, r#"{ "reading": "everything" }"#).expect("written");
         assert_eq!(Settings::read(&file).reading, Reading::Everything);
         assert!(!Settings::read(&file).writes);
+    }
+
+    #[test]
+    fn the_pill_is_where_it_was_put_on_each_screen() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let file = folder.path().join("settings.json");
+        // From when it was only at the top.
+        for (was, is) in [("left", Place::TopLeft), ("middle", Place::Top), ("right", Place::TopRight)] {
+            std::fs::write(&file, format!(r#"{{ "place": "{was}", "patience": 700 }}"#)).expect("written");
+            let settings = Settings::read(&file);
+            assert_eq!((settings.place, settings.patience), (is, 700));
+            assert_eq!(settings.place_on("any"), is);
+        }
+        let mut settings = Settings::default();
+        settings.puts(Place::BottomRight, "one");
+        settings.puts(Place::Left, "two");
+        settings.write(&file).expect("written");
+        let kept = Settings::read(&file);
+        assert_eq!(kept, settings);
+        assert_eq!((kept.place_on("one"), kept.place_on("two")), (Place::BottomRight, Place::Left));
+        assert_eq!((kept.place_on("new"), kept.screen.as_deref()), (Place::Left, Some("two")));
+        // A version that knows but three places finds none it can't read.
+        assert!(!std::fs::read_to_string(&file).expect("read").contains("\"place\""));
+        for place in Place::ALL {
+            let told = serde_json::to_string(&place).expect("a name");
+            assert_eq!(serde_json::from_str::<Place>(&told).expect("a place"), place);
+        }
     }
 
     #[test]

@@ -12,7 +12,9 @@
 //! Nor while the agent compacts what it remembers. Stopped then, it has
 //! it all to do again at the next message, which the user, who hears
 //! nothing, stops by speaking again: it never answers. What they say
-//! meanwhile is kept, and given to it once its turn is over.
+//! meanwhile is kept, and is all that is answered then: what they asked
+//! before is old, and an answer to it would come late. But a task it had begun
+//! goes on, and is told what they said.
 
 use crate::{
     acting,
@@ -137,6 +139,9 @@ pub struct Follows {
     pub question: Option<String>,
     /// The agent had done a part of the one that was cut.
     pub midway: bool,
+    /// It was said while the agent couldn't answer, and what was asked before
+    /// was dropped for it.
+    pub waited: bool,
 }
 
 /// The conversation.
@@ -260,6 +265,9 @@ const NOTICED: Duration = Duration::from_millis(600);
 /// The longest a compaction is believed to last. It takes a minute or two:
 /// one that isn't over by then is one whose end was never told.
 const LONGEST_COMPACTION: Duration = Duration::from_secs(300);
+/// How long the user waits for one before they are told why: it may also fail
+/// at once.
+const EXCUSED: Duration = Duration::from_millis(1500);
 
 impl Talk {
     pub fn view(&self) -> View {
@@ -506,7 +514,8 @@ impl Talk {
             return self.stop();
         }
         let at_work = self.listens() && self.compacting.is_none();
-        if at_work && question.is_none() && self.question.is_none() && approval::goes_along(&text) {
+        // To "one moment", they may say "all right".
+        if self.listens() && question.is_none() && self.question.is_none() && approval::goes_along(&text) {
             return Vec::new();
         }
         self.writing.put_away();
@@ -532,6 +541,7 @@ impl Talk {
             cut,
             question,
             midway: self.did,
+            waited: self.follows.waited && self.next.is_some(),
         };
         self.kept = false;
         self.then(text);
@@ -623,22 +633,27 @@ impl Talk {
         if self.speaking {
             acts.push(self.hush());
         }
-        // Said once: they know, whatever else they say.
-        if !std::mem::replace(&mut self.excused, true) {
-            let excuse = self.language.pick(
-                "One moment, I'm tidying up my memory. I'll answer you right after.",
-                "Un instant, je range ma mémoire. Je vous réponds juste après.",
-            );
-            if self.reads {
-                acts.extend(self.say(excuse.into()));
-            } else {
-                self.writing.parts();
-                self.writing.adds(excuse);
-                self.writing.parts();
-                self.writing.flushed();
-            }
-        }
+        acts.extend(self.excuses());
         acts
+    }
+
+    /// Tells the user why they wait. Once: they know, whatever else they say.
+    fn excuses(&mut self) -> Vec<Act> {
+        if std::mem::replace(&mut self.excused, true) {
+            return Vec::new();
+        }
+        let excuse = self.language.pick(
+            "One moment, I'm tidying up my memory. I'll answer you right after.",
+            "Un instant, je range ma mémoire. Je vous réponds juste après.",
+        );
+        if self.reads {
+            return self.say(excuse.into());
+        }
+        self.writing.parts();
+        self.writing.adds(excuse);
+        self.writing.parts();
+        self.writing.flushed();
+        Vec::new()
     }
 
     /// Whether the user is speaking.
@@ -667,8 +682,21 @@ impl Talk {
     /// Takes in that the agent compacts what it remembers, or is done.
     fn compacts(&mut self, going: bool, now: Instant) -> Vec<Act> {
         if !going {
+            let waited = self.compacting.is_some() && self.next.is_some();
             self.compacted();
-            return self.give(now);
+            if !waited || !self.listens() {
+                return self.give(now);
+            }
+            if self.did {
+                // In the middle of a task, it goes on, and is told. If they are
+                // speaking, it is once it is done.
+                return if self.hearing { Vec::new() } else { vec![Act::Meanwhile] };
+            }
+            // It would answer what they asked before they waited.
+            self.follows.waited = true;
+            let mut acts: Vec<Act> = self.cancel().into_iter().collect();
+            acts.extend(self.give(now));
+            return acts;
         }
         // What is left of a turn that was stopped, or said again.
         if self.cancelled || self.compacting.is_some() {
@@ -688,14 +716,26 @@ impl Talk {
         }
     }
 
-    /// When a compaction is no longer waited for.
-    pub fn due(&self) -> Option<Instant> {
-        self.compacting.map(|since| since + LONGEST_COMPACTION)
+    /// Whether the user waits for an answer without being told why. While they
+    /// speak, they don't wait.
+    fn owes_excuse(&self) -> bool {
+        self.listens() && !self.excused && !self.hearing
     }
 
-    /// Goes on without the end of a compaction that was never told.
+    /// When something is to be done of a compaction that lasts: see
+    /// [`Talk::late`].
+    pub fn due(&self) -> Option<Instant> {
+        self.compacting
+            .map(|since| since + if self.owes_excuse() { EXCUSED } else { LONGEST_COMPACTION })
+    }
+
+    /// Tells the user what they wait for, once they do. And goes on without the
+    /// end of a compaction that was never told.
     pub fn late(&mut self, now: Instant) -> Vec<Act> {
         if self.due().is_some_and(|due| due <= now) {
+            if self.owes_excuse() {
+                return self.excuses();
+            }
             log::warn!("agent: the end of its compaction was never told");
             return self.compacts(false, now);
         }
@@ -818,6 +858,11 @@ impl Talk {
         self.working || self.next.is_some()
     }
 
+    /// Whether the agent is busy compacting what it remembers.
+    pub fn tidies(&self) -> bool {
+        self.compacting.is_some()
+    }
+
     /// Whether what the agent writes is still wanted.
     pub fn listens(&self) -> bool {
         self.working && !self.cancelled
@@ -890,8 +935,10 @@ impl Talk {
             Said::ToolCalled { .. } => true,
             _ => false,
         };
-        if again {
-            self.compacted();
+        if again && self.compacting.is_some() {
+            let mut acts = self.compacts(false, now);
+            acts.extend(self.agent(Event::Said(said), now));
+            return acts;
         }
         match said {
             Said::Text { text, .. } => {

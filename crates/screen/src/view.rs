@@ -2,6 +2,7 @@
 //! and numbers of what is in the window in front.
 
 use crate::{
+    given::{self, News},
     machine::{Area, Display, Done, Element, Frame, Machine, Pixels, Point, Trouble},
     picture::{self, Jpeg, Sharpness, Sight},
     quiet::{self, Quiet},
@@ -46,8 +47,12 @@ pub struct View {
     pub left_out: usize,
     pub pointer: Point,
     pub picture: Option<Arc<Jpeg>>,
-    /// The part of the screen the picture is of, when it isn't all of it.
+    /// The part of the screen the picture is of, when the agent asked for one.
     pub part: Option<Area>,
+    /// What of the screen the picture shows, that the agent doesn't know.
+    pub news: News,
+    /// What the agent was told is in the window, each with its number.
+    pub known: Option<Arc<Vec<(u32, String)>>>,
     /// Where there is room to write something on it.
     pub quiet: Option<Quiet>,
 }
@@ -106,17 +111,33 @@ impl View {
             let _ = write!(told, ", the user's pointer at {},{}", at.0, at.1);
         }
         told.push('\n');
-        if let Some(part) = self.part {
+        let places = |part: Area| {
             let from = self.sight.from_desktop(Point { x: part.x, y: part.y });
             let to = self.sight.from_desktop(Point {
                 x: part.x + part.width,
                 y: part.y + part.height,
             });
-            let _ = writeln!(
-                told,
-                "The picture is a part, up close: from {},{} to {},{} of the screen. Places are still those of the whole screen.",
-                from.0, from.1, to.0, to.1
-            );
+            format!("from {},{} to {},{} of the screen", from.0, from.1, to.0, to.1)
+        };
+        match (self.part, self.news) {
+            (Some(part), _) => {
+                let _ = writeln!(
+                    told,
+                    "The picture is a part, up close: {}. Places are still those of the whole screen.",
+                    places(part)
+                );
+            }
+            (None, News::Part(part)) => {
+                let _ = writeln!(
+                    told,
+                    "The picture is the part that changed, up close: {}. All the rest looks as in the pictures before. Places are still those of the whole screen.",
+                    places(part)
+                );
+            }
+            (None, News::None) => {
+                told.push_str("There is no picture: the screen looks as in the pictures before. /look shows it again.\n");
+            }
+            (None, News::All) => {}
         }
         match &self.front {
             Some(front) => {
@@ -141,25 +162,39 @@ impl View {
         if self.elements.iter().any(|one| one.element.role == reading::ROLE) {
             told.push_str("It says little of what is in it: the words were read in the picture, and may be of a button, a tab or a text.\n");
         }
-        for one in &self.elements {
-            let middle = self.sight.from_desktop(one.element.area.middle());
-            let _ = write!(told, "#{} {}", one.number, one.element.role);
-            if !one.element.name.is_empty() {
-                let _ = write!(told, " \"{}\"", harmless(&one.element.name, NAME));
-            }
-            if !one.element.value.is_empty() {
-                let _ = write!(told, " ({})", harmless(&one.element.value, 200));
-            }
-            if !one.element.enabled {
-                told.push_str(" (disabled)");
-            }
-            let _ = writeln!(told, " @{},{}", middle.0, middle.1);
+        let lines = self.lines();
+        let known = self.known.as_ref().filter(|_| !lines.is_empty());
+        match known.and_then(|known| given::changes(&lines, known)) {
+            Some(changes) => told.push_str(&changes),
+            None => told.extend(lines.into_iter().map(|(_, line)| line)),
         }
         if self.left_out > 0 {
             let _ = writeln!(told, "and {} more", self.left_out);
         }
         told.push_str("</screen>");
         told
+    }
+
+    /// What is in the window, as it is told, each with its number.
+    pub fn lines(&self) -> Vec<(u32, String)> {
+        self.elements
+            .iter()
+            .map(|one| {
+                let middle = self.sight.from_desktop(one.element.area.middle());
+                let mut line = format!("#{} {}", one.number, one.element.role);
+                if !one.element.name.is_empty() {
+                    let _ = write!(line, " \"{}\"", harmless(&one.element.name, NAME));
+                }
+                if !one.element.value.is_empty() {
+                    let _ = write!(line, " ({})", harmless(&one.element.value, 200));
+                }
+                if !one.element.enabled {
+                    line.push_str(" (disabled)");
+                }
+                let _ = writeln!(line, " @{},{}", middle.0, middle.1);
+                (one.number, line)
+            })
+            .collect()
     }
 }
 
@@ -220,6 +255,25 @@ impl Looker {
         self.chosen = screen.filter(|&screen| screen > 0);
     }
 
+    /// Which screen it looks at.
+    fn which(&self, displays: &[Display], front: Option<&Frame>, pointer: Point) -> usize {
+        self.chosen
+            .filter(|chosen| *chosen <= displays.len())
+            .map(|chosen| chosen - 1)
+            .or_else(|| on(displays, front?.area.middle()))
+            .or_else(|| on(displays, pointer))
+            .unwrap_or_default()
+    }
+
+    /// Where the screen it would look at is.
+    pub fn area(&self, machine: &dyn Machine) -> Option<Area> {
+        let displays = machine.displays();
+        let frames = machine.frames();
+        let front = frames.iter().find(|frame| !frame.minimised);
+        let which = self.which(&displays, front, machine.pointer());
+        displays.get(which).map(|display| display.area)
+    }
+
     /// Looks, with the pixels of the screen when they were just taken.
     pub fn look(
         &mut self,
@@ -232,13 +286,7 @@ impl Looker {
         let frames = machine.frames();
         let pointer = machine.pointer();
         let front = frames.iter().find(|frame| !frame.minimised).cloned();
-        let which = self
-            .chosen
-            .filter(|chosen| *chosen <= displays.len())
-            .map(|chosen| chosen - 1)
-            .or_else(|| on(&displays, front.as_ref()?.area.middle()))
-            .or_else(|| on(&displays, pointer))
-            .unwrap_or_default();
+        let which = self.which(&displays, front.as_ref(), pointer);
         let display = displays
             .get(which)
             .ok_or_else(|| Trouble("There is no screen to look at.".into()))?;
@@ -273,7 +321,7 @@ impl Looker {
                     scale: display.scale,
                     front: front.as_ref().map(|front| front.area),
                     pointer,
-                    ours: machine.ours(),
+                    ours: quiet::seen(machine.ours()),
                 };
                 quiet::find(pixels, &around)
             });
@@ -318,6 +366,8 @@ impl Looker {
             pointer,
             picture: picture.transpose()?.map(Arc::new),
             part: None,
+            news: News::All,
+            known: None,
             quiet,
         })
     }

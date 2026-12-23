@@ -199,6 +199,7 @@ async fn stage(case: &Case, cx: &mut AsyncApp) -> anyhow::Result<WindowHandle<St
         whole,
         free: whole,
         scale: 1.,
+        known: 0,
     };
     let ground = case.ground;
     let window = cx

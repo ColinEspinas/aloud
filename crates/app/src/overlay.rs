@@ -25,9 +25,9 @@ use crate::{
     home::Home,
     native::{self, Native, Screen},
     orb::Cast,
-    words,
+    pill, words,
 };
-use conversation::{Command, Status, engine::Pointer};
+use conversation::{Command, Settings, Status, engine::Pointer};
 use fndn::{
     ActiveTheme as _, Button, ButtonSize, ButtonVariant, IconName, Shape as Form, elevation, tokens,
 };
@@ -36,7 +36,7 @@ use gpui::{
     AnyElement, App, AppContext as _, AsyncApp, Bounds, ClipboardItem, Context, Entity, Hsla,
     InteractiveElement as _, IntoElement, ParentElement as _, Path, Pixels, Point, Render,
     StatefulInteractiveElement as _, Styled as _, Window, WindowBackgroundAppearance, WindowBounds,
-    WindowHandle, WindowKind, WindowOptions, canvas, div, point, px, rgb, size,
+    WindowHandle, WindowKind, WindowOptions, canvas, div, px, rgb, size,
 };
 use screen::{
     machine::Area,
@@ -61,6 +61,8 @@ const THICK: f32 = 3.;
 const EDGE: f32 = 6.5;
 /// How much of its color a highlight has.
 const WASH: f32 = 0.26;
+/// What the words keep free around the pill.
+const BESIDE_PILL: f32 = 8.;
 /// Where the ball sits once there, from the tip of the pointer.
 const SITS: Point<Pixels> = Point { x: px(24.), y: px(32.) };
 
@@ -198,7 +200,10 @@ pub fn open(home: &Entity<Home>, cx: &mut App) {
                     }
                 }
                 if needed {
-                    let at_home = home_of(ball.borrow_mut().place_now(now).0, &screens);
+                    let at_home = ball.borrow_mut().place_now(now).0;
+                    let at_home = cx.read_entity(&home, |home, _| {
+                        home_of(at_home, &home.settings, &screens)
+                    });
                     hand.borrow_mut().look(told.pointer, &told.marks, &screens, at_home, now);
                 }
             }
@@ -250,15 +255,13 @@ pub fn open(home: &Entity<Home>, cx: &mut App) {
     .detach();
 }
 
-/// Where the ball is, for the pointer to come out of it: at the top of the
-/// screen before the bar has told of its place.
-fn home_of(ball: Middle, screens: &[Screen]) -> Middle {
-    match screens.first() {
-        Some(screen) if ball == (0., 0.) => {
-            hand::there(screen, point(room(screen).center().x, px(30.)))
-        }
-        _ => ball,
+/// Where the ball is, for the pointer to come out of it: before the bar has
+/// told of its place, where that one will be.
+fn home_of(ball: Middle, settings: &Settings, screens: &[Screen]) -> Middle {
+    if ball != (0., 0.) {
+        return ball;
     }
+    pill::home(settings, screens).unwrap_or(ball)
 }
 
 async fn sheet(
@@ -377,7 +380,7 @@ impl Overlay {
         {
             let mut hand = self.hand.borrow_mut();
             hand.keeps_still(still);
-            let home = home_of(ball, &[self.screen]);
+            let home = home_of(ball, &self.home.read(cx).settings, &[self.screen]);
             hand.look(told.pointer, &told.marks, &[self.screen], home, now);
         }
         let looked = self.look(told, now, window, cx);
@@ -497,6 +500,12 @@ impl Overlay {
         for drawn in hand.drawn.iter().filter(mine).filter(|drawn| drawn.leaves().is_none()) {
             things.push(drawn.strokes.around());
             things.extend(place_of(&drawn.mark).map(|area| area_here(&screen, area)));
+        }
+        // And the pill, wherever it is.
+        if let Some([left, top, right, bottom]) = self.home.read(cx).ball.borrow().covered() {
+            let pill = Bounds::from_corners(here(&screen, (left, top)), here(&screen, (right, bottom)));
+            let whole = area_here(&screen, screen.whole);
+            things.extend(whole.intersects(&pill).then(|| pill.dilate(px(BESIDE_PILL))));
         }
         // The answers, that fold when there are many.
         let said: Vec<u64> = hand
@@ -889,6 +898,7 @@ mod tests {
             whole: Area { x, y: 0, width: 1000, height: 600 },
             free: Area { x, y: 0, width: 1000, height: 560 },
             scale: 1.,
+            known: x as u64,
         };
         let mark = |shape| Mark {
             id: 1,

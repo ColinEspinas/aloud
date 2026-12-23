@@ -33,7 +33,7 @@ use speech::{
     hearing::{self, Clean, Heard, Listen},
     models::{Model, Models},
     turns::Patience,
-    voices::{Failure, Floor, Say, Spoken, elevenlabs, local},
+    voices::{Failure, Floor, Say, Spoken, elevenlabs, local, natural},
 };
 use std::{
     collections::VecDeque,
@@ -63,6 +63,13 @@ pub enum Command {
     Anew,
     /// Says a sentence, for the user to hear the voice chosen.
     Try(String),
+    /// Plays a recording of a voice, unless an answer is being said.
+    Hear { samples: Arc<[f32]>, rate: u32 },
+    /// Stops what [`Command::Hear`] and [`Command::Try`] play.
+    Hush,
+    /// Downloads what the user chose to add, apart from what the application
+    /// needs.
+    Get(Vec<Model>),
     /// A sound for the microphone, given instead of it.
     Sound(Vec<f32>),
     /// Takes a mark off the screen, or all of them.
@@ -99,6 +106,14 @@ pub struct Pointer {
     pub presses: u64,
 }
 
+/// What the user chose to add, while it is downloaded.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Getting {
+    pub models: Vec<Model>,
+    /// How much of it is there, from 0 to 1.
+    pub part: f32,
+}
+
 /// What the window reads.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Shown {
@@ -111,6 +126,17 @@ pub struct Shown {
     pub coming: Vec<Model>,
     /// How much of the models is downloaded, from 0 to 1, while they are.
     pub downloading: Option<f32>,
+    /// What the user chose to add, while it comes.
+    pub getting: Option<Getting>,
+    /// Why it didn't, until something else is asked for.
+    pub failed_to_get: Option<String>,
+    /// The models that are on this computer.
+    pub there: Vec<Model>,
+    /// There is a graphics card that can make [`Voice::Natural`].
+    pub card: bool,
+    /// All that voice needs is there, or can be downloaded: it isn't offered
+    /// otherwise.
+    pub natural_comes: bool,
     /// Why the microphone or the speakers aren't used.
     pub devices: Option<String>,
     pub muted: bool,
@@ -149,6 +175,10 @@ enum Input {
     Installed(Result<(), String>),
     Downloading(f32),
     Downloaded(Result<(), String>),
+    Getting(f32),
+    Got(Result<(), String>),
+    /// There is a graphics card that can speak.
+    Card(bool),
     SignedIn(bool),
     Devices(Happened),
     Screen(doer::Happened),
@@ -230,7 +260,9 @@ impl Engine {
                     listen,
                     answering,
                     local: None,
+                    natural: None,
                     elevenlabs: None,
+                    to_get: Vec::new(),
                     failing: None,
                     voiced: (0, Voice::Computer),
                     given: (0, 0.),
@@ -249,6 +281,7 @@ impl Engine {
                     asked: None,
                     looks: 0,
                     told_writes: false,
+                    first_writes: false,
                     watching: false,
                     consent: Consent::default(),
                     question: None,
@@ -354,8 +387,11 @@ struct Running {
     listen: Arc<Mutex<Option<Sender<Listen>>>>,
     answering: Arc<AtomicBool>,
     local: Option<Sender<Say>>,
+    natural: Option<Sender<Say>>,
     elevenlabs: Option<Sender<Say>>,
-    /// ElevenLabs failed: this computer speaks until then, or until
+    /// What the user chose to add, that waits for what comes before.
+    to_get: Vec<Model>,
+    /// The voice chosen failed: this computer speaks until then, or until
     /// something is changed.
     failing: Option<Option<Instant>>,
     /// Who says the turn: one voice from its start to its end.
@@ -386,8 +422,9 @@ struct Running {
     asked: Option<String>,
     /// The looks that haven't been answered: the last one is waited for.
     looks: usize,
-    /// The agent was last told that its answers are written.
+    /// The agent was last told that its answers are written, and first.
     told_writes: bool,
+    first_writes: bool,
     /// The user's hands are watched, for the agent to give way to them.
     watching: bool,
     /// What the user agreed to, for their task.
@@ -406,6 +443,8 @@ impl Running {
             self.talk.muted(true);
         }
         self.next.missing = self.missing();
+        self.see_there();
+        self.look_for_card();
         // First, for it to be there first: it takes the longest.
         self.start_agent();
         self.start_hearing();
@@ -437,6 +476,7 @@ impl Running {
             self.act(acts);
             self.notice_quiet();
             self.notice_rest();
+            self.tidy();
             self.show();
         }
     }
@@ -638,7 +678,7 @@ impl Running {
     /// What is to be downloaded for the settings as they are.
     fn missing(&self) -> Vec<Model> {
         let french = self.settings.manner.from_france().is_some();
-        let mut missing = self.models.missing(Model::needed(french));
+        let mut missing = self.models.missing(&Model::needed(french));
         if self.settings.writes {
             // Nothing is said: no voice is needed.
             missing.retain(|model| !matches!(model, Model::Voice | Model::French));
@@ -699,7 +739,8 @@ impl Running {
                 .map_err(|error| log::warn!("voice: {error}"))
                 .ok();
         }
-        self.elevenlabs = match self.settings.voice {
+        self.natural = None;
+        self.elevenlabs = match self.settings.who() {
             Voice::ElevenLabs => elevenlabs::start(
                 elevenlabs::Place::default(),
                 self.key.clone(),
@@ -708,7 +749,7 @@ impl Running {
             )
             .map_err(|error| log::warn!("voice: {error}"))
             .ok(),
-            Voice::Computer => None,
+            Voice::Computer | Voice::Natural => None,
         };
         self.failing = None;
         self.voiced = (0, Voice::Computer);
@@ -717,7 +758,7 @@ impl Running {
     }
 
     fn tell_manner(&self) {
-        for voice in [&self.local, &self.elevenlabs].into_iter().flatten() {
+        for voice in [&self.local, &self.natural, &self.elevenlabs].into_iter().flatten() {
             let _ = voice.send(Say::Manner(self.settings.manner.clone()));
         }
     }
@@ -727,8 +768,9 @@ impl Running {
         let failing = self
             .failing
             .is_some_and(|until| until.is_none_or(|until| Instant::now() < until));
-        if self.elevenlabs.is_some() && !failing {
-            Voice::ElevenLabs
+        let who = self.settings.who();
+        if self.voice(who).is_some() && !failing {
+            who
         } else {
             Voice::Computer
         }
@@ -736,6 +778,7 @@ impl Running {
 
     fn voice(&self, voice: Voice) -> Option<&Sender<Say>> {
         match voice {
+            Voice::Natural => self.natural.as_ref(),
             Voice::ElevenLabs => self.elevenlabs.as_ref(),
             Voice::Computer => self.local.as_ref(),
         }
@@ -751,7 +794,7 @@ impl Running {
         {
             // The voice chosen is the one tried.
             let voice = if turn >= TRIALS {
-                self.settings.voice
+                self.settings.who()
             } else {
                 self.speaks()
             };
@@ -807,7 +850,8 @@ impl Running {
             options,
             resumes: self.places.resumes.take(),
         };
-        self.told_writes = self.settings.writes;
+        self.first_writes = self.settings.writes;
+        self.forgets();
         match Session::start(&System, kind, &program, &setup) {
             Ok((session, mut hearing)) => {
                 self.session = Some(session);
@@ -903,6 +947,7 @@ impl Running {
             Input::Downloaded(downloaded) => {
                 self.next.downloading = None;
                 self.next.missing = self.missing();
+                self.see_there();
                 let coming = std::mem::take(&mut self.next.coming);
                 match downloaded {
                     // What was asked for since comes next.
@@ -912,6 +957,7 @@ impl Running {
                         self.talk.notice(why);
                     }
                 }
+                self.get();
                 self.start_hearing();
                 if self.local.is_none() {
                     self.start_voices();
@@ -919,6 +965,30 @@ impl Running {
                     // The voice that came is loaded.
                     self.tell_manner();
                 }
+                Vec::new()
+            }
+            Input::Getting(part) => {
+                if let Some(getting) = &mut self.next.getting {
+                    getting.part = part;
+                }
+                Vec::new()
+            }
+            Input::Got(got) => {
+                self.next.getting = None;
+                self.next.missing = self.missing();
+                self.see_there();
+                self.next.failed_to_get = got.err().map(|why| self.told_in(&why));
+                self.get();
+                // What came may be what the voice chosen waits for.
+                if self.local.is_none() || self.voice(self.settings.who()).is_none() {
+                    self.start_voices();
+                } else {
+                    self.tell_manner();
+                }
+                Vec::new()
+            }
+            Input::Card(card) => {
+                self.next.card = card;
                 Vec::new()
             }
             Input::SignedIn(signed_in) => {
@@ -953,6 +1023,8 @@ impl Running {
         let language = self.settings.manner.language;
         for mut event in session.heard(line) {
             match &mut event {
+                // Of what it was given before, it keeps a summary.
+                Event::Compacting(false) => self.forgets(),
                 Event::Ready => {
                     self.next.agent = Agent::Ready;
                     self.tell_doer();
@@ -1056,8 +1128,9 @@ impl Running {
                 }
                 match self.asked.take() {
                     Some(asked) => {
-                        let midway = self.talk.follows().midway;
-                        self.send(acting::message(&asked, *seen, midway))
+                        let before = acting::before(self.talk.follows());
+                        self.gives(seen.as_ref().as_ref().ok());
+                        self.send(acting::message(&asked, *seen, before))
                     }
                     None => Vec::new(),
                 }
@@ -1124,6 +1197,7 @@ impl Running {
                             doer.join(self.request(said));
                         }
                     }
+                    self.gives(Some(&view));
                     return self.send(acting::outcome(told, view, said.as_deref()));
                 }
                 if outcome.lost {
@@ -1135,6 +1209,36 @@ impl Running {
                 self.over(now)
             }
             Of::Stopped => self.talk.stop(),
+        }
+    }
+
+    /// The agent is given what is seen of the screen.
+    fn gives(&self, view: Option<&screen::view::View>) {
+        if let (Some(doer), Some(view), Some(_)) = (&self.doer, view, &self.session) {
+            doer.given(view);
+        }
+    }
+
+    /// The agent remembers none of the screens it was given, and of how it
+    /// is to answer, only what it was told first.
+    fn forgets(&mut self) {
+        self.told_writes = self.first_writes;
+        if let Some(doer) = &self.doer {
+            doer.forgotten();
+        }
+    }
+
+    /// Has the conversation made shorter ahead of time, while nothing is
+    /// asked: the user never waits for it.
+    fn tidy(&mut self) {
+        if self.talk.works() || self.talk.tidies() {
+            return;
+        }
+        let busy = self.talk.hears();
+        match self.session.as_mut().map(|session| session.tidy(busy)) {
+            Some(Ok(true)) => self.forgets(),
+            Some(Err(error)) => log::warn!("agent: couldn't be written to: {error}"),
+            Some(Ok(false)) | None => {}
         }
     }
 
@@ -1300,6 +1404,33 @@ impl Running {
                 self.say(Say::End { turn });
                 Vec::new()
             }
+            Command::Hear { samples, rate } => {
+                if self.talk.speaking() {
+                    return Vec::new();
+                }
+                // What a sentence tried still makes is let go of.
+                self.trial += 1;
+                self.trying = true;
+                if let Some(audio) = &self.audio {
+                    audio.player.stop();
+                    audio.player.play(&samples, rate);
+                }
+                Vec::new()
+            }
+            Command::Hush => {
+                if std::mem::take(&mut self.trying)
+                    && let Some(audio) = &self.audio
+                {
+                    audio.player.stop();
+                }
+                Vec::new()
+            }
+            Command::Get(models) => {
+                self.next.failed_to_get = None;
+                self.to_get.extend(models);
+                self.get();
+                Vec::new()
+            }
             Command::Sound(sound) => {
                 self.hear(Listen::Sound(Clean {
                     voice: sound.clone(),
@@ -1340,7 +1471,7 @@ impl Running {
         self.tell_hearing();
         // Even while something else comes: a voice just chosen is offered now.
         self.next.missing = self.missing();
-        if before.voice != self.settings.voice || self.local.is_none() {
+        if before.who() != self.settings.who() || self.local.is_none() {
             self.start_voices();
         } else if before.manner != self.settings.manner {
             self.failing = None;
@@ -1429,7 +1560,12 @@ impl Running {
                             self.asked = Some(text);
                         }
                         _ => {
-                            let acts = self.send(text.as_str().into());
+                            let waited = if self.talk.follows().waited { acting::WAITED } else { "" };
+                            let acts = self.send(Message {
+                                text: format!("{waited}{text}"),
+                                said: text,
+                                picture: None,
+                            });
                             self.act(acts);
                         }
                     }
@@ -1593,14 +1729,55 @@ impl Running {
 
     /// Downloads those of `asked` that are still needed.
     fn fetch(&mut self, mut asked: Vec<Model>) {
-        asked.retain(|model| self.next.missing.contains(model));
+        let getting = self.next.getting.clone().unwrap_or_default().models;
+        asked.retain(|model| self.next.missing.contains(model) && !getting.contains(model));
         if asked.is_empty() {
             return;
         }
         self.next.downloading = Some(0.0);
         self.next.coming.clone_from(&asked);
+        self.bring(asked, Input::Downloading, Input::Downloaded);
+    }
+
+    /// Downloads what the user chose to add, one thing after the other.
+    fn get(&mut self) {
+        if self.next.getting.is_some() || self.next.downloading.is_some() {
+            return;
+        }
+        let mut asked = Vec::new();
+        for model in std::mem::take(&mut self.to_get) {
+            if model.comes() && !self.models.has(model) && !asked.contains(&model) {
+                asked.push(model);
+            }
+        }
+        if asked.is_empty() {
+            return;
+        }
+        self.next.getting = Some(Getting {
+            models: asked.clone(),
+            part: 0.0,
+        });
+        self.bring(asked, Input::Getting, Input::Got);
+    }
+
+    /// Which models are there, for the user to be told.
+    fn see_there(&mut self) {
+        self.next.there = Model::ALL.into_iter().filter(|model| self.models.has(*model)).collect();
+        self.next.natural_comes =
+            Model::NATURAL.iter().all(|model| model.comes() || self.next.there.contains(model));
+    }
+
+    fn look_for_card(&self) {
+        let told = self.told.clone();
+        std::thread::spawn(move || {
+            let _ = told.send(Input::Card(natural::has_card()));
+        });
+    }
+
+    /// Downloads `missing`, from another thread: how far it is, then how it
+    /// went.
+    fn bring(&self, missing: Vec<Model>, how_far: fn(f32) -> Input, done: fn(Result<(), String>) -> Input) {
         let (models, told) = (self.models.clone(), self.told.clone());
-        let missing = asked;
         std::thread::spawn(move || {
             let whole: u64 = missing.iter().map(|model| model.size()).sum();
             let mut before = 0;
@@ -1613,7 +1790,7 @@ impl Running {
                         // A step that can be seen.
                         if done >= shown + whole / 400 {
                             shown = done;
-                            let _ = told.send(Input::Downloading(done as f32 / whole as f32));
+                            let _ = told.send(how_far(done as f32 / whole as f32));
                         }
                     })
                 };
@@ -1626,7 +1803,7 @@ impl Running {
             if downloaded.is_ok() {
                 models.forget_former();
             }
-            let _ = told.send(Input::Downloaded(downloaded));
+            let _ = told.send(done(downloaded));
         });
     }
 

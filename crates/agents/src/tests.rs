@@ -633,6 +633,7 @@ fn a_picture_is_given_to_an_agent_that_takes_some_only() {
     let message = || Message {
         text: "Look".into(),
         picture: Some(vec![0xff, 0xd8]),
+        ..Message::default()
     };
     for (takes, blocks) in [(true, 2), (false, 1)] {
         let mut acp = acp::Acp::new(AgentKind::ClaudeCode, &Setup::default());
@@ -1017,4 +1018,169 @@ fn a_conversation_is_taken_up_again() {
     acp.open();
     let asked = acp.read(r#"{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1}}"#).replies;
     assert!(asked[0].contains("session/new"));
+}
+
+/// A long conversation with Claude's adapter 0.119.2, as it answers a copy
+/// and its `/compact`: recorded from it.
+fn long_one() -> acp::Acp {
+    let mut acp = acp::Acp::new(
+        AgentKind::ClaudeCode,
+        &Setup {
+            instructions: "Your words are spoken aloud.".into(),
+            ..Setup::default()
+        },
+    );
+    acp.open();
+    let sessions = json!({ "close": {}, "fork": {}, "resume": {}, "systemPrompt": {} });
+    acp.read(&answer(&json!(0), json!({ "protocolVersion": 1, "agentCapabilities": { "sessionCapabilities": sessions } })).to_string());
+    acp.read(&answer(&json!(1), json!({ "sessionId": "s1", "configOptions": [effort("low")] })).to_string());
+    said_of(&mut acp, "s1", json!({ "sessionUpdate": "available_commands_update", "availableCommands": [{ "name": "compact", "description": "" }] }));
+    acp
+}
+
+fn effort(level: &str) -> Value {
+    let levels = [json!({ "value": "low", "name": "Low" }), json!({ "value": "xhigh", "name": "Extra" })];
+    json!({ "type": "select", "id": "effort", "name": "Effort", "category": "thought_level", "currentValue": level, "options": levels })
+}
+
+fn said_of(acp: &mut acp::Acp, session: &str, update: Value) -> Reading {
+    acp.read(&json!({ "jsonrpc": "2.0", "method": "session/update", "params": { "sessionId": session, "update": update } }).to_string())
+}
+
+fn remembers(acp: &mut acp::Acp, session: &str, used: u64) -> Reading {
+    said_of(acp, session, json!({ "sessionUpdate": "usage_update", "used": used, "size": 1_000_000 }))
+}
+
+fn writes(acp: &mut acp::Acp, session: &str, text: &str) -> Reading {
+    said_of(acp, session, json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": text } }))
+}
+
+/// The only line in `lines`, its id, and what it asks.
+fn only(lines: &[String]) -> (Value, String, Value) {
+    let [line] = lines else {
+        panic!("one line: {lines:?}");
+    };
+    let line: Value = serde_json::from_str(line).expect("JSON");
+    (line["id"].clone(), line["method"].as_str().unwrap_or_default().into(), line["params"].clone())
+}
+
+#[test]
+fn a_long_conversation_goes_on_in_a_copy_made_shorter_meanwhile() {
+    let mut acp = long_one();
+    remembers(&mut acp, "s1", 179_000);
+    assert_eq!(acp.tidy(false), (false, vec![]));
+    remembers(&mut acp, "s1", 181_000);
+    // Not while the user is about to ask something, or the agent answers.
+    assert_eq!(acp.tidy(true), (false, vec![]));
+    let (first, ..) = only(&acp.prompt("Hello".into()));
+    assert_eq!(acp.tidy(false), (false, vec![]));
+    writes(&mut acp, "s1", "Hello. Shall I read your mail?");
+    acp.read(&answer(&first, json!({ "stopReason": "end_turn" })).to_string());
+    let (over, lines) = acp.tidy(false);
+    let (id, method, asked) = only(&lines);
+    assert!(!over);
+    assert_eq!((method.as_str(), &asked["sessionId"]), ("session/fork", &json!("s1")));
+    // It is told how to behave as the first one was.
+    assert_eq!(asked["systemPrompt"]["content"][0]["text"], json!("Your words are spoken aloud."));
+    // One is enough.
+    assert_eq!(acp.tidy(false), (false, vec![]));
+
+    // It thinks as hard as the first one, which it doesn't when copied.
+    let reading = acp.read(&answer(&id, json!({ "sessionId": "s2", "configOptions": [effort("xhigh")] })).to_string());
+    assert!(reading.events.is_empty());
+    let (id, method, asked) = only(&reading.replies);
+    assert_eq!(method, "session/set_config_option");
+    assert_eq!(asked, json!({ "sessionId": "s2", "configId": "effort", "value": "low" }));
+    let reading = acp.read(&answer(&id, json!({ "configOptions": [effort("low")] })).to_string());
+    assert!(reading.events.is_empty());
+    let (shortens, method, asked) = only(&reading.replies);
+    assert_eq!(method, "session/prompt");
+    assert_eq!(asked, json!({ "sessionId": "s2", "prompt": [{ "type": "text", "text": "/compact" }] }));
+
+    // The user waits for nothing: the first one answers, and nothing is said
+    // of the copy.
+    assert!(!acp.under_way());
+    let compacts = |status: &str| json!({ "sessionUpdate": "compaction_update", "compactionId": "c", "status": status });
+    assert_eq!(said_of(&mut acp, "s2", compacts("in_progress")), Reading::default());
+    let (second, _, asked) = only(&acp.prompt(Message {
+        text: "<screen>…</screen>\n<user>What time is it?</user>".into(),
+        said: "What time is it?".into(),
+        picture: None,
+    }));
+    assert_eq!(asked["sessionId"], json!("s1"));
+    assert_eq!(writes(&mut acp, "s1", "It's noon.").events.len(), 1);
+    assert_eq!(writes(&mut acp, "s2", "Compacted."), Reading::default());
+    remembers(&mut acp, "s1", 184_000);
+    remembers(&mut acp, "s2", 9_000);
+    said_of(&mut acp, "s2", compacts("completed"));
+    assert_eq!(acp.read(&answer(&shortens, json!({ "stopReason": "end_turn" })).to_string()), Reading::default());
+    // Ready, it waits for the answer to be whole.
+    assert_eq!(acp.tidy(false), (false, vec![]));
+    acp.read(&answer(&second, json!({ "stopReason": "end_turn" })).to_string());
+
+    // It goes on there, even as the user begins to speak, and the first one
+    // is let go of.
+    let (over, lines) = acp.tidy(true);
+    let (closes, method, asked) = only(&lines);
+    assert!(over);
+    assert_eq!((method.as_str(), &asked["sessionId"]), ("session/close", &json!("s1")));
+    acp.read(&answer(&closes, json!({})).to_string());
+    // What was said since is told with the next message, once.
+    let (third, _, asked) = only(&acp.prompt("And in Rome?".into()));
+    assert_eq!(asked["sessionId"], json!("s2"));
+    let since = asked["prompt"][0]["text"].as_str().expect("words");
+    // And what was said just before, that the summary may leave out.
+    assert!(since.contains("The user: Hello\nYou: Hello. Shall I read your mail?\nThe user: What time is it?\nYou: It's noon.") && !since.contains("screen>"));
+    assert_eq!(asked["prompt"][1]["text"], json!("And in Rome?"));
+    assert_eq!(writes(&mut acp, "s2", "The same.").events.len(), 1);
+    assert_eq!(writes(&mut acp, "s1", "Late."), Reading::default());
+    acp.read(&answer(&third, json!({ "stopReason": "end_turn" })).to_string());
+    let (_, _, asked) = only(&acp.prompt("Thanks".into()));
+    assert_eq!(asked["prompt"].as_array().map(Vec::len), Some(1));
+    assert_eq!(acp.tidy(false), (false, vec![]));
+}
+
+#[test]
+fn a_copy_that_comes_to_nothing_changes_nothing() {
+    // The agent can't make one, or makes one that isn't shorter.
+    for made in [false, true] {
+        let mut acp = long_one();
+        remembers(&mut acp, "s1", 200_000);
+        let (id, ..) = only(&acp.tidy(false).1);
+        let lines = if made {
+            let copied = answer(&id, json!({ "sessionId": "s2", "configOptions": [effort("low")] }));
+            let (id, ..) = only(&acp.read(&copied.to_string()).replies);
+            acp.read(&answer(&id, json!({ "stopReason": "end_turn" })).to_string())
+        } else {
+            let error = json!({ "code": -32603, "message": "Internal error" });
+            acp.read(&json!({ "jsonrpc": "2.0", "id": id, "error": error }).to_string())
+        };
+        assert!(lines.events.is_empty());
+        assert_eq!(lines.replies.len(), usize::from(made), "it is let go of");
+        // Not again at once.
+        assert_eq!(acp.tidy(false), (false, vec![]));
+        let (_, _, asked) = only(&acp.prompt("Hello".into()));
+        assert_eq!(asked["sessionId"], json!("s1"));
+        acp.interrupt();
+        remembers(&mut acp, "s1", 259_000);
+        assert_eq!(acp.tidy(false), (false, vec![]));
+    }
+    // The first one is shortened after all.
+    let mut acp = long_one();
+    remembers(&mut acp, "s1", 200_000);
+    let (id, ..) = only(&acp.tidy(false).1);
+    let begins = said_of(&mut acp, "s1", json!({ "sessionUpdate": "compaction_update", "compactionId": "c", "status": "in_progress" }));
+    assert_eq!(begins.events, [Event::Compacting(true)]);
+    let reading = acp.read(&answer(&id, json!({ "sessionId": "s2" })).to_string());
+    assert_eq!(only(&reading.replies).2, json!({ "sessionId": "s2" }));
+}
+
+#[test]
+fn an_agent_that_can_t_copy_is_let_be() {
+    let mut acp = acp::Acp::new(AgentKind::Gemini, &Setup::default());
+    acp.open();
+    acp.read(&answer(&json!(0), json!({ "protocolVersion": 1 })).to_string());
+    acp.read(&answer(&json!(1), json!({ "sessionId": "s1" })).to_string());
+    remembers(&mut acp, "s1", 900_000);
+    assert_eq!(acp.tidy(false), (false, vec![]));
 }

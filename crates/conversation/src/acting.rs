@@ -1,7 +1,7 @@
 //! What is said to the user, and to the agent, of what is done on the
 //! screen.
 
-use crate::talk::QUESTION;
+use crate::talk::{Follows, QUESTION};
 use agents::{Ask, Message, OptionKind, Question};
 use screen::{doer::Doing, machine::Done, risk, view::View};
 use serde_json::{Value, json};
@@ -14,6 +14,9 @@ const ID: &str = "screen";
 /// was doing.
 const MIDWAY: &str = "You were in the middle of a task when the user said this. Go on with what is left of it, unless this changes or stops it.\n";
 
+/// Before what the user said while the agent couldn't answer.
+pub const WAITED: &str = "The user said this while they waited for you: take it as one message. What they had asked just before it got no answer, and may no longer matter to them. Answer once, only what they still want.\n";
+
 /// After what the user said while the agent uses its tools.
 const MEANWHILE: &str = "They said this while you work, and nothing was stopped. If it calls for an answer, give it now, in a few words. Then go on with what you were doing, unless this changes or stops it.";
 
@@ -22,20 +25,30 @@ pub fn meanwhile(said: &str) -> String {
     format!("<user>{said}</user>\n{MEANWHILE}")
 }
 
-/// What the user said, with the screen they said it before. `midway` when
-/// the agent was doing something for them, that this cut.
-pub fn message(said: &str, seen: Done<View>, midway: bool) -> Message {
-    let midway = if midway { MIDWAY } else { "" };
+/// What the agent is told before what the user said, for what it `follows`.
+pub fn before(follows: &Follows) -> &'static str {
+    match (follows.midway, follows.waited) {
+        (true, _) => MIDWAY,
+        (_, true) => WAITED,
+        _ => "",
+    }
+}
+
+/// What the user said, with the screen they said it before, and what there is
+/// to say `before` it.
+pub fn message(said: &str, seen: Done<View>, before: &str) -> Message {
     match seen {
         Ok(view) => Message {
-            text: format!("{}\n{midway}<user>{said}</user>", view.told().trim_end()),
+            text: format!("{}\n{before}<user>{said}</user>", view.told().trim_end()),
             picture: view.picture.map(|picture| picture.bytes.clone()),
+            said: said.into(),
         },
         Err(why) => {
             log::warn!("screen: {why}");
             Message {
-                text: format!("The screen can't be seen: {why}.\n{midway}<user>{said}</user>"),
+                text: format!("The screen can't be seen: {why}.\n{before}<user>{said}</user>"),
                 picture: None,
+                said: said.into(),
             }
         }
     }
@@ -44,7 +57,15 @@ pub fn message(said: &str, seen: Done<View>, midway: bool) -> Message {
 /// What came of the agent's steps, with the screen as it is now, and with
 /// what the user `said` meanwhile.
 pub fn outcome(told: String, view: View, said: Option<&str>) -> Message {
+    // What came of the steps is before the screen.
+    let came = told.split("<screen>").next().unwrap_or_default().trim();
     Message {
+        said: match said {
+            Some(said) if came.is_empty() => said.into(),
+            Some(said) => format!("{said} ({came})"),
+            None if came.is_empty() => "(your steps were done)".into(),
+            None => format!("({came})"),
+        },
         text: match said {
             Some(said) => format!("{}\n<user>{said}</user>", told.trim_end()),
             None => told,
@@ -149,12 +170,17 @@ mod tests {
     #[test]
     fn what_was_cut_is_told_before_the_user_s_words() {
         let unseen = || Err(screen::machine::Trouble("no screen".into()));
-        let told = message("No, to Marc.", unseen(), false).text;
+        let told = message("No, to Marc.", unseen(), "").text;
         assert_eq!(told, "The screen can't be seen: no screen.\n<user>No, to Marc.</user>");
-        let told = message("No, to Marc.", unseen(), true).text;
+        let told = message("No, to Marc.", unseen(), MIDWAY).text;
         let (before, said) = told.split_once("<user>").expect("their words");
         assert!(before.ends_with(MIDWAY));
         assert_eq!(said, "No, to Marc.</user>");
+        let follows = |midway, waited| Follows { midway, waited, ..Follows::default() };
+        assert_eq!(super::before(&follows(false, false)), "");
+        assert_eq!(super::before(&follows(false, true)), WAITED);
+        // A task it had begun is what matters.
+        assert_eq!(super::before(&follows(true, true)), MIDWAY);
     }
 
     #[test]

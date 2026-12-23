@@ -464,8 +464,40 @@ fn tool(id: &str, name: &str) -> Event {
 /// What the user is told when they speak during a compaction.
 const EXCUSE: &str = "One moment, I'm tidying up my memory. I'll answer you right after.";
 
+/// What the user asked is answered late, by an agent that has to compact
+/// first: they are told so once they wait, and once only.
+#[test]
+fn the_user_is_told_why_they_wait() {
+    let mut told = Told::new();
+    speaks(&mut told, "What's on today?");
+    assert!(told.agent(Event::Compacting(true)).is_empty());
+    assert!(told.talk.late(told.now).is_empty());
+    let due = told.talk.due().expect("a time");
+    assert!(due - told.now < Duration::from_secs(2));
+    assert_eq!(says(&told.talk.late(due)), [EXCUSE]);
+    assert!(told.talk.late(due).is_empty());
+    assert!(told.talk.due().is_some_and(|then| then > due), "its end is waited for");
+    // "All right" is no other request.
+    assert!(prompts(&speaks(&mut told, "Okay.")).is_empty());
+    assert!(told.agent(Event::Compacting(false)).is_empty());
+    assert_eq!(says(&told.agent(text("Two meetings. At ten"))), ["Two meetings."]);
+    // One that ends at once, as when it can't be done, isn't told.
+    told.agent(ended());
+    speaks(&mut told, "And tomorrow?");
+    told.agent(Event::Compacting(true));
+    assert!(told.agent(Event::Compacting(false)).is_empty());
+    assert_eq!(told.talk.due(), None);
+    // While they speak, they wait for nothing.
+    told.agent(ended());
+    speaks(&mut told, "And tomorrow?");
+    told.agent(Event::Compacting(true));
+    told.heard(Heard::Started);
+    assert!(told.talk.due().is_some_and(|due| due > told.now + Duration::from_secs(60)));
+}
+
 /// What happened: each message of the user's stopped the compaction, which
-/// the next had to begin again, and none was ever answered.
+/// the next had to begin again, and none was ever answered. Then each was
+/// answered, once the user was on to something else.
 #[test]
 fn what_is_said_while_the_agent_compacts_does_not_stop_it() {
     let mut told = Told::new();
@@ -484,18 +516,54 @@ fn what_is_said_while_the_agent_compacts_does_not_stop_it() {
         // Said again by the agent, it is the same one.
         told.agent(Event::Compacting(true));
     }
-    assert!(told.agent(Event::Compacting(false)).is_empty());
+    // What was asked first is old: what is left of its answer isn't said, and
+    // the rest is answered, as one message.
+    assert_eq!(told.agent(Event::Compacting(false)), [Act::Cancel]);
     assert!(!told.talk.view().compacting);
-    // What was asked first is answered, and the rest is given at once, in
-    // the order it was said.
-    assert_eq!(says(&told.agent(text("Two meetings. At ten"))), ["Two meetings."]);
-    let acts = told.agent(ended());
-    assert_eq!(says(&acts), ["At ten"]);
-    assert_eq!(prompts(&acts), ["Hello?\nAre you there?\nAnd the weather."]);
-    assert_eq!(*told.talk.follows(), Follows::default());
+    assert!(told.agent(text("Two meetings. At ten")).is_empty());
+    assert_eq!(
+        told.agent(ended()),
+        [Act::Prompt("Hello?\nAre you there?\nAnd the weather.".into())]
+    );
+    assert!(told.talk.follows().waited && !told.talk.follows().midway);
     assert_eq!(says(&told.agent(text("It's sunny. Bye"))), ["It's sunny."]);
     assert!(matches!(told.agent(ended()).last(), Some(Act::SaidAll { .. })));
     assert!(!told.talk.works());
+}
+
+/// It ends without a word of it, as the agent begins to answer what is old.
+#[test]
+fn an_answer_that_comes_too_late_is_not_begun() {
+    let mut told = Told::new();
+    speaks(&mut told, "What's on today?");
+    told.agent(Event::Compacting(true));
+    speaks(&mut told, "Never mind, the weather.");
+    assert_eq!(told.agent(text("Two meetings. At ten")), [Act::Cancel]);
+    // They add to it before the agent has stopped.
+    told.heard(Heard::Started);
+    assert!(told.agent(ended()).is_empty());
+    let acts = told.heard(said("In Nantes."));
+    assert_eq!(prompts(&acts), ["Never mind, the weather.\nIn Nantes."]);
+    assert!(told.talk.follows().waited);
+    // The next is a request as any other.
+    told.agent(text("Rain."));
+    told.agent(ended());
+    speaks(&mut told, "Thank you for that, and tomorrow?");
+    assert!(!told.talk.follows().waited);
+}
+
+/// A task that was begun isn't an answer: it goes on, and is told.
+#[test]
+fn a_task_goes_on_after_a_compaction() {
+    let mut told = Told::new();
+    speaks(&mut told, "Sort my notes.");
+    told.agent(tool("t", "Read notes.md"));
+    told.agent(Event::Compacting(true));
+    let acts = speaks(&mut told, "By date.");
+    assert!(!acts.contains(&Act::Cancel) && !acts.contains(&Act::Meanwhile));
+    assert_eq!(told.agent(Event::Compacting(false)), [Act::Meanwhile]);
+    assert_eq!(told.talk.steers(told.now), Some("By date.".into()));
+    assert!(told.talk.listens());
 }
 
 #[test]
@@ -652,9 +720,11 @@ fn what_is_kept_comes_before_the_steps_written_without_it() {
     speaks(&mut told, "Thanks.");
     assert_eq!(*told.talk.follows(), Follows::default());
     // Between two rounds of steps, it is given with what came of the first.
+    told.talk.at_steps(true);
+    told.talk.at_steps(false);
     told.agent(Event::Compacting(true));
     speaks(&mut told, "Faster.");
-    told.agent(Event::Compacting(false));
+    assert_eq!(told.agent(Event::Compacting(false)), [Act::Meanwhile]);
     told.talk.wrote();
     assert_eq!(told.talk.joins(told.now).as_deref(), Some("Faster."));
     assert!(told.talk.follows().cut);

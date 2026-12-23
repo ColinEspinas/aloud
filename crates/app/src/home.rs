@@ -3,17 +3,19 @@
 
 use crate::{
     ball::{Ball, Decides, Spot},
+    choice::Choice,
     secret::Secret,
     shortcut::{Does, Refused, Shortcuts, same},
 };
 use conversation::{
     Command, Engine, Settings,
     engine::{Places, Shown},
+    settings::Place,
 };
 use fndn::{Mode, Theme};
 use futures::{StreamExt as _, channel::mpsc::unbounded};
 use gpui::{App, AppContext as _, Context, Entity};
-use speech::Language;
+use speech::{Language, models::Model};
 use std::{
     cell::RefCell,
     path::{Path, PathBuf},
@@ -58,9 +60,14 @@ pub struct Home {
     switched: u64,
     /// The key couldn't be kept.
     pub key_lost: bool,
+    /// The voices the user chose for each language that aren't here yet: they
+    /// speak once they are, whether the settings are still open or not.
+    wanted: Vec<(Language, Choice)>,
     /// The pill is put away, and the microphone with it: the shortcut brings
     /// it back, and starting the application again.
     pub hidden: bool,
+    /// The pill is held, or was just put back: the key that does so is for it.
+    pub held: bool,
     /// The microphone was on when the pill was put away.
     listened: bool,
 }
@@ -132,6 +139,7 @@ impl Home {
                         if let Some(engine) = &home.engine {
                             home.shown = engine.shown();
                             home.follow_what_was_said(cx);
+                            home.follow_what_came(cx);
                             cx.notify();
                         }
                     });
@@ -184,7 +192,9 @@ impl Home {
             refused: [None; 2],
             switched: 0,
             key_lost: false,
+            wanted: Vec::new(),
             hidden: false,
+            held: false,
             listened: false,
         }
     }
@@ -302,11 +312,7 @@ impl Home {
         if self.settings == before {
             return;
         }
-        if self.engine.is_some()
-            && let Err(error) = self.settings.write(&self.file)
-        {
-            log::warn!("settings: they couldn't be kept: {error}");
-        }
+        self.keeps();
         for does in Does::ALL {
             if keys_of(&before, does) != keys_of(&self.settings, does) {
                 self.take_shortcut(does);
@@ -318,6 +324,62 @@ impl Home {
         self.ball.borrow_mut().orb.is_made_of(self.settings.orb);
         self.tell(Command::Settings(Box::new(self.settings.clone())));
         cx.notify();
+    }
+
+    /// The pill was put there. It is kept later, by `keeps`: that would hold
+    /// it up on its way.
+    pub fn puts(&mut self, place: Place, screen: &str, cx: &mut Context<Self>) {
+        self.settings.puts(place, screen);
+        cx.notify();
+    }
+
+    /// Keeps the settings.
+    pub fn keeps(&self) {
+        if self.engine.is_some()
+            && let Err(error) = self.settings.write(&self.file)
+        {
+            log::warn!("settings: they couldn't be kept: {error}");
+        }
+    }
+
+    /// Has `choice` speak `language`: now when it can, or once what it needs
+    /// is downloaded, which this asks for.
+    pub fn choose(&mut self, choice: Choice, language: Language, cx: &mut Context<Self>) {
+        self.wanted.retain(|(other, _)| *other != language);
+        let missing: Vec<Model> = choice
+            .needs()
+            .iter()
+            .copied()
+            .filter(|model| !self.shown.there.contains(model))
+            .collect();
+        if missing.is_empty() {
+            self.change(|settings| choice.speaks(language, settings), cx);
+        } else {
+            self.shown.failed_to_get = None;
+            self.wanted.push((language, choice));
+            self.tell(Command::Get(missing));
+        }
+        cx.notify();
+    }
+
+    /// The voice the user chose for `language`, while it isn't here yet.
+    pub fn wanted(&self, language: Language) -> Option<&Choice> {
+        self.wanted
+            .iter()
+            .find_map(|(of, choice)| (*of == language).then_some(choice))
+    }
+
+    /// The voices that waited for what they need speak, once it is here.
+    fn follow_what_came(&mut self, cx: &mut Context<Self>) {
+        let there = &self.shown.there;
+        let (come, wait) = std::mem::take(&mut self.wanted)
+            .into_iter()
+            .partition(|(_, choice)| choice.needs().iter().all(|model| there.contains(model)));
+        self.wanted = wait;
+        let come: Vec<(Language, Choice)> = come;
+        for (language, choice) in come {
+            self.change(|settings| choice.speaks(language, settings), cx);
+        }
     }
 
     pub fn set_key(&mut self, key: &str, cx: &mut Context<Self>) {

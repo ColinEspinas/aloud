@@ -159,6 +159,9 @@ impl GlideList {
         }
     }
 
+    /// The room a group label takes above the row it stands before.
+    pub const LABEL: f32 = LABEL_HEIGHT;
+
     /// Puts a rule before the next row added: the rows after it are another
     /// group. It is not a row: positions do not count it. It takes the share
     /// of its room that this row takes of its own.

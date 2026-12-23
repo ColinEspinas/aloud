@@ -1,40 +1,37 @@
 //! The window of the settings.
 
 mod companions;
+pub mod picker;
 pub mod row;
 
 use crate::{
     home::Home,
-    permissions,
+    permissions, pill,
     shortcut::{Does, Refused},
     words,
 };
 use agents::AgentKind;
 use conversation::{
     Command, Settings,
-    engine::{Agent, elevenlabs_voices},
+    engine::Agent,
     settings::{Asks, Pace, Place, Reading, Voice},
 };
 use fndn::{
-    ActiveTheme as _, Alert, AlertTone, Button, ButtonSize, Card, PasswordInput, ScrollArea,
-    SegmentedControl, Select, Spinner, Switch, TextArea, TextAreaEvent, TextField, tokens,
+    ActiveTheme as _, Alert, AlertTone, Button, ButtonSize, Card, ScrollArea, SegmentedControl,
+    Select, Switch, TextArea, TextAreaEvent, focus, tokens,
 };
 use gpui::{
-    AnyElement, App, AppContext as _, Bounds, Context, Entity, Global, InteractiveElement as _,
-    IntoElement, ParentElement as _, PathPromptOptions, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Task, TitlebarOptions, Window, WindowBounds,
+    AnyElement, App, AppContext as _, Bounds, Context, Entity, FocusHandle, Global,
+    InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, Render, Role,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Task, TitlebarOptions, Window, WindowBounds,
     WindowHandle, WindowOptions, div, prelude::FluentBuilder as _, px, size,
 };
 use companions::Companions;
+use picker::Picker;
 use row::SettingRow;
 use speech::{
     Language,
     audio::{Device, microphones, speakers},
-    voices::{
-        Failure,
-        elevenlabs::{MODELS, Offered},
-        local::{FRENCH, SPEAKERS},
-    },
 };
 use std::time::Duration;
 
@@ -43,8 +40,7 @@ const HEIGHT: f32 = 720.;
 /// The width of a field at the end of a row.
 const FIELD: f32 = 220.;
 const SPEEDS: [f32; 5] = [0.8, 0.9, 1.05, 1.15, 1.2];
-/// How even the voice of ElevenLabs is, and how long the user may pause.
-const EVEN: [f32; 3] = [0.3, 0.5, 0.8];
+/// How long the user may pause.
 const PATIENCE: [u64; 3] = [300, 400, 900];
 
 /// The width past which a row is harder to follow from end to end.
@@ -86,7 +82,7 @@ pub fn open(home: &Entity<Home>, cx: &mut App) {
             ),
             ..Default::default()
         }),
-        window_min_size: Some(size(px(480.), px(400.))),
+        window_min_size: Some(size(px(480.), px(480.))),
         ..Default::default()
     };
     let home = home.clone();
@@ -105,20 +101,13 @@ pub fn open(home: &Entity<Home>, cx: &mut App) {
     .detach();
 }
 
-/// The voices of the user's ElevenLabs account.
-pub enum Voices {
-    Unknown,
-    Asked,
-    Known(Vec<Offered>),
-    Failed(Failure),
-}
-
 pub struct Preferences {
     home: Entity<Home>,
-    key: Entity<TextField>,
+    /// What has the keys while none of its controls does.
+    keys: FocusHandle,
+    pub picker: Entity<Picker>,
     style: Entity<TextArea>,
     companions: Entity<Companions>,
-    pub voices: Voices,
     /// The personality is kept once the user stops writing it.
     keeping: Option<Task<()>>,
     microphones: Vec<Device>,
@@ -128,7 +117,6 @@ pub struct Preferences {
 impl Preferences {
     pub fn new(home: Entity<Home>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let kept = home.read(cx).settings.style.clone();
-        let key = cx.new(|cx| TextField::new(window, cx).masked(true));
         let style = cx.new(|cx| {
             let mut area = TextArea::new(window, cx).most_lines(4);
             area.set_text(kept, cx);
@@ -147,7 +135,6 @@ impl Preferences {
             }
         })
         .detach();
-        cx.observe(&key, |_, _, cx| cx.notify()).detach();
         cx.observe(&home, |_, _, cx| cx.notify()).detach();
         // Asking the system for its devices may wait.
         cx.spawn(async move |this, cx| {
@@ -162,56 +149,23 @@ impl Preferences {
         })
         .detach();
         let companions = cx.new(|cx| Companions::new(home.clone(), cx));
-        let mut this = Self {
+        let picker = cx.new(|cx| Picker::new(home.clone(), window, cx));
+        let keys = cx.focus_handle();
+        window.focus(&keys, cx);
+        Self {
             home,
-            key,
+            keys,
+            picker,
             style,
             companions,
-            voices: Voices::Unknown,
             keeping: None,
             microphones: Vec::new(),
             speakers: Vec::new(),
-        };
-        if this.home.read(cx).settings.voice == Voice::ElevenLabs {
-            this.ask_voices(cx);
         }
-        this
     }
 
     fn change(&self, cx: &mut Context<Self>, change: impl FnOnce(&mut Settings)) {
         self.home.update(cx, |home, cx| home.change(change, cx));
-    }
-
-    fn ask_voices(&mut self, cx: &mut Context<Self>) {
-        let key = self.home.read(cx).key.clone();
-        if key.is_empty() {
-            self.voices = Voices::Unknown;
-            return;
-        }
-        self.voices = Voices::Asked;
-        cx.spawn(async move |this, cx| {
-            let found = cx
-                .background_executor()
-                .spawn(async move { elevenlabs_voices(&key) })
-                .await;
-            let _ = this.update(cx, |this: &mut Self, cx| {
-                this.voices = match found {
-                    Ok(voices) => {
-                        // One of them speaks as soon as they are known.
-                        if this.home.read(cx).settings.manner.elevenlabs_voice.is_empty()
-                            && let Some(first) = voices.first()
-                        {
-                            let id = first.id.clone();
-                            this.change(cx, |settings| settings.manner.elevenlabs_voice = id);
-                        }
-                        Voices::Known(voices)
-                    }
-                    Err(why) => Voices::Failed(why),
-                };
-                cx.notify();
-            });
-        })
-        .detach();
     }
 
     /// A control that takes one of `options`, whose chosen one is at
@@ -283,11 +237,7 @@ impl Preferences {
             )
             .on_change(move |at, _, cx| {
                 let _ = this.update(cx, |this, cx| {
-                    let was = this.home.read(cx).settings.voice;
                     this.change(cx, |settings| chosen(settings, at));
-                    if this.home.read(cx).settings.voice != was {
-                        this.ask_voices(cx);
-                    }
                 });
             })
     }
@@ -312,18 +262,14 @@ impl Preferences {
         let l = home.language();
         let settings = home.settings.clone();
         let manner = &settings.manner;
-        let eleven = settings.voice == Voice::ElevenLabs;
+        // Those of France have the pace of who recorded them.
+        let has_pace = match settings.who() {
+            Voice::Computer => manner.from_france().is_none(),
+            Voice::Natural => false,
+            Voice::ElevenLabs => true,
+        };
         let named = |label: &str| SharedString::from(label.to_string());
 
-        let provider = self.segments(
-            "provider",
-            &[l.pick("Computer", "Ordinateur"), "ElevenLabs"],
-            Some(usize::from(eleven)),
-            cx,
-            |settings, at| {
-                settings.voice = [Voice::Computer, Voice::ElevenLabs][at];
-            },
-        );
         let speed = self.select(
             "speed",
             SPEEDS.map(|speed| {
@@ -351,170 +297,9 @@ impl Preferences {
         let writes = self.switch("writes", settings.writes, cx, |settings, on| {
             settings.writes = on;
         });
-        let listen = {
-            let home = self.home.clone();
-            Button::new("try")
-                .label(l.pick("Listen", "Écouter"))
-                .size(ButtonSize::Md)
-                .on_click(move |_, _, cx| {
-                    let home = home.read(cx);
-                    home.tell(Command::Try(
-                        home.language()
-                            .pick(
-                                "Hello. This is how I sound when I talk with you.",
-                                "Bonjour. Voici ma voix quand je parle avec vous.",
-                            )
-                            .to_string(),
-                    ));
-                })
-        };
         let colors = cx.theme().colors();
-        let mut rows = vec![SettingRow::new(
-            l.pick("Who speaks", "Qui parle"),
-            l.pick(
-                "The computer's voices are free and work offline. ElevenLabs uses your account.",
-                "Les voix de l'ordinateur sont gratuites et marchent hors ligne. ElevenLabs utilise votre compte.",
-            ),
-            provider,
-        )];
-        if eleven {
-            rows.push(self.key_row(l, cx));
-            let (voices, problem) = match &self.voices {
-                Voices::Known(voices) => (voices.as_slice(), None),
-                Voices::Unknown => (&[][..], None),
-                Voices::Asked => (&[][..], None),
-                Voices::Failed(why) => (
-                    &[][..],
-                    Some(match why {
-                        Failure::Key => l.pick(
-                            "ElevenLabs refused the key.",
-                            "ElevenLabs a refusé la clé.",
-                        ),
-                        Failure::Credits => l.pick(
-                            "The account has no credits left.",
-                            "Le compte n'a plus de crédits.",
-                        ),
-                        Failure::Unreachable => l.pick(
-                            "ElevenLabs can't be reached.",
-                            "ElevenLabs est injoignable.",
-                        ),
-                        Failure::Other(why) => why,
-                    }),
-                ),
-            };
-            if !voices.is_empty() || problem.is_some() {
-                let ids: Vec<String> = voices.iter().map(|voice| voice.id.clone()).collect();
-                let selected = ids.iter().position(|id| *id == manner.elevenlabs_voice);
-                let select = self.select(
-                    "elevenlabs-voice",
-                    voices.iter().map(|voice| named(&voice.name)),
-                    selected,
-                    cx,
-                    move |settings, at| settings.manner.elevenlabs_voice.clone_from(&ids[at]),
-                );
-                let about = selected
-                    .map(|at| voices[at].about.clone())
-                    .unwrap_or_default();
-                rows.push(
-                    SettingRow::new(
-                        l.pick("Voice", "Voix"),
-                        if about.is_empty() {
-                            l.pick(
-                                "The voices of your account, the ones you cloned included.",
-                                "Les voix de votre compte, dont celles que vous avez clonées.",
-                            )
-                            .to_string()
-                        } else {
-                            about
-                        },
-                        div()
-                            .flex()
-                            .gap(px(tokens::SPACE_2))
-                            .child(select)
-                            .child(listen),
-                    )
-                    .problem(problem),
-                );
-            }
-            if matches!(self.voices, Voices::Asked) {
-                rows.push(SettingRow::named(
-                    l.pick("Voice", "Voix"),
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(tokens::SPACE_2))
-                        .text_size(px(tokens::TEXT_SM))
-                        .text_color(colors.ink_2)
-                        .child(Spinner::new("voices").size(px(14.)))
-                        .child(l.pick("Loading your voices", "Chargement de vos voix")),
-                ));
-            }
-            let model = self.select(
-                "elevenlabs-model",
-                MODELS.iter().map(|(_, name)| named(name)),
-                MODELS
-                    .iter()
-                    .position(|(id, _)| *id == manner.elevenlabs_model),
-                cx,
-                |settings, at| settings.manner.elevenlabs_model = MODELS[at].0.into(),
-            );
-            rows.push(SettingRow::new(
-                l.pick("Voice model", "Modèle de voix"),
-                l.pick(
-                    "The first answers soonest.",
-                    "Le premier répond le plus vite.",
-                ),
-                model,
-            ));
-            let even = self.segments(
-                "stability",
-                &[
-                    l.pick("Lively", "Vive"),
-                    l.pick("Balanced", "Équilibrée"),
-                    l.pick("Even", "Posée"),
-                ],
-                nearest(&EVEN, manner.stability),
-                cx,
-                |settings, at| settings.manner.stability = EVEN[at],
-            );
-            rows.push(SettingRow::named(l.pick("Expression", "Expression"), even));
-        } else {
-            // Each language has its own: those of France come first in French.
-            let french = l == Language::French;
-            let from_france = FRENCH.iter().filter(|_| french).map(|name| named(name));
-            let select = self.select(
-                "speaker",
-                from_france.chain(
-                    (1..=SPEAKERS).map(|at| named(&format!("{} {at}", l.pick("Voice", "Voix")))),
-                ),
-                usize::try_from(if french { manner.in_french } else { manner.speaker }).ok(),
-                cx,
-                move |settings, at| {
-                    let at = i32::try_from(at).unwrap_or_default();
-                    if french {
-                        settings.manner.in_french = at;
-                    } else {
-                        settings.manner.speaker = at;
-                    }
-                },
-            );
-            let control = div()
-                .flex()
-                .gap(px(tokens::SPACE_2))
-                .child(select)
-                .child(listen);
-            rows.push(if french {
-                SettingRow::new(
-                    "Voix",
-                    "Estelle et Fabien parlent un français de France.",
-                    control,
-                )
-            } else {
-                SettingRow::named("Voice", control)
-            });
-        }
-        // Those have the pace of who recorded them.
-        if eleven || manner.from_france().is_none() {
+        let mut rows = Vec::new();
+        if has_pace {
             rows.push(SettingRow::named(l.pick("Speed", "Vitesse"), speed));
         }
         rows.push(SettingRow::new(
@@ -563,72 +348,7 @@ impl Preferences {
             )
             .tall(),
         );
-        card(l.pick("Voice", "Voix"), rows)
-    }
-
-    fn key_row(&self, l: Language, cx: &mut Context<Self>) -> SettingRow {
-        let home = self.home.read(cx);
-        let (kept, lost) = (!home.key.is_empty(), home.key_lost);
-        let this = cx.entity().downgrade();
-        let control = if kept {
-            div().child(
-                Button::new("forget-key")
-                    .label(l.pick("Remove the key", "Retirer la clé"))
-                    .size(ButtonSize::Md)
-                    .on_click(move |_, _, cx| {
-                        let _ = this.update(cx, |this, cx| {
-                            this.home.update(cx, |home, cx| home.set_key("", cx));
-                            this.voices = Voices::Unknown;
-                        });
-                    }),
-            )
-        } else {
-            let empty = self.key.read(cx).text().trim().is_empty();
-            div()
-                .flex()
-                .gap(px(tokens::SPACE_2))
-                .child(
-                    div()
-                        .w(px(FIELD))
-                        .child(PasswordInput::new("key", self.key.clone())),
-                )
-                .child(
-                    Button::new("keep-key")
-                        .label(l.pick("Save", "Enregistrer"))
-                        .size(ButtonSize::Md)
-                        .disabled(empty)
-                        .on_click(move |_, _, cx| {
-                            let _ = this.update(cx, |this, cx| {
-                                let key = this.key.read(cx).text().to_string();
-                                this.key.update(cx, |field, cx| field.set_text("", cx));
-                                this.home.update(cx, |home, cx| home.set_key(&key, cx));
-                                this.ask_voices(cx);
-                                cx.notify();
-                            });
-                        }),
-                )
-        };
-        SettingRow::new(
-            l.pick("ElevenLabs API key", "Clé API ElevenLabs"),
-            if kept {
-                l.pick(
-                    "Kept by your system, not in a file.",
-                    "Gardée par votre système, pas dans un fichier.",
-                )
-            } else {
-                l.pick(
-                    "Make one at elevenlabs.io, under Developers.",
-                    "À créer sur elevenlabs.io, dans Developers.",
-                )
-            },
-            control,
-        )
-        .problem(lost.then(|| {
-            l.pick(
-                "The system didn't keep the key: it works until you quit.",
-                "Le système n'a pas gardé la clé : elle marche jusqu'à la fermeture.",
-            )
-        }))
+        card_after(self.picker.clone(), l.pick("Voice", "Voix"), rows)
     }
 
     fn listening(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -809,8 +529,8 @@ impl Preferences {
             Agent::Ready => l.pick("Ready", "Prêt"),
             Agent::Starting => l.pick("Starting", "Démarrage"),
             Agent::Missing => l.pick(
-                "Not installed. The pill at the top of the screen installs it.",
-                "Pas installé. La pastille en haut de l'écran l'installe.",
+                "Not installed. The pill installs it.",
+                "Pas installé. La pastille l'installe.",
             ),
             Agent::Installing(_) => l.pick("Installing", "Installation"),
             Agent::SignedOut | Agent::SigningIn => l.pick("Signed out", "Déconnecté"),
@@ -947,16 +667,13 @@ impl Preferences {
             cx,
             |settings, at| settings.theme = THEMES[at].into(),
         );
-        let place = self.segments(
+        let is = pill::place(&settings);
+        let place = self.select(
             "place",
-            &[
-                l.pick("Left", "Gauche"),
-                l.pick("Middle", "Milieu"),
-                l.pick("Right", "Droite"),
-            ],
-            Some(settings.place as usize),
+            Place::ALL.map(|place| SharedString::from(words::place(place, l))),
+            Place::ALL.iter().position(|place| *place == is),
             cx,
-            |settings, at| settings.place = [Place::Left, Place::Middle, Place::Right][at],
+            |settings, at| pill::puts(settings, Place::ALL[at]),
         );
         let rows = vec![
             SettingRow::new(
@@ -998,8 +715,8 @@ impl Preferences {
             SettingRow::new(
                 l.pick("Place of the pill", "Place de la pastille"),
                 l.pick(
-                    "At the top of the screen. You can also drag it.",
-                    "En haut de l'écran. Vous pouvez aussi la déplacer.",
+                    "The edge or corner of its screen. You can also drag it there, on any screen.",
+                    "Le bord ou le coin de son écran. Vous pouvez aussi l'y glisser, sur n'importe quel écran.",
                 ),
                 place,
             ),
@@ -1026,10 +743,19 @@ impl Preferences {
 }
 
 fn card(title: &'static str, rows: Vec<SettingRow>) -> AnyElement {
+    rows_of(Card::new().title(title), rows)
+}
+
+/// The same, its rows after another that isn't one of a setting.
+fn card_after(first: impl IntoElement, title: &'static str, rows: Vec<SettingRow>) -> AnyElement {
+    rows_of(Card::new().title(title).child(first), rows)
+}
+
+fn rows_of(card: Card, rows: Vec<SettingRow>) -> AnyElement {
     let last = rows.len().saturating_sub(1);
     rows.into_iter()
         .enumerate()
-        .fold(Card::new().title(title), |card, (at, row)| {
+        .fold(card, |card, (at, row)| {
             card.child(row.divided(at < last))
         })
         .into_any_element()
@@ -1058,7 +784,19 @@ impl Render for Preferences {
                 .child(self.agent(cx))
                 .child(self.general(cx)),
         );
+        let keys = self.keys.clone();
         div()
+            .id("settings")
+            .role(Role::Group)
+            .aria_label(self.home.read(cx).language().pick("Settings", "Réglages"))
+            .track_focus(&self.keys)
+            // Tab goes from control to control.
+            .on_key_down(move |event, window, cx| {
+                if let Some(forward) = focus::tabbed(event) {
+                    focus::cycle(&keys, forward, window, cx);
+                    cx.stop_propagation();
+                }
+            })
             .size_full()
             .bg(colors.canvas)
             .font_family(family)

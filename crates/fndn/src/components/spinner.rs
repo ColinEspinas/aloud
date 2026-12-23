@@ -2,7 +2,8 @@
 
 use crate::{ActiveTheme as _, IconName};
 use gpui::{
-    Animation, AnimationExt as _, App, ElementId, IntoElement, Pixels, RenderOnce, Styled as _,
+    Animation, AnimationExt as _, App, ElementId, IntoElement, Pixels, RenderOnce, Rgba,
+    Styled as _,
     Transformation, Window, percentage, px, svg,
 };
 use std::time::Duration;
@@ -11,6 +12,7 @@ use std::time::Duration;
 pub struct Spinner {
     id: ElementId,
     size: Pixels,
+    color: Option<Rgba>,
 }
 
 impl Spinner {
@@ -18,11 +20,18 @@ impl Spinner {
         Self {
             id: id.into(),
             size: px(16.),
+            color: None,
         }
     }
 
     pub fn size(mut self, size: Pixels) -> Self {
         self.size = size;
+        self
+    }
+
+    /// The ink of what it is in: that of a button's label.
+    pub fn color(mut self, color: Rgba) -> Self {
+        self.color = Some(color);
         self
     }
 }
@@ -33,7 +42,7 @@ impl RenderOnce for Spinner {
             .path(IconName::SpinnerGap.path())
             .flex_none()
             .size(self.size)
-            .text_color(cx.theme().colors().ink_3)
+            .text_color(self.color.unwrap_or(cx.theme().colors().ink_3))
             // A loop: the one motion that is linear and longer than the UI's.
             .with_animation(
                 self.id,

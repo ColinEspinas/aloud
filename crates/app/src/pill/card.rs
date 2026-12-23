@@ -55,8 +55,7 @@ impl Pops {
             .into_any_element()
     }
 
-    /// The same, for what is pressed or scrolled: held there, the bar stays
-    /// where it is.
+    /// The same, for what is pressed.
     pub fn pressed(&self, part: u32, inside: impl IntoElement) -> AnyElement {
         self.part(part, div().occlude().child(inside))
     }
@@ -207,18 +206,13 @@ impl Pill {
                     .gap(px(2.))
                     .when(stops, |corner| {
                         corner.child(
-                            button(
-                                "stop-card",
-                                IconName::Stop,
-                                language.pick("Stop", "Arrêter"),
-                            )
-                            .on_click(cx.listener(
-                                move |pill, _, _, cx| {
+                            Self::stop("stop-card", None)
+                                .tooltip(language.pick("Stop", "Arrêter"), None::<String>)
+                                .on_click(cx.listener(move |pill, _, _, cx| {
                                     if live {
                                         pill.home.read(cx).tell(Command::Stop);
                                     }
-                                },
-                            )),
+                                })),
                         )
                     })
                     .when(puts_away, |corner| {
@@ -272,7 +266,7 @@ impl Pill {
             .pr(self.clear(cx))
             .text_size(px(tokens::TEXT_SM))
             .line_height(px(19.5))
-            .child(pops.pressed(0, text))
+            .child(pops.part(0, Self::keeps(text, Some(super::SCROLLS), cx)))
             .into_any_element()
     }
 }

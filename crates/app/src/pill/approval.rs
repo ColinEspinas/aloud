@@ -167,7 +167,7 @@ impl Pill {
                                     .font_family(mono)
                                     .text_size(px(tokens::TEXT_XS))
                                     .line_height(px(20.))
-                                    .child(
+                                    .child(Self::keeps(
                                         ScrollArea::element(
                                             "command-area",
                                             div()
@@ -183,7 +183,9 @@ impl Pill {
                                                 ),
                                         )
                                         .tracking(&reading),
-                                    ),
+                                        Some(super::SCROLLS),
+                                        cx,
+                                    )),
                             ),
                         )
                     }),

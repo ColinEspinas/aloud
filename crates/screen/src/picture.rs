@@ -140,6 +140,26 @@ pub fn jpeg(pixels: &Pixels) -> Done<Jpeg> {
     })
 }
 
+/// The pixels of `part`, out of those of `area`, that it is in.
+pub fn cut(pixels: &Pixels, area: Area, part: Area) -> Pixels {
+    let (width, height) = (part.width.max(0) as usize, part.height.max(0) as usize);
+    let (left, top) = ((part.x - area.x).max(0) as usize, (part.y - area.y).max(0) as usize);
+    let line = pixels.width as usize * 4;
+    let bytes = pixels
+        .bytes
+        .chunks_exact(line.max(1))
+        .skip(top)
+        .take(height)
+        .flat_map(|row| &row[left * 4..(left + width) * 4])
+        .copied()
+        .collect();
+    Pixels {
+        width: width as u32,
+        height: height as u32,
+        bytes,
+    }
+}
+
 /// The picture of `sight`, from its pixels when they were just taken.
 pub fn take(machine: &dyn Machine, sight: &Sight, taken: Option<&Pixels>) -> Done<Jpeg> {
     let own;
@@ -159,6 +179,19 @@ pub fn take(machine: &dyn Machine, sight: &Sight, taken: Option<&Pixels>) -> Don
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_part_is_cut_out() {
+        let area = |x, y, width, height| Area { x, y, width, height };
+        let pixels = Pixels {
+            width: 4,
+            height: 3,
+            bytes: (0..12u8).flat_map(|at| [at; 4]).collect(),
+        };
+        let part = cut(&pixels, area(10, 20, 4, 3), area(11, 21, 2, 2));
+        assert_eq!((part.width, part.height), (2, 2));
+        assert_eq!(part.bytes, [5, 6, 9, 10].map(|at| [at; 4]).concat());
+    }
 
     #[test]
     fn a_picture_is_as_large_as_the_model_reads() {

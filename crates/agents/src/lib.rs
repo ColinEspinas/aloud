@@ -15,6 +15,7 @@ pub mod process;
 pub mod registry;
 pub mod said;
 pub mod sign_in;
+mod spare;
 pub mod user_path;
 
 use futures::channel::mpsc;
@@ -59,13 +60,16 @@ pub struct Message {
     pub text: String,
     /// A picture in JPEG, for an agent that takes some.
     pub picture: Option<Vec<u8>>,
+    /// What is worth keeping of it later: what the user said, without the
+    /// screen they said it before. All of it when empty.
+    pub said: String,
 }
 
 impl From<&str> for Message {
     fn from(text: &str) -> Self {
         Self {
             text: text.into(),
-            picture: None,
+            ..Self::default()
         }
     }
 }
@@ -422,6 +426,16 @@ impl Session {
             Some(lines) => self.write(&lines).map(|()| true),
             None => Ok(false),
         }
+    }
+
+    /// Keeps the conversation short enough for the user never to wait for it
+    /// to be made so. To be called while nothing is asked of the agent, and
+    /// `busy` while something is about to be. Whether it went on in a
+    /// shorter copy: the agent knows what was said, and nothing of the
+    /// screens it was given.
+    pub fn tidy(&mut self, busy: bool) -> io::Result<bool> {
+        let (over, lines) = self.protocol.tidy(busy);
+        self.write(&lines).map(|()| over)
     }
 
     /// Asks the agent to stop the turn under way. Whether there is one,

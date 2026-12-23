@@ -16,6 +16,7 @@ pub struct PasswordInput {
     field: Entity<TextField>,
     shape: Shape,
     button_focused: bool,
+    labels: [SharedString; 2],
 }
 
 impl PasswordInput {
@@ -27,7 +28,15 @@ impl PasswordInput {
             field,
             shape: Shape::default(),
             button_focused: false,
+            labels: ["Show password".into(), "Hide password".into()],
         }
+    }
+
+    /// What the button says it does, in the application's language: show
+    /// what is typed, then hide it.
+    pub fn labels(mut self, show: impl Into<SharedString>, hide: impl Into<SharedString>) -> Self {
+        self.labels = [show.into(), hide.into()];
+        self
     }
 
     /// The shape of the button, which is the application's.
@@ -54,10 +63,11 @@ impl PasswordInput {
 impl RenderOnce for PasswordInput {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let hidden = self.field.read(cx).is_masked();
+        let [show, hide] = self.labels;
         let (icon, label) = if hidden {
-            (IconName::Eye, "Show password")
+            (IconName::Eye, show)
         } else {
-            (IconName::EyeSlash, "Hide password")
+            (IconName::EyeSlash, hide)
         };
         let field = self.field.clone();
         // The button is another one once it is pressed: a tooltip that was

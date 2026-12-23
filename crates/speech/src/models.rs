@@ -9,6 +9,16 @@ use std::{
 
 const RELEASES: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download";
 
+const QWEN: &str = "https://huggingface.co/Serveurperso/Qwen3-TTS-GGUF/resolve/main";
+
+/// Where the program that runs the voices of a graphics card is downloaded
+/// from, as an archive of the folder `natural`, with its SHA-256 and its
+/// size. Nobody publishes one yet: it is only looked for beside the
+/// application, and this is the one place to fill once somebody does.
+const PROGRAM: Option<(&str, &str, u64)> = None;
+/// The file it is.
+pub const SERVER: &str = if cfg!(windows) { "tts-server.exe" } else { "tts-server" };
+
 /// What former versions downloaded, and this one doesn't use.
 const FORMER: [&str; 1] = ["sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-320ms-int8-2026-06-11"];
 
@@ -23,14 +33,32 @@ pub enum Model {
     French,
     /// Tells speech from other sounds.
     Activity,
+    /// Speaks both languages as their own, on a graphics card.
+    Natural,
+    /// Turns what [`Model::Natural`] makes into sound.
+    NaturalCodec,
+    /// The program that runs them.
+    NaturalProgram,
 }
 
 impl Model {
+    pub const ALL: [Model; 7] = [
+        Model::Recogniser,
+        Model::Voice,
+        Model::French,
+        Model::Activity,
+        Model::Natural,
+        Model::NaturalCodec,
+        Model::NaturalProgram,
+    ];
+    /// All that a graphics card needs to speak.
+    pub const NATURAL: [Model; 3] = [Model::NaturalProgram, Model::NaturalCodec, Model::Natural];
+
     /// What the computer needs to hear and to speak by itself, in French
     /// with one of the voices of France.
-    pub fn needed(french: bool) -> [Model; 3] {
+    pub fn needed(french: bool) -> Vec<Model> {
         let voice = if french { Model::French } else { Model::Voice };
-        [Model::Activity, voice, Model::Recogniser]
+        vec![Model::Activity, voice, Model::Recogniser]
     }
 
     /// The folder or file it is, among the models.
@@ -40,6 +68,9 @@ impl Model {
             Model::Voice => "sherpa-onnx-supertonic-3-tts-int8-2026-05-11",
             Model::French => "pocket-french-int8",
             Model::Activity => "silero_vad.onnx",
+            Model::Natural => "qwen-talker-1.7b-base-Q8_0.gguf",
+            Model::NaturalCodec => "qwen-tokenizer-12hz-Q8_0.gguf",
+            Model::NaturalProgram => "natural",
         }
     }
 
@@ -54,12 +85,19 @@ impl Model {
                 self.name()
             ),
             Model::Activity => format!("{RELEASES}/asr-models/{}", self.name()),
+            Model::Natural | Model::NaturalCodec => format!("{QWEN}/{}", self.name()),
+            Model::NaturalProgram => PROGRAM.map(|(address, ..)| address).unwrap_or_default().into(),
         }
+    }
+
+    /// Whether it can be downloaded.
+    pub fn comes(self) -> bool {
+        self != Model::NaturalProgram || PROGRAM.is_some()
     }
 
     /// Whether it comes in an archive.
     pub fn archived(self) -> bool {
-        self != Model::Activity
+        !matches!(self, Model::Activity | Model::Natural | Model::NaturalCodec)
     }
 
     /// The SHA-256 of what is downloaded: what its publisher gives, or what
@@ -70,6 +108,9 @@ impl Model {
             Model::Voice => "82fa96f91c4ef8abaae3a14a3f4153facf88bed821d1f7331cec2700f432c427",
             Model::French => "e8ade9d1043dfec6e5d0e85770171cf5363d2def53196e9c19dbb1624095f9ef",
             Model::Activity => "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6",
+            Model::Natural => "4b9a33a236908dd9435a42f7a396e38038329d053b704342a6413c08544c4fda",
+            Model::NaturalCodec => "1883beeed99348fc35e23dd225e9082f93f6f8c109330a33d935baa8acdbfd94",
+            Model::NaturalProgram => PROGRAM.map(|(_, sha256, _)| sha256).unwrap_or_default(),
         }
     }
 
@@ -80,6 +121,9 @@ impl Model {
             Model::Voice => 128_774_318,
             Model::French => 85_977_560,
             Model::Activity => 643_854,
+            Model::Natural => 2_079_448_256,
+            Model::NaturalCodec => 291_150_624,
+            Model::NaturalProgram => PROGRAM.map(|(.., size)| size).unwrap_or_default(),
         }
     }
 
@@ -112,7 +156,8 @@ impl Model {
                 "voices/estelle.wav",
                 "voices/fabien.wav",
             ],
-            Model::Activity => &[],
+            Model::Activity | Model::Natural | Model::NaturalCodec => &[],
+            Model::NaturalProgram => &[SERVER],
         }
     }
 }
@@ -134,8 +179,25 @@ impl Models {
         self.0.join(model.name())
     }
 
+    /// The program that runs the voices of a graphics card: beside the
+    /// application, or downloaded.
+    pub fn program(&self) -> Option<PathBuf> {
+        let beside = std::env::current_exe().ok();
+        beside
+            .as_deref()
+            .and_then(Path::parent)
+            .map(|folder| folder.join(Model::NaturalProgram.name()))
+            .into_iter()
+            .chain([self.path(Model::NaturalProgram)])
+            .map(|folder| folder.join(SERVER))
+            .find(|program| program.is_file())
+    }
+
     /// Whether `model` is there, whole.
     pub fn has(&self, model: Model) -> bool {
+        if model == Model::NaturalProgram {
+            return self.program().is_some();
+        }
         let path = self.path(model);
         if model.files().is_empty() {
             return path.is_file();
@@ -144,9 +206,10 @@ impl Models {
     }
 
     /// Those of `needed` that are not there yet.
-    pub fn missing(&self, needed: [Model; 3]) -> Vec<Model> {
+    pub fn missing(&self, needed: &[Model]) -> Vec<Model> {
         needed
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|model| !self.has(*model))
             .collect()
     }
@@ -257,21 +320,21 @@ mod tests {
         let folder = tempfile::tempdir().expect("a folder");
         let models = Models::new(folder.path());
         let needed = Model::needed(false);
-        assert_eq!(models.missing(needed), needed);
+        assert_eq!(models.missing(&needed), needed);
         std::fs::write(models.path(Model::Activity), b"x").expect("written");
         std::fs::create_dir(models.path(Model::Voice)).expect("made");
         for file in &Model::Voice.files()[1..] {
             std::fs::write(models.path(Model::Voice).join(file), b"x").expect("written");
         }
-        assert_eq!(models.missing(needed), [Model::Voice, Model::Recogniser]);
-        assert_eq!(models.missing(Model::needed(true)), [Model::French, Model::Recogniser]);
+        assert_eq!(models.missing(&needed), [Model::Voice, Model::Recogniser]);
+        assert_eq!(models.missing(&Model::needed(true)), [Model::French, Model::Recogniser]);
     }
 
     #[test]
     fn a_download_that_isn_t_the_one_expected_is_not_kept() {
         let folder = tempfile::tempdir().expect("a folder");
         let models = Models::new(folder.path().join("models"));
-        for model in [Model::Activity, Model::Voice, Model::French, Model::Recogniser] {
+        for model in Model::ALL {
             let tried = models.download(model, |_, file| {
                 std::fs::write(file, b"something else").map_err(|error| error.to_string())
             });

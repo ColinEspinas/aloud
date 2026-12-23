@@ -10,14 +10,14 @@
 //! never the colour of the hover, which would hide it.
 
 use crate::{
-    ActiveTheme as _, Elevated as _, Glyph, Icon, IconName, ProgressRing, Tooltip, css_shadow,
+    ActiveTheme as _, Elevated as _, Glyph, Icon, IconName, ProgressRing, Spinner, Tooltip, css_shadow,
     elevation, focus,
     motion::{self, faded, mix},
     tokens,
 };
 use gpui::{
     AnyElement, App, BoxShadow, ClickEvent, ElementId, FocusHandle, FontWeight,
-    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, RenderOnce, Rgba,
+    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, RenderOnce, Rgba, Role,
     SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, point,
     prelude::FluentBuilder as _, px,
 };
@@ -146,6 +146,8 @@ pub struct Button {
     open: bool,
     caret: bool,
     progress: Option<f32>,
+    icon_size: Option<f32>,
+    busy: bool,
     tooltip: Option<(SharedString, Option<SharedString>)>,
     on_click: Option<ClickHandler>,
 }
@@ -170,6 +172,8 @@ impl Button {
             open: false,
             caret: false,
             progress: None,
+            icon_size: None,
+            busy: false,
             tooltip: None,
             on_click: None,
         }
@@ -279,6 +283,21 @@ impl Button {
         self
     }
 
+    /// The size of the icon, in pixels, where its button has one of its own
+    /// and not the one its size gives: a glyph that fills its box.
+    pub fn icon_size(mut self, size: f32) -> Self {
+        self.icon_size = Some(size);
+        self
+    }
+
+    /// What the button asked for is under way, and nobody knows for how
+    /// long: a spinner takes the icon's place, and a press does nothing. The
+    /// button keeps its width and the keys.
+    pub fn busy(mut self, busy: bool) -> Self {
+        self.busy = busy;
+        self
+    }
+
     /// Names the button when hovered, with the key that does the same.
     pub fn tooltip(
         mut self,
@@ -327,13 +346,16 @@ impl RenderOnce for Button {
             (_, true, false) => colors.ink_2,
             _ => colors.ink,
         };
-        let icon_size = if square {
+        let icon_size = if let Some(size) = self.icon_size {
+            size
+        } else if square {
             self.size.lone_icon()
         } else {
             self.size.text()
         };
 
         let ring = ElementId::NamedChild(Arc::new(self.id.clone()), "ring".into());
+        let spin = ElementId::NamedChild(Arc::new(self.id.clone()), "spinner".into());
         // A button that does nothing takes no keys.
         let reachable = self.tab_stop && !self.disabled && self.on_click.is_some();
         // Keys its caller keeps are the caller's to hear.
@@ -344,8 +366,15 @@ impl RenderOnce for Button {
         };
         let focused = self.focused || focus::shows(&keys, window);
 
+        // What a screen reader says: the label, or what names an icon.
+        let name = self
+            .label
+            .clone()
+            .or_else(|| self.tooltip.as_ref().map(|(name, _)| name.clone()));
         div()
             .id(self.id)
+            .role(Role::Button)
+            .when_some(name, |button, name| button.aria_label(name))
             .track_focus(&keys)
             // A press of the pointer leaves the keys where they were.
             .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
@@ -439,6 +468,10 @@ impl RenderOnce for Button {
                     })
             })
             .when_some(self.icon, |button, icon| {
+                if self.busy {
+                    let spinner = Spinner::new(spin).size(px(icon_size)).color(resting_text);
+                    return button.child(spinner);
+                }
                 let icon = Icon::new(icon).size(px(icon_size));
                 let icon = match self.icon_color {
                     Some(color) => icon.color(color),
@@ -484,7 +517,7 @@ impl RenderOnce for Button {
                 },
             )
             .when_some(
-                self.on_click.filter(|_| !self.disabled),
+                self.on_click.filter(|_| !self.disabled && !self.busy),
                 |button, handler| button.on_click(handler),
             )
     }

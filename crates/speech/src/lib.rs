@@ -10,6 +10,7 @@
 //!   to be cut while they look for a word;
 //! - [`pieces`] cuts an answer, as it is written, into what is said at once;
 //! - [`voices`] says those pieces, on this computer or with ElevenLabs;
+//! - [`samples`] are the recordings of the voices, for the user to choose one;
 //! - [`models`] is what is downloaded for the computer to hear and speak by
 //!   itself.
 //!
@@ -22,6 +23,7 @@ pub mod ending;
 pub mod hearing;
 pub mod models;
 pub mod pieces;
+pub mod samples;
 pub mod turns;
 pub mod voices;
 
