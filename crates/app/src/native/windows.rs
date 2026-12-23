@@ -32,11 +32,12 @@ use windows::{
             },
             Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
             WindowsAndMessaging::{
-                GWL_EXSTYLE, GWL_STYLE, GetCursorPos, GetForegroundWindow, GetSystemMetrics,
+                ASFW_ANY, AllowSetForegroundWindow, GWL_EXSTYLE, GWL_STYLE, GetCursorPos, GetForegroundWindow, GetSystemMetrics,
                 GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, IsWindow, IsWindowVisible,
                 MA_NOACTIVATE, MONITORINFOF_PRIMARY, PostMessageW, SM_SWAPBUTTON, SW_HIDE,
                 SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_SHOWWINDOW, SendMessageW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
                 SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+                SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
                 WM_APP, WM_DPICHANGED, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_PAINT, WS_EX_LAYERED,
                 WS_EX_NOACTIVATE, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
             },
@@ -311,6 +312,21 @@ impl Native {
         unsafe { SendMessageW(self.handle(), FRAME, None, None) };
     }
 
+    /// As `draws_for`, for a window that isn't told of its frames: a picture's.
+    #[cfg(feature = "pictures")]
+    pub fn is_drawn_for(self, scale: f32, area: Area) {
+        let dots = (scale * 96.).round() as usize;
+        let rect =
+            RECT { left: area.x, top: area.y, right: area.x + area.width, bottom: area.y + area.height };
+        // SAFETY: the window is this thread's own: `rect` is read during the
+        // call.
+        unsafe {
+            let there = LPARAM(&raw const rect as isize);
+            SendMessageW(self.handle(), WM_DPICHANGED, Some(WPARAM(dots | dots << 16)), Some(there));
+        }
+        self.place(area);
+    }
+
     /// Has the window, and nothing else, take the main button as down, up, or
     /// the pointer as there: `at` is counted in the pixels of the desktop.
     #[cfg(feature = "pictures")]
@@ -422,6 +438,28 @@ pub fn is_down(key: Key) -> bool {
     };
     // SAFETY: it takes nothing of this program's.
     unsafe { GetAsyncKeyState(i32::from(key.0)) < 0 }
+}
+
+/// Has Windows let the copy that runs already take the keyboard, as this one,
+/// which the user just started, could.
+pub fn lets_another_answer() {
+    // SAFETY: it takes nothing of this program's.
+    let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+}
+
+/// Whether the user turned off the animations of Windows.
+pub fn reduces_motion() -> bool {
+    let mut moves = BOOL::from(true);
+    // SAFETY: `moves` is what this one writes to, during the call only.
+    let told = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&raw mut moves).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS::default(),
+        )
+    };
+    told.is_ok() && !moves.as_bool()
 }
 
 /// What the screen on that output is known by, looked up again now and then:

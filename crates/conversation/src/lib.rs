@@ -6,14 +6,25 @@
 //! its own, and shows a [`talk::View`] of it to the window.
 
 mod acting;
+mod beside;
+mod itself;
+mod waits;
 pub mod approval;
+mod attention;
 mod consent;
 pub mod engine;
-mod french;
+pub mod french;
 pub mod instructions;
+mod kept;
+pub mod library;
+mod name;
+pub mod notes;
+pub mod own;
+pub mod remembers;
 pub mod settings;
 mod subtitles;
 pub mod talk;
+pub mod under_way;
 pub mod writing;
 
 pub use engine::{Command, Engine};

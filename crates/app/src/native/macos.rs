@@ -9,7 +9,7 @@ use gpui::Window;
 use objc2::{MainThreadMarker, rc::Retained};
 use objc2_app_kit::{
     NSColor, NSEvent, NSPopUpMenuWindowLevel, NSScreen, NSView, NSWindow, NSWindowAnimationBehavior,
-    NSWindowCollectionBehavior, NSWindowOrderingMode, NSWindowStyleMask,
+    NSWindowCollectionBehavior, NSWindowOrderingMode, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -216,6 +216,14 @@ pub fn is_down(key: Key) -> bool {
     };
     // SAFETY: it takes nothing of this program's.
     unsafe { CGEventSourceKeyState(HARDWARE, key) }
+}
+
+/// macOS starts no second copy: it tells the first one.
+pub fn lets_another_answer() {}
+
+/// Whether the user asked macOS for less motion.
+pub fn reduces_motion() -> bool {
+    NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
 }
 
 /// `free` without what is over `top`: a menu bar that hides leaves its room,

@@ -3,7 +3,7 @@
 
 use agents::AgentKind;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use speech::{Language, voices::Manner};
 use std::{
     collections::BTreeMap,
@@ -43,6 +43,18 @@ pub enum Pace {
     #[default]
     Usual,
     Fast,
+}
+
+/// When what the user says is for it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Listens {
+    #[default]
+    Always,
+    /// Once it hears its name.
+    Named,
+    /// Only while its key is held.
+    Held,
 }
 
 /// How long the answers are.
@@ -120,9 +132,6 @@ pub struct Settings {
     pub reading: Reading,
     /// The answers are written on the screen instead of said.
     pub writes: bool,
-    /// The keys that go from answers said to answers written and back, from
-    /// any program, or nothing.
-    pub writes_shortcut: String,
     /// How the user wants to be talked to, in their words.
     pub style: String,
     /// The silence that ends what the user says, in milliseconds.
@@ -139,9 +148,6 @@ pub struct Settings {
     pub speakers: Option<String>,
     /// The microphone is off until it is turned on.
     pub starts_muted: bool,
-    /// The keys that open and close the microphone from any program, or
-    /// nothing.
-    pub shortcut: String,
     /// Where the pill was last put, which is where it is on a screen it was
     /// never on. A version from before it went everywhere would refuse all the
     /// settings for a place it doesn't know: it finds none under the old name.
@@ -154,6 +160,16 @@ pub struct Settings {
     /// main one.
     pub screen: Option<String>,
     pub orb: Orb,
+    pub listens: Listens,
+    /// The name it wakes at.
+    pub name: String,
+    /// The one key: held, it listens; pressed once, it is quiet, or listens
+    /// again. Nothing when there is none.
+    pub key: String,
+    /// What it never looks at: words of a window's title, or of its program.
+    pub private: Vec<String>,
+    /// The user was told, once, that who is written down must know of it.
+    pub told_others: bool,
     /// `light`, `dark`, or the system's.
     pub theme: String,
 }
@@ -177,13 +193,6 @@ impl Default for Settings {
             manner: Manner::default(),
             reading: Reading::default(),
             writes: false,
-            // Some macOS 15 refuse those held with Option and Shift alone.
-            writes_shortcut: if cfg!(target_os = "macos") {
-                "ctrl+alt+t"
-            } else {
-                "alt+shift+t"
-            }
-            .into(),
             style: String::new(),
             patience: 400,
             interruptible: true,
@@ -194,11 +203,16 @@ impl Default for Settings {
             microphone: None,
             speakers: None,
             starts_muted: false,
-            shortcut: "ctrl+shift+space".into(),
             place: Place::default(),
             seats: BTreeMap::new(),
             screen: None,
             orb: Orb::default(),
+            listens: Listens::default(),
+            name: "Aloud".into(),
+            // The keyboard of a MacBook has no Ctrl at its right.
+            key: if cfg!(target_os = "macos") { "right-option" } else { "right-ctrl" }.into(),
+            private: Vec::new(),
+            told_others: false,
             theme: "system".into(),
         }
     }
@@ -226,6 +240,15 @@ impl Settings {
                 self.voice = voice;
             }
             Language::French => self.voice_in_french = Some(voice),
+        }
+    }
+
+    /// It listens then from now on. When only its key has it listen, it has
+    /// one: nothing would.
+    pub fn listens_when(&mut self, listens: Listens) {
+        self.listens = listens;
+        if listens == Listens::Held && self.key.is_empty() {
+            self.key = Self::default().key;
         }
     }
 
@@ -260,7 +283,18 @@ impl Settings {
             return Self::default();
         };
         let kept = serde_json::from_slice(&text).map(followed);
-        kept.and_then(serde_json::from_value).unwrap_or_else(|error| {
+        let read = kept.and_then(|kept| {
+            let settings = serde_json::from_value(kept.clone());
+            settings.map_err(|error| (error, kept)).or_else(|(error, kept)| {
+                let Value::Object(kept) = kept else { return Err(error) };
+                log::warn!("settings: a part of {} can't be read: {error}", file.display());
+                // As it was: the next change of a setting writes it again.
+                let _ = std::fs::copy(file, file.with_extension("unreadable.json"));
+                let reads = |kept: &Map<String, Value>| Self::deserialize(kept).is_ok();
+                serde_json::from_value(Value::Object(readable(kept, &reads)))
+            })
+        });
+        read.unwrap_or_else(|error| {
             log::warn!("settings: {} can't be read: {error}", file.display());
             // Kept aside: it is the user's.
             let _ = std::fs::rename(file, file.with_extension("unreadable.json"));
@@ -282,15 +316,44 @@ impl Settings {
     }
 }
 
+/// What `reads` of `kept`, one value after the other: one that doesn't takes
+/// none of the others with it, nor of those it is with.
+fn readable(kept: Map<String, Value>, reads: &dyn Fn(&Map<String, Value>) -> bool) -> Map<String, Value> {
+    let mut good = Map::new();
+    for (name, value) in kept {
+        let with = |value: Value| {
+            let mut all = good.clone();
+            all.insert(name.clone(), value);
+            all
+        };
+        let whole = with(value.clone());
+        if reads(&whole) {
+            good = whole;
+            continue;
+        }
+        if let Value::Object(value) = value {
+            let part = readable(value, &|part| reads(&with(Value::Object(part.clone()))));
+            let part = with(Value::Object(part));
+            if reads(&part) {
+                good = part;
+            }
+        }
+    }
+    good
+}
+
 /// Settings as they were kept, with those that have changed since put as
 /// they are now.
 fn followed(mut kept: Value) -> Value {
+    let Some(settings) = kept.as_object_mut() else { return kept };
     // Answers only written were a way of reading them aloud: none of it.
-    if let Some(settings) = kept.as_object_mut()
-        && settings.get("reading").is_some_and(|reading| reading == "nothing")
-    {
+    if settings.get("reading").is_some_and(|reading| reading == "nothing") {
         settings.remove("reading");
         settings.insert("writes".into(), true.into());
+    }
+    // There were keys for the microphone, or none: now it is one key, or none.
+    if settings.get("shortcut").is_some_and(|keys| keys == "") && !settings.contains_key("key") {
+        settings.insert("key".into(), "".into());
     }
     kept
 }
@@ -349,6 +412,24 @@ mod tests {
     }
 
     #[test]
+    fn the_two_shortcuts_there_were_are_one_key() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let file = folder.path().join("settings.json");
+        let read = |kept: &str| {
+            std::fs::write(&file, kept).expect("written");
+            let settings = Settings::read(&file);
+            assert_eq!(settings.patience, 700);
+            assert!(!folder.path().join("settings.unreadable.json").exists());
+            settings.key
+        };
+        let usual = Settings::default().key;
+        assert_eq!(read(r#"{ "shortcut": "ctrl+shift+m", "writes_shortcut": "", "patience": 700 }"#), usual);
+        // Who wanted no keys for the microphone wants none now.
+        assert_eq!(read(r#"{ "shortcut": "", "writes_shortcut": "alt+shift+t", "patience": 700 }"#), "");
+        assert_eq!(read(r#"{ "shortcut": "", "key": "f13", "patience": 700 }"#), "f13");
+    }
+
+    #[test]
     fn the_pill_is_where_it_was_put_on_each_screen() {
         let folder = tempfile::tempdir().expect("a folder");
         let file = folder.path().join("settings.json");
@@ -373,6 +454,35 @@ mod tests {
             let told = serde_json::to_string(&place).expect("a name");
             assert_eq!(serde_json::from_str::<Place>(&told).expect("a place"), place);
         }
+    }
+
+    #[test]
+    fn a_value_that_can_t_be_read_loses_only_itself() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let file = folder.path().join("settings.json");
+        let text = r#"{
+            "patience": 700, "orb": "Cloud", "style": "Dry.", "acts": "maybe",
+            "seats": { "one": "left", "two": "under" },
+            "options": { "claude-code": { "model": "sonnet", "effort": 3 }, "codex": 4 },
+            "manner": { "speed": "quick", "language": "french" },
+            "screen": 2, "writes": true
+        }"#;
+        std::fs::write(&file, text).expect("written");
+        let settings = Settings::read(&file);
+        assert_eq!((settings.patience, settings.style.as_str(), settings.writes), (700, "Dry.", true));
+        assert_eq!((settings.orb, settings.acts, &settings.screen), (Orb::default(), true, &None));
+        assert_eq!(settings.seats, BTreeMap::from([("one".to_string(), Place::TopLeft)]));
+        let model = BTreeMap::from([("model".to_string(), "sonnet".to_string())]);
+        assert_eq!(settings.options, BTreeMap::from([("claude-code".to_string(), model)]));
+        assert_eq!(settings.manner, Manner { language: Language::French, ..Manner::default() });
+        // It is the user's, all of it.
+        let aside = folder.path().join("settings.unreadable.json");
+        assert_eq!(std::fs::read_to_string(&aside).expect("kept"), text);
+        // Nothing is kept aside of what can be read.
+        std::fs::remove_file(&aside).expect("removed");
+        settings.write(&file).expect("written");
+        assert_eq!(Settings::read(&file), settings);
+        assert!(!aside.exists());
     }
 
     #[test]

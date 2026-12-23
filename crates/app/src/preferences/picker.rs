@@ -4,6 +4,7 @@
 
 mod wave;
 
+use super::row::SettingRow;
 use crate::{choice::Choice, home::Home};
 use conversation::{
     Command, Settings, Status,
@@ -11,7 +12,7 @@ use conversation::{
     settings::Voice,
 };
 use fndn::{
-    ActiveTheme as _, Button, ButtonSize, ButtonVariant, CardBody, Dialog, GlideList, Icon,
+    ActiveTheme as _, Button, ButtonSize, ButtonVariant, Dialog, GlideList, Icon,
     IconName, PasswordInput, Progress, ProgressRing, RingSize, ScrollArea, SegmentedControl, Select,
     Spinner, Tag, TagSize, TextField, focus,
     motion::CubicBezier,
@@ -593,72 +594,52 @@ impl Picker {
     }
 
     /// The voice that speaks now, and the button to change it.
-    fn current(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn current(&self, cx: &mut Context<Self>) -> SettingRow {
         let home = self.home.read(cx);
-        let colors = cx.theme().colors();
         let l = home.language();
         let choice = Choice::of(&home.settings, l);
         let name = self.name(&choice);
-        let need = Need::of(&choice);
-        let problem = (need == Need::Account).then(|| self.problem(cx)).flatten();
-        let what = match need {
-            Need::Computer => l.pick("Runs on any computer", "Marche sur tous les ordinateurs"),
-            Need::Card => l.pick("Runs on your graphics card", "Marche sur votre carte graphique"),
-            Need::Account => l.pick("Paid, with ElevenLabs", "Payante, avec ElevenLabs"),
+        let problem = (Need::of(&choice) == Need::Account)
+            .then(|| self.problem(cx))
+            .flatten();
+        let speaks = match (
+            choice.knows(Language::English),
+            choice.knows(Language::French),
+        ) {
+            (true, true) => l.pick("English and French", "anglais et français"),
+            (true, false) => l.pick("English", "anglais"),
+            _ => l.pick("French", "français"),
         };
-        let playing = self.playing.as_ref().filter(|playing| !self.open && playing.is(&choice, l));
-        let line = div().flex().items_center().h(px(20.));
-        let line = match (playing, problem) {
-            (Some(playing), _) => line.child(playing.wave()),
-            (None, Some(problem)) => line.text_color(colors.red).child(problem),
-            (None, None) => line
-                .gap(px(6.))
-                .text_color(colors.ink_2)
-                .child(Icon::new(need.icon()).size(px(14.)).color(colors.ink_3))
-                .child(what),
-        };
-        let words = div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w_0()
-            .gap(px(tokens::SPACE_1))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(tokens::SPACE_2))
-                    .text_color(colors.ink)
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(name.clone()),
-                    )
-                    .child(languages(&choice, l)),
-            )
-            .child(line.text_size(px(tokens::TEXT_SM)));
+        let playing = self
+            .playing
+            .as_ref()
+            .filter(|playing| !self.open && playing.is(&choice, l));
         let this = cx.entity().downgrade();
-        CardBody::new()
-            .divided(true)
+        let controls = div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(tokens::SPACE_3))
-                    .child(self.play_button("hear", &choice, l, &name, ButtonSize::Md, cx))
-                    .child(rise(words, format!("current-{name}").into(), 0, cx))
-                    .child(
-                        Button::new("change-voice")
-                            .label(l.pick("Change", "Changer"))
-                            .size(ButtonSize::Md)
-                            .on_click(move |_, _, cx| {
-                                let _ = this.update(cx, |this, cx| this.show(cx));
-                            }),
-                    ),
+                self.play_button("hear", &choice, l, &name, ButtonSize::Sm, cx)
+                    .variant(ButtonVariant::Ghost)
+                    .muted(),
             )
-            .into_any_element()
+            .child(
+                Button::new("change-voice")
+                    .label(l.pick("Change", "Changer"))
+                    .size(ButtonSize::Sm)
+                    .on_click(move |_, _, cx| {
+                        let _ = this.update(cx, |this, cx| this.show(cx));
+                    }),
+            );
+        SettingRow::new(
+            l.pick("Voice", "Voix"),
+            format!("{name}, {speaks}"),
+            controls,
+        )
+        .problem(problem)
+        .instead(playing.map(Playing::wave))
+        .divided(true)
     }
 
     fn name(&self, choice: &Choice) -> SharedString {
@@ -684,7 +665,14 @@ impl Picker {
             Account::Failed(Failure::Unreachable) => {
                 l.pick("ElevenLabs can't be reached.", "ElevenLabs est injoignable.")
             }
-            Account::Failed(Failure::Other(why)) => return Some(why.clone().into()),
+            // In its own words, whatever the user's language.
+            Account::Failed(Failure::Other(why)) => {
+                let told = l.pick(
+                    format!("ElevenLabs answered: {why}"),
+                    format!("ElevenLabs a répondu : « {why} »"),
+                );
+                return Some(told.into());
+            }
             _ if home.key_lost => l.pick(
                 "The system didn't keep the key: it works until you quit.",
                 "Le système n'a pas gardé la clé : elle marche jusqu'à la fermeture.",
@@ -825,7 +813,7 @@ impl Picker {
             .flex_col()
             .gap(px(6.))
             .px(px(tokens::SPACE_1))
-            .child(Progress::new("natural-comes", Some(part)).color(colors.orange))
+            .child(Progress::new("natural-comes", Some(part)).named(far.clone()).color(colors.orange))
             .child(small(colors.ink_2).px_0().child(far));
         Some(rise(far, "natural-comes-in".into(), 0, cx))
     }

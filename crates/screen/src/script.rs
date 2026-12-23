@@ -86,12 +86,80 @@ pub enum Step {
     },
     Path(Vec<(f64, f64)>, Color),
     Clear,
+    /// Shows this step to the user, who does it themselves.
+    Teach(Option<Target>, Lesson),
     /// Does what was left when the user spoke, as it was written.
     Continue,
+    /// Writes down what is said around the user, from now on.
+    Notes,
+    /// Adds this to what is written down.
+    Jot(String),
     /// What the user asked is done.
     Done,
+    /// Nothing on the screen: the application itself does it.
+    Own(Own),
     /// A line that names a step but can't be read, and why.
     Wrong(String, &'static str),
+}
+
+/// What the user is to be told of once it has come.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Awaited {
+    /// Something of the window with this title.
+    Window(String, Sign),
+    /// This file is there, and nothing more is written in it.
+    File(String),
+    /// This program has ended.
+    Program(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Sign {
+    /// This is written in it.
+    Has(String),
+    /// This isn't any more.
+    Lacks(String),
+    Closes,
+    /// Its picture doesn't change any more.
+    Still,
+}
+
+/// What the agent asks of the application itself. It can with no screen too.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Own {
+    /// Keeps this in mind, from one conversation to the next.
+    Remember(String),
+    /// No longer. "everything" is all there is.
+    Forget(String),
+    /// Changes a setting of its own, by its name and what it is to be. Both
+    /// are empty when it asks which there are.
+    Setting(String, String),
+    /// Goes on with an earlier conversation, by what the user says of it.
+    Resume(String),
+    /// Has something done in the window with this title, while the user goes
+    /// on elsewhere: what it is called, and all there is to know of it.
+    Behind {
+        window: String,
+        name: String,
+        task: String,
+    },
+    /// Tells the user this once what it is about has come, or that it has
+    /// when there is nothing to tell.
+    When(Awaited, String),
+    /// Tells them this at that time, as it was written.
+    Remind(String, String),
+    /// Ends one of these, by the name it has.
+    End(String),
+}
+
+/// One step of what the user learns to do themselves.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Lesson {
+    pub text: String,
+    /// Which it is, of how many.
+    pub far: Option<(usize, usize)>,
+    /// What they learn to do, when it is said.
+    pub name: Option<String>,
 }
 
 /// A part of what the agent writes.
@@ -101,15 +169,25 @@ pub enum Part {
     Do(Step),
 }
 
-const VERBS: [&str; 23] = [
+const VERBS: [&str; 24] = [
     "click", "move", "drag", "scroll", "type", "set", "key", "open", "front", "minimize",
     "maximize", "restore", "close", "wait", "look", "read", "ask", "circle", "box", "highlight",
-    "arrow", "note", "draw",
+    "arrow", "note", "draw", "teach",
 ];
 const ALONE: [&str; 3] = ["clear", "continue", "done"];
+/// Those the application does by itself, with a screen or not.
+const OWN: [&str; 11] = [
+    "remember", "forget", "setting", "settings", "resume", "notes", "jot", "behind", "when", "remind", "end",
+];
 
-fn names_a_step(verb: &str) -> bool {
-    VERBS.contains(&verb) || ALONE.contains(&verb)
+/// The names of the steps there are, or of the application's `own` only.
+fn verbs(own: bool) -> impl Iterator<Item = &'static str> {
+    let screen = VERBS.iter().chain(&ALONE).filter(move |_| !own);
+    screen.chain(&OWN).copied()
+}
+
+fn names_a_step(verb: &str, own: bool) -> bool {
+    verbs(own).any(|known| known == verb)
 }
 
 /// Tells the steps from the words, whatever pieces they come in.
@@ -122,9 +200,16 @@ pub struct Splitter {
     begun: bool,
     /// Inside a block of code: what is there is shown, never done.
     code: bool,
+    /// It was told of no screen: only of what the application itself does.
+    own: bool,
 }
 
 impl Splitter {
+    /// For an agent that isn't given the screen, unless it `acts` on it.
+    pub fn of(acts: bool) -> Self {
+        Self { own: !acts, ..Self::default() }
+    }
+
     pub fn push(&mut self, text: &str) -> Vec<Part> {
         let mut parts = Vec::new();
         for piece in text.split_inclusive('\n') {
@@ -144,7 +229,7 @@ impl Splitter {
         if !self.kept.is_empty() {
             self.line(&mut parts);
         }
-        *self = Self::default();
+        *self = Self::of(!self.own);
         joined(parts)
     }
 
@@ -161,7 +246,7 @@ impl Splitter {
             parts.push(Part::Words(line));
             return;
         }
-        match step_in(&line, begun) {
+        match step_in(&line, begun, self.own) {
             Some((before, step)) => {
                 if !before.trim().is_empty() {
                     parts.push(Part::Words(before.to_string()));
@@ -181,13 +266,13 @@ impl Splitter {
             return;
         }
         let from = if self.begun {
-            slash(&self.kept)
+            slash(&self.kept, self.own)
         } else {
             let blank = self.kept.len() - unmarked(&self.kept).len();
             if self.kept[blank..].is_empty() || self.kept[blank..].starts_with('/') {
-                may_be_a_step(&self.kept[blank..]).then_some(0)
+                may_be_a_step(&self.kept[blank..], self.own).then_some(0)
             } else {
-                slash(&self.kept)
+                slash(&self.kept, self.own)
             }
         };
         let kept = match from {
@@ -220,30 +305,30 @@ fn unmarked(line: &str) -> &str {
 }
 
 /// Whether `text`, from a slash on, may still become a step.
-fn may_be_a_step(text: &str) -> bool {
+fn may_be_a_step(text: &str, own: bool) -> bool {
     let Some(said) = text.strip_prefix('/') else {
         return text.is_empty();
     };
     let verb: String = said.chars().take_while(char::is_ascii_alphabetic).collect();
     if verb.len() < said.len() {
-        return names_a_step(&verb) && said[verb.len()..].starts_with([' ', '\t', '`', '\r']);
+        return names_a_step(&verb, own) && said[verb.len()..].starts_with([' ', '\t', '`', '\r']);
     }
-    VERBS.iter().chain(&ALONE).any(|known| known.starts_with(verb.as_str()))
+    verbs(own).any(|known| known.starts_with(verb.as_str()))
 }
 
 /// Where a step may begin after words, on the same line.
-fn slash(text: &str) -> Option<usize> {
+fn slash(text: &str, own: bool) -> Option<usize> {
     text.match_indices([' ', '\t'])
         .map(|(at, _)| at)
-        .find(|at| text[at + 1..].starts_with('/') && may_be_a_step(&text[at + 1..]))
+        .find(|at| text[at + 1..].starts_with('/') && may_be_a_step(&text[at + 1..], own))
         .or_else(|| text.ends_with([' ', '\t']).then(|| text.len() - 1))
 }
 
 /// The step in a whole line, and the words before it.
-fn step_in(line: &str, begun: bool) -> Option<(&str, Step)> {
+fn step_in(line: &str, begun: bool, own: bool) -> Option<(&str, Step)> {
     let whole = line.trim_end();
     if !begun && unmarked(whole).starts_with('/') {
-        return Some(("", read(unmarked(whole))?));
+        return Some(("", read(unmarked(whole), own)?));
     }
     // After words on the line, only one that reads well: the words may be
     // about a step.
@@ -251,17 +336,17 @@ fn step_in(line: &str, begun: bool) -> Option<(&str, Step)> {
         .match_indices([' ', '\t'])
         .filter(|(at, _)| whole[at + 1..].starts_with('/'))
         .find_map(|(at, _)| {
-            let step = read(&whole[at + 1..])?;
+            let step = read(&whole[at + 1..], own)?;
             (!matches!(step, Step::Wrong(..))).then(|| (&line[..at], step))
         })
 }
 
 /// Reads a line that begins with a slash. `None` when it names no step.
-fn read(line: &str) -> Option<Step> {
+fn read(line: &str, own: bool) -> Option<Step> {
     let said = line.strip_prefix('/')?.trim_end_matches('`').trim_end();
     let verb: String = said.chars().take_while(char::is_ascii_alphabetic).collect();
     let rest = &said[verb.len()..];
-    if !names_a_step(&verb) || !(rest.is_empty() || rest.starts_with([' ', '\t'])) {
+    if !names_a_step(&verb, own) || !(rest.is_empty() || rest.starts_with([' ', '\t'])) {
         return None;
     }
     let rest = rest.trim();
@@ -270,6 +355,7 @@ fn read(line: &str) -> Option<Step> {
 
 const A_TARGET: &str = "it needs a target, #12 or 640,400";
 const A_TEXT: &str = "its text needs to be between two quotes, on one line";
+const AWAITED: &str = "it needs a window, its sign and what to say: \"Export\" has \"100 %\" \"The export is over\"";
 
 fn step(verb: &str, rest: &str) -> Result<Step, &'static str> {
     let mut words = Words::of(rest);
@@ -420,9 +506,66 @@ fn step(verb: &str, rest: &str) -> Result<Step, &'static str> {
             }
             Step::Path(points, words.label().1)
         }
+        "behind" => {
+            let [window, name, task] = words
+                .texts()
+                .ok_or("it needs a window, a name and the task, each between two quotes")?;
+            Step::Own(Own::Behind { window, name, task })
+        }
+        "end" => Step::Own(Own::End(words.text().filter(|name| !name.trim().is_empty()).ok_or(A_TEXT)?)),
+        "teach" => {
+            let at = words.target();
+            let (text, far) = match words.counted() {
+                Some((text, far)) => (Some(text), Some(far)),
+                None => (words.text(), None),
+            };
+            let text = text.filter(|text| !text.trim().is_empty()).ok_or(A_TEXT)?;
+            Step::Teach(at, Lesson { text, far, name: words.text().filter(|name| !name.trim().is_empty()) })
+        }
+        "when" => {
+            let of = words.peek().to_lowercase();
+            if matches!(of.as_str(), "file" | "program") {
+                words.pass(words.peek());
+                let [what, say] = words.said_or_not().ok_or(AWAITED)?;
+                let what = if of == "file" {
+                    // No path has a new line in it.
+                    Awaited::File(what.replace('\n', "\\n").replace('\t', "\\t"))
+                } else {
+                    Awaited::Program(what)
+                };
+                return Ok(Step::Own(Own::When(what, say)));
+            }
+            let window = words.quoted().filter(|window| !window.trim().is_empty()).ok_or(AWAITED)?;
+            let (sign, say) = match words.word().as_deref() {
+                Some(sign @ ("has" | "lacks")) => {
+                    let [text, say] = words.said_or_not().ok_or(AWAITED)?;
+                    (if sign == "has" { Sign::Has(text) } else { Sign::Lacks(text) }, say)
+                }
+                Some("closes") => (Sign::Closes, words.text().unwrap_or_default()),
+                Some("still") => (Sign::Still, words.text().unwrap_or_default()),
+                _ => return Err(AWAITED),
+            };
+            Step::Own(Own::When(Awaited::Window(window, sign), say))
+        }
+        "remind" => {
+            const NEEDS: &str = "it needs a time, then what to say between two quotes";
+            let when = words.left.find(['"', '“']).map(|at| words.left[..at].trim()).ok_or(NEEDS)?;
+            words.pass(when);
+            let say = words.text().filter(|say| !say.trim().is_empty() && !when.is_empty()).ok_or(NEEDS)?;
+            Step::Own(Own::Remind(when.to_lowercase(), say))
+        }
         "clear" => Step::Clear,
         "continue" => Step::Continue,
+        "notes" => Step::Notes,
+        "jot" => Step::Jot(words.text().ok_or(A_TEXT)?),
         "done" => Step::Done,
+        "remember" => Step::Own(Own::Remember(words.text().ok_or(A_TEXT)?)),
+        "forget" => Step::Own(Own::Forget(words.text().ok_or(A_TEXT)?)),
+        "setting" | "settings" => {
+            let name = words.word().unwrap_or_default();
+            Step::Own(Own::Setting(name, words.text().unwrap_or_default()))
+        }
+        "resume" => Step::Own(Own::Resume(words.text().unwrap_or_default())),
         _ => return Err("there is no such step"),
     };
     Ok(step)
@@ -495,6 +638,58 @@ impl<'a> Words<'a> {
         let after = &inside[end..];
         self.left = after[after.chars().next()?.len_utf8()..].trim_start();
         Some(unescaped(&inside[..end]))
+    }
+
+    /// The text between two quotes that which it is of how many comes after:
+    /// `"Press it" 1/4`.
+    fn counted(&mut self) -> Option<(String, (usize, usize))> {
+        let inside = self.left.strip_prefix(['"', '“'])?;
+        for (at, quote) in inside.match_indices(['"', '”']) {
+            let after = inside[at + quote.len()..].trim_start();
+            let word = after.split_whitespace().next().unwrap_or_default();
+            let far = word.split_once('/').and_then(|(is, of)| Some((is.parse().ok()?, of.parse().ok()?)));
+            if let Some(far) = far {
+                self.left = after[word.len()..].trim_start();
+                return Some((unescaped(&inside[..at]), far));
+            }
+        }
+        None
+    }
+
+    /// The text up to the first quote that a space comes after.
+    fn quoted(&mut self) -> Option<String> {
+        let inside = self.left.strip_prefix(['"', '“'])?;
+        let (at, quote) = inside.match_indices(['"', '”']).find(|(at, quote)| {
+            !inside[..*at].ends_with('\\') && inside[at + quote.len()..].starts_with(char::is_whitespace)
+        })?;
+        self.left = inside[at + quote.len()..].trim_start();
+        Some(unescaped(&inside[..at]))
+    }
+
+    /// Two texts, or the first alone.
+    fn said_or_not(&mut self) -> Option<[String; 2]> {
+        self.texts().or_else(|| Some([self.text().filter(|text| !text.trim().is_empty())?, String::new()]))
+    }
+
+    /// As many texts, each between its own quotes. Only the last may have
+    /// some inside that aren't marked.
+    fn texts<const MANY: usize>(&mut self) -> Option<[String; MANY]> {
+        let mut texts = Vec::with_capacity(MANY);
+        for _ in 1..MANY {
+            let inside = self.left.strip_prefix(['"', '“'])?;
+            let (at, quote) = inside.match_indices(['"', '”']).find(|(at, quote)| {
+                !inside[..*at].ends_with('\\')
+                    && inside[at + quote.len()..].trim_start().starts_with(['"', '“'])
+            })?;
+            texts.push(unescaped(&inside[..at]));
+            self.left = inside[at + quote.len()..].trim_start();
+        }
+        if !self.left.starts_with(['"', '“']) {
+            return None;
+        }
+        texts.push(self.text()?);
+        let whole = texts.iter().all(|text| !text.trim().is_empty());
+        texts.try_into().ok().filter(|_| whole)
     }
 
     /// A text that may be there, and a color.
@@ -583,8 +778,19 @@ impl Step {
             Self::Ask(what) => format!("/ask \"{}\"", short(what)),
             Self::Draw { .. } | Self::Note { .. } | Self::Path(..) => "the drawing".into(),
             Self::Clear => "/clear".into(),
+            Self::Teach(_, lesson) => format!("/teach \"{}\"", short(&lesson.text)),
             Self::Continue => "/continue".into(),
+            Self::Own(Own::Behind { name, .. }) => format!("/behind \"{}\"", short(name)),
+            Self::Own(Own::End(name)) => format!("/end \"{}\"", short(name)),
+            Self::Own(Own::When(_, say)) => format!("/when \"{}\"", short(say)),
+            Self::Own(Own::Remind(when, say)) => format!("/remind {when} \"{}\"", short(say)),
+            Self::Notes => "/notes".into(),
+            Self::Jot(_) => "/jot".into(),
             Self::Done => "/done".into(),
+            Self::Own(Own::Remember(what)) => format!("/remember \"{}\"", short(what)),
+            Self::Own(Own::Forget(what)) => format!("/forget \"{}\"", short(what)),
+            Self::Own(Own::Setting(name, what)) => format!("/setting {name} {}", short(what)),
+            Self::Own(Own::Resume(what)) => format!("/resume \"{}\"", short(what)),
             Self::Wrong(line, _) => short(line),
         }
     }
@@ -624,6 +830,32 @@ mod tests {
                 Part::Do(_) => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn what_the_application_itself_does_is_a_step_with_no_screen_too() {
+        let said = "I will.\n/remember \"I use Firefox\"\n/forget everything\n/setting speed slower\n/setting private \"+My bank\"\n/settings\n/resume \"yesterday's\"\n/clear";
+        let own = [
+            Own::Remember("I use Firefox".into()),
+            Own::Forget("everything".into()),
+            Own::Setting("speed".into(), "slower".into()),
+            Own::Setting("private".into(), "+My bank".into()),
+            Own::Setting(String::new(), String::new()),
+            Own::Resume("yesterday's".into()),
+        ]
+        .map(Step::Own);
+        assert_eq!(steps(said), [&own[..], &[Step::Clear]].concat());
+        // Told of no screen, what it writes about one of its steps is words.
+        for piece in [1, 7, 400] {
+            let mut splitter = Splitter::of(false);
+            let letters: Vec<char> = said.chars().collect();
+            let mut parts: Vec<Part> = letters.chunks(piece).flat_map(|piece| splitter.push(&piece.iter().collect::<String>())).collect();
+            parts.extend(splitter.finish());
+            let (steps, words): (Vec<Part>, Vec<Part>) = joined(parts).into_iter().partition(|part| matches!(part, Part::Do(_)));
+            assert_eq!(steps, own.clone().map(Part::Do));
+            let words: String = words.iter().map(|part| if let Part::Words(words) = part { words.as_str() } else { "" }).collect();
+            assert!(words.starts_with("I will.") && words.trim_end().ends_with("/clear"), "{words}");
+        }
     }
 
     #[test]
@@ -745,6 +977,53 @@ mod tests {
             Step::Window(Handling::Close, Some("Untitled".into()))
         );
         assert_eq!(one("/close"), Step::Window(Handling::Close, None));
+        assert_eq!(
+            one(r#"/behind "Registration" "Filling in the form" "Milo Arden, "Milo" for short.\nDoctor: Oka""#),
+            Step::Own(Own::Behind {
+                window: "Registration".into(),
+                name: "Filling in the form".into(),
+                task: "Milo Arden, \"Milo\" for short.\nDoctor: Oka".into(),
+            })
+        );
+        assert_eq!(one("/end \"Call Lina\""), Step::Own(Own::End("Call Lina".into())));
+        let lesson = |text: &str, far, name: Option<&str>| Lesson { text: text.into(), far, name: name.map(Into::into) };
+        assert_eq!(
+            one(r#"/teach #12 "Click "Share" at the top" 1/4 "Share the album""#),
+            Step::Teach(Some(Target::Element(12)), lesson("Click \"Share\" at the top", Some((1, 4)), Some("Share the album")))
+        );
+        assert_eq!(
+            one(r#"/teach 200,40 "Click here" 2/4"#),
+            Step::Teach(Some(Target::Place(200., 40.)), lesson("Click here", Some((2, 4)), None))
+        );
+        assert_eq!(one(r#"/teach "Press "Ctrl+S"""#), Step::Teach(None, lesson("Press \"Ctrl+S\"", None, None)));
+        assert!(matches!(one("/teach #12"), Step::Wrong(..)));
+        let window = |sign| Awaited::Window("Export (2)".into(), sign);
+        assert_eq!(
+            one(r#"/when "Export (2)" has "100 %" "The export is over""#),
+            Step::Own(Own::When(window(Sign::Has("100 %".into())), "The export is over".into()))
+        );
+        assert_eq!(
+            one(r#"/when "Export (2)" lacks "Exporting" "The export is over""#),
+            Step::Own(Own::When(window(Sign::Lacks("Exporting".into())), "The export is over".into()))
+        );
+        assert_eq!(one(r#"/when "Export (2)" closes "It is closed""#), Step::Own(Own::When(window(Sign::Closes), "It is closed".into())));
+        assert_eq!(one(r#"/when "Export (2)" still "It is over""#), Step::Own(Own::When(window(Sign::Still), "It is over".into())));
+        // What to say goes without saying.
+        assert_eq!(one(r#"/when "Export (2)" closes"#), Step::Own(Own::When(window(Sign::Closes), String::new())));
+        assert_eq!(one(r#"/when "Export (2)" has "100 %""#), Step::Own(Own::When(window(Sign::Has("100 %".into())), String::new())));
+        assert_eq!(one("/when program \"ffmpeg\""), Step::Own(Own::When(Awaited::Program("ffmpeg".into()), String::new())));
+        assert_eq!(
+            one(r#"/when file "C:\films\new.mp4" "The film is there""#),
+            Step::Own(Own::When(Awaited::File("C:\\films\\new.mp4".into()), "The film is there".into()))
+        );
+        assert_eq!(
+            one(r#"/when program "ffmpeg" "It is over""#),
+            Step::Own(Own::When(Awaited::Program("ffmpeg".into()), "It is over".into()))
+        );
+        assert_eq!(one(r#"/remind Tomorrow 9:00 "Call "Lina"""#), Step::Own(Own::Remind("tomorrow 9:00".into(), "Call \"Lina\"".into())));
+        for wrong in ["/when \"Export\" \"It is over\"", "/when \"Export\" has", "/remind \"Call Lina\""] {
+            assert!(matches!(one(wrong), Step::Wrong(..)), "{wrong}");
+        }
         assert!(matches!(one("/key ctrl+s enter"), Step::Keys(keys) if keys.len() == 2));
     }
 
@@ -758,6 +1037,10 @@ mod tests {
             "/drag #3",
             "/draw 1,2",
             "/front",
+            "/behind \"Registration\"",
+            "/behind the form \"Filling it in\" \"Milo\"",
+            "/behind \"Registration\" \"\" \"Milo\"",
+            "/end",
         ] {
             assert!(
                 matches!(steps(line).as_slice(), [Step::Wrong(told, _)] if told == line),

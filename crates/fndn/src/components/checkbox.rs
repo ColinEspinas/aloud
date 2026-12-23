@@ -19,11 +19,11 @@ use crate::{
     tokens,
 };
 use gpui::{
-    App, ElementId, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
-    RenderOnce, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
-    prelude::FluentBuilder as _, px,
+    App, ElementId, HighlightStyle, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement as _, RenderOnce, Role, SharedString, StatefulInteractiveElement as _,
+    Styled as _, StyledText, Window, div, prelude::FluentBuilder as _, px,
 };
-use std::sync::Arc;
+use std::{ops::Range, rc::Rc, sync::Arc};
 
 const BOX: f32 = 16.;
 const RADIUS: f32 = 5.;
@@ -40,6 +40,7 @@ pub struct Checkbox {
     id: ElementId,
     checked: bool,
     label: Option<SharedString>,
+    styles: Vec<(Range<usize>, HighlightStyle)>,
     disabled: bool,
     tab_stop: bool,
     focused: bool,
@@ -52,6 +53,7 @@ impl Checkbox {
             id: id.into(),
             checked,
             label: None,
+            styles: Vec::new(),
             disabled: false,
             tab_stop: true,
             focused: false,
@@ -61,6 +63,13 @@ impl Checkbox {
 
     pub fn label(mut self, label: impl Into<SharedString>) -> Self {
         self.label = Some(label.into());
+        self
+    }
+
+    /// How parts of the label look, in their order: what is said beside a task
+    /// in a quieter ink.
+    pub fn styled(mut self, styles: Vec<(Range<usize>, HighlightStyle)>) -> Self {
+        self.styles = styles;
         self
     }
 
@@ -141,6 +150,11 @@ impl RenderOnce for Checkbox {
 
         div()
             .id(self.id)
+            .role(Role::CheckBox)
+            .aria_toggled(checked.into())
+            .when_some(self.label.clone(), |checkbox, label| {
+                checkbox.aria_label(label)
+            })
             .track_focus(&keys)
             .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
             .on_key_down(|event, _, cx| {
@@ -159,13 +173,20 @@ impl RenderOnce for Checkbox {
             .when(self.disabled, |checkbox| checkbox.opacity(0.5))
             .child(control)
             .when_some(self.label, |checkbox, label| {
-                checkbox.child(div().min_w_0().child(label))
+                checkbox.child(
+                    div()
+                        .min_w_0()
+                        .child(StyledText::new(label).with_highlights(self.styles)),
+                )
             })
             .when(!self.disabled, |checkbox| {
                 checkbox.cursor_pointer().on_hover(on_hover).when_some(
                     self.on_change,
                     |checkbox, on_change| {
-                        checkbox.on_click(move |_, window, cx| on_change(!checked, window, cx))
+                        let on_change = Rc::new(on_change);
+                        let read = on_change.clone();
+                        focus::read(checkbox, move |window, cx| read(!checked, window, cx))
+                            .on_click(move |_, window, cx| on_change(!checked, window, cx))
                     },
                 )
             })

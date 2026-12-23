@@ -5,10 +5,12 @@
 
 use speech::Language;
 
-const FRENCH: [(&str, &str); 36] = [
+const FRENCH: [(&str, &str); 38] = [
     ("{} couldn't answer.", "{} n'a pas pu répondre."),
     ("{} couldn't answer: {}", "{} n'a pas pu répondre : {}"),
     ("{} couldn't start: {}", "{} n'a pas pu démarrer : {}"),
+    ("{} reached your usage limit.", "{} a atteint votre limite d'utilisation."),
+    ("{} reached your usage limit: {}", "{} a atteint votre limite d'utilisation : {}"),
     (
         "{} speaks another version of the Agent Client Protocol. Update it, or this application.",
         "{} parle une autre version de l'Agent Client Protocol. Mettez-le à jour, ou cette application.",
@@ -92,12 +94,40 @@ const FRENCH: [(&str, &str); 36] = [
     ("The list of agents couldn't be read.", "La liste des agents n'a pas pu être lue."),
 ];
 
+/// What the programs report when nothing answers them, as they write it.
+const UNREACHED: [&str; 12] = [
+    "ENOTFOUND",
+    "EAI_AGAIN",
+    "ECONNREFUSED",
+    "ECONNRESET",
+    "ETIMEDOUT",
+    "ENETUNREACH",
+    "EHOSTUNREACH",
+    "UND_ERR_CONNECT_TIMEOUT",
+    "getaddrinfo",
+    "fetch failed",
+    "Connection error",
+    "Unable to connect",
+];
+
+/// What a program `reported` in its own words, after what went wrong: those
+/// are for who made it, and in English.
+fn told_of(reported: &str, language: Language) -> String {
+    if UNREACHED.iter().any(|sign| reported.contains(sign)) {
+        language
+            .pick(
+                "its service can't be reached. Check your connection.",
+                "son service est injoignable. Vérifiez votre connexion.",
+            )
+            .into()
+    } else {
+        language.pick(reported.to_string(), format!("« {reported} »"))
+    }
+}
+
 /// `text`, a message in English, in the `language` of the user. One that
 /// isn't known is left as it is.
 pub fn told_in(language: Language, text: &str) -> String {
-    if language == Language::English {
-        return text.to_string();
-    }
     // The one that says the most of it by itself: "npm couldn't install" is
     // no agent that couldn't.
     FRENCH
@@ -106,9 +136,11 @@ pub fn told_in(language: Language, text: &str) -> String {
         .max_by_key(|(english, ..)| english.len())
         .map_or_else(
             || text.to_string(),
-            |(_, french, holes)| {
-                let mut holes = holes.into_iter();
-                let mut parts = french.split("{}");
+            |(english, french, mut holes)| {
+                let reported = english.ends_with(": {}").then(|| holes.pop()).flatten();
+                let reported = reported.map(|reported| told_of(reported, language));
+                let mut holes = holes.into_iter().chain(reported.as_deref());
+                let mut parts = language.pick(english, french).split("{}");
                 let first = parts.next().unwrap_or_default().to_string();
                 parts.fold(first, |told, part| {
                     told + holes.next().unwrap_or_default() + part
@@ -144,7 +176,7 @@ mod tests {
         let french = |text| told_in(Language::French, text);
         assert_eq!(
             french("Claude couldn't answer: it broke: badly"),
-            "Claude n'a pas pu répondre : it broke: badly"
+            "Claude n'a pas pu répondre : « it broke: badly »"
         );
         assert_eq!(french("npm couldn't install Claude."), "npm n'a pas pu installer Claude.");
         assert_eq!(
@@ -153,6 +185,21 @@ mod tests {
         );
         assert_eq!(french("Anything else."), "Anything else.");
         assert_eq!(told_in(Language::English, "Claude stopped."), "Claude stopped.");
+    }
+
+    #[test]
+    fn that_nothing_answers_is_said_plainly() {
+        let raw = "Claude couldn't answer: Internal error: getaddrinfo ENOTFOUND api.anthropic.com";
+        assert_eq!(
+            told_in(Language::English, raw),
+            "Claude couldn't answer: its service can't be reached. Check your connection."
+        );
+        assert_eq!(
+            told_in(Language::French, raw),
+            "Claude n'a pas pu répondre : son service est injoignable. Vérifiez votre connexion."
+        );
+        let other = "npm couldn't install Codex: no space left";
+        assert_eq!(told_in(Language::English, other), other);
     }
 
     /// One changed where it arises would be told in English again.

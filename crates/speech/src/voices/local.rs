@@ -6,7 +6,7 @@
 
 use super::{Failure, Floor, Manner, Say, Spoken, as_said, trim::Trim};
 use crate::{
-    Language,
+    Language, ahead,
     models::{Model, Models},
 };
 use sherpa_onnx::{
@@ -17,9 +17,9 @@ use std::{
     collections::HashMap,
     sync::{
         Arc, Mutex,
-        mpsc::{Sender, channel},
+        mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 /// How many voices speak both languages.
@@ -34,6 +34,12 @@ const OPENING_STEPS: i32 = 4;
 const OPENING: u32 = 2;
 /// More are slower: measured, with four and with twelve.
 const THREADS: i32 = 2;
+/// How long an engine that isn't needed is kept, for it not to be loaded
+/// again at once: the French one takes a gigabyte and a half.
+const KEPT: Duration = Duration::from_secs(30);
+/// Who speaks for each of [`FRENCH`] until the French engine is loaded: of
+/// the voices that speak both languages, one of the same kind.
+const MEANWHILE: [i32; FRENCH.len()] = [0, 6];
 
 /// Where the sound goes, as it is made.
 type Told = Arc<dyn Fn(Spoken) + Send + Sync>;
@@ -52,38 +58,59 @@ pub fn start(
     std::thread::Builder::new()
         .name("voice".into())
         .spawn(move || {
+            ahead::of_the_rest();
             let mut voices = Voices {
                 models,
-                both: None,
-                french: None,
+                held: Held::default(),
             };
             let mut manner = Manner::default();
             // The turn being said, and the pieces of it that were.
             let mut opened = (0, 0);
-            while let Ok(say) = receiver.recv() {
+            // Whether another voice speaks.
+            let mut rests = false;
+            loop {
+                let needed = (!rests).then(|| voices.engine(&manner));
+                let say = if voices.held.beyond(needed) {
+                    receiver.recv_timeout(KEPT)
+                } else {
+                    receiver.recv().map_err(|_| RecvTimeoutError::Disconnected)
+                };
                 match say {
+                    Err(RecvTimeoutError::Disconnected) => break,
+                    Err(RecvTimeoutError::Timeout) => {
+                        voices.held.let_go(needed);
+                        log::debug!("voice: what isn't needed was let go of");
+                    }
+                    Ok(Say::Rest) => rests = true,
                     // Loaded before there is something to say.
-                    Say::Soon => voices.load(&manner),
-                    Say::Manner(to) => {
-                        manner = to;
+                    Ok(Say::Soon) => {
+                        rests = false;
                         voices.load(&manner);
                     }
-                    Say::End { turn } => {
+                    Ok(Say::Manner(to)) => {
+                        manner = to;
+                        if !rests {
+                            voices.load(&manner);
+                        }
+                    }
+                    Ok(Say::End { turn }) => {
                         if floor.has(turn) {
                             spoken(Spoken::Done { turn });
                         }
                     }
-                    Say::Piece { turn, text } => {
+                    Ok(Say::Piece { turn, text }) => {
                         if !floor.has(turn) {
                             continue;
                         }
+                        rests = false;
+                        let asked = Instant::now();
+                        voices.load(&manner);
                         if opened.0 != turn {
                             opened = (turn, 0);
+                            voices.begin();
                         }
                         let opens = opened.1 < OPENING;
                         opened.1 += 1;
-                        voices.load(&manner);
-                        let asked = Instant::now();
                         let text = as_said(&text, manner.language);
                         let said = voices.say(turn, &text, &manner, opens, &floor, &spoken);
                         log::debug!(
@@ -106,29 +133,140 @@ pub fn start(
     Ok(sender)
 }
 
-/// The engines, as they are loaded.
+/// The two engines.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Engine {
+    Both,
+    French,
+}
+
+/// What is loaded of them.
+struct Held<B, F> {
+    both: Option<B>,
+    french: Option<F>,
+    /// The French one, being loaded.
+    coming: Option<Receiver<Option<F>>>,
+    /// The other speaks until the end of the turn: the French one wasn't
+    /// there when it began.
+    meanwhile: bool,
+}
+
+impl<B, F> Default for Held<B, F> {
+    fn default() -> Self {
+        Self {
+            both: None,
+            french: None,
+            coming: None,
+            meanwhile: false,
+        }
+    }
+}
+
+impl<B, F> Held<B, F> {
+    /// Whether something is loaded besides what is `needed`.
+    fn beyond(&self, needed: Option<Engine>) -> bool {
+        self.both.is_some() && needed != Some(Engine::Both)
+            || (self.french.is_some() || self.coming.is_some()) && needed != Some(Engine::French)
+    }
+
+    fn let_go(&mut self, needed: Option<Engine>) {
+        self.arrive(false);
+        // Until the French one is there, the other speaks for it.
+        let alone = needed.is_none() || self.french.is_some();
+        if needed != Some(Engine::Both) && alone {
+            self.both = None;
+            self.meanwhile = false;
+        }
+        if needed != Some(Engine::French) {
+            self.french = None;
+            self.coming = None;
+        }
+    }
+
+    /// Takes the French one if it was loaded meanwhile, or once it is.
+    fn arrive(&mut self, waits: bool) {
+        let Some(coming) = &self.coming else { return };
+        let french = if waits {
+            coming.recv().ok().flatten()
+        } else {
+            match coming.try_recv() {
+                Err(TryRecvError::Empty) => return,
+                come => come.ok().flatten(),
+            }
+        };
+        self.french = french;
+        self.coming = None;
+    }
+}
+
 struct Voices {
     models: Models,
-    both: Option<OfflineTts>,
-    french: Option<French>,
+    held: Held<OfflineTts, French>,
 }
 
 struct French {
     engine: OfflineTts,
     /// What each voice sounds like, and at which rate.
     recorded: Vec<(Vec<f32>, i32)>,
+    /// Those it spoke with: the first time takes longer.
+    known: [bool; FRENCH.len()],
 }
 
 impl Voices {
-    /// Has the engine of `manner` ready.
-    fn load(&mut self, manner: &Manner) {
+    fn engine(&self, manner: &Manner) -> Engine {
         if manner.from_france().is_some() && self.models.has(Model::French) {
-            if self.french.is_none() {
-                self.french = French::load(&self.models);
-            }
-        } else if self.both.is_none() {
-            self.both = both(&self.models);
+            Engine::French
+        } else {
+            Engine::Both
         }
+    }
+
+    /// Has the engine of `manner` ready, or on its way: the French one takes
+    /// seconds, and another can speak meanwhile.
+    fn load(&mut self, manner: &Manner) {
+        let at = match manner.from_france() {
+            Some(at) if self.engine(manner) == Engine::French => at,
+            _ => {
+                if self.held.both.is_none() {
+                    self.held.both = both(&self.models);
+                }
+                return;
+            }
+        };
+        self.held.arrive(false);
+        if let Some(french) = &mut self.held.french {
+            french.know(at);
+        } else if self.held.coming.is_none() {
+            let (sender, coming) = channel();
+            let models = self.models.clone();
+            let loading = std::thread::Builder::new().name("french voice".into()).spawn(move || {
+                ahead::of_the_rest();
+                let _ = sender.send(French::load(&models, at));
+            });
+            match loading {
+                Ok(_) => self.held.coming = Some(coming),
+                Err(error) => log::warn!("voice: {error}"),
+            }
+        }
+    }
+
+    /// A turn is about to be said: one voice says it from its start to its
+    /// end.
+    fn begin(&mut self) {
+        self.held.arrive(false);
+        self.held.meanwhile = false;
+        if self.held.coming.is_none() {
+            return;
+        }
+        if self.held.both.is_none() {
+            self.held.both = both(&self.models);
+        }
+        self.held.meanwhile = self.held.both.is_some();
+        // There is no other.
+        if !self.held.meanwhile {
+            self.held.arrive(true);
+        }
+        log::debug!("voice: the French one isn't loaded yet");
     }
 
     /// Says `text`. Whether it could.
@@ -141,17 +279,19 @@ impl Voices {
         floor: &Floor,
         spoken: &Told,
     ) -> bool {
-        if let (Some(at), Some(french)) = (manner.from_france(), &self.french) {
+        let of_france = manner.from_france();
+        if let (Some(at), Some(french), false) = (of_france, &self.held.french, self.held.meanwhile)
+        {
             return french.say(turn, text, at, floor, spoken);
         }
-        let Some(voice) = &self.both else {
+        let Some(voice) = &self.held.both else {
             return false;
         };
         let still = floor.clone();
         let sound = voice.generate_with_config(
             text,
             &GenerationConfig {
-                sid: manner.other(),
+                sid: of_france.map_or_else(|| manner.other(), |at| MEANWHILE[at]),
                 speed: manner.speed.clamp(0.5, 2.0),
                 num_steps: if opens { OPENING_STEPS } else { STEPS },
                 extra: Some(HashMap::from([(
@@ -213,7 +353,8 @@ fn both(models: &Models) -> Option<OfflineTts> {
 }
 
 impl French {
-    fn load(models: &Models) -> Option<Self> {
+    /// Loads it, ready to speak with the voice `at`.
+    fn load(models: &Models, at: usize) -> Option<Self> {
         let of = |file: &str| models.file(Model::French, file);
         let recorded = FRENCH
             .iter()
@@ -244,14 +385,21 @@ impl French {
             log::warn!("voice: the French model couldn't be loaded");
             return None;
         };
-        let french = Self { engine, recorded };
-        // The first thing takes longer, and so does each voice's.
-        for at in 0..FRENCH.len() {
-            french
-                .engine
-                .generate_with_config("Oui.", &french.how(at), None::<fn(&[f32], f32) -> bool>);
-        }
+        let mut french = Self {
+            engine,
+            recorded,
+            known: [false; FRENCH.len()],
+        };
+        french.know(at);
         Some(french)
+    }
+
+    /// Has it speak once with the voice `at`, unheard, if it never did.
+    fn know(&mut self, at: usize) {
+        if !std::mem::replace(&mut self.known[at], true) {
+            self.engine
+                .generate_with_config("Oui.", &self.how(at), None::<fn(&[f32], f32) -> bool>);
+        }
     }
 
     fn how(&self, at: usize) -> GenerationConfig {
@@ -357,6 +505,53 @@ mod tests {
         assert_eq!(as_read("C’est fait !"), "C'est fait !");
         assert_eq!(as_read("Ensuite,"), "Ensuite.");
         assert_eq!(as_read("« »"), "");
+    }
+
+    /// Both engines, by their names.
+    fn held(both: bool, french: bool) -> Held<&'static str, &'static str> {
+        Held {
+            both: both.then_some("both"),
+            french: french.then_some("french"),
+            ..Held::default()
+        }
+    }
+
+    #[test]
+    fn what_isn_t_needed_isn_t_kept() {
+        for (needed, left) in [
+            (Some(Engine::French), (None, Some("french"))),
+            (Some(Engine::Both), (Some("both"), None)),
+            // Another voice speaks.
+            (None, (None, None)),
+        ] {
+            let mut held = held(true, true);
+            assert!(held.beyond(needed));
+            held.let_go(needed);
+            assert_eq!((held.both, held.french), left);
+            assert!(!held.beyond(needed));
+        }
+        assert!(!held(false, false).beyond(None));
+        assert!(!held(false, true).beyond(Some(Engine::French)));
+    }
+
+    #[test]
+    fn someone_speaks_until_the_french_voice_is_there() {
+        let mut held = held(true, false);
+        let (loaded, coming) = channel();
+        held.coming = Some(coming);
+        held.let_go(Some(Engine::French));
+        assert_eq!(held.both, Some("both"), "nothing else could speak");
+        loaded.send(Some("french")).expect("told");
+        held.let_go(Some(Engine::French));
+        assert_eq!((held.both, held.french), (None, Some("french")));
+        // It couldn't be loaded: the other goes on.
+        let mut held = self::held(true, false);
+        let (loaded, coming) = channel::<Option<&str>>();
+        held.coming = Some(coming);
+        drop(loaded);
+        held.arrive(true);
+        held.let_go(Some(Engine::French));
+        assert_eq!((held.both, held.french), (Some("both"), None));
     }
 
     #[test]

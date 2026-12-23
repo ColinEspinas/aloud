@@ -1,0 +1,457 @@
+//! The one card, what goes on beside the conversation, and how one becomes
+//! the other: at each scale, on an upper and a lower edge.
+
+use super::film::{self, HIGH, Part, Scene, Step, Tells, WIDE, scene, sheet, step};
+use agents::Ask;
+use conversation::{
+    Status,
+    engine::Shown,
+    library::{Entry, Of},
+    settings::Place,
+    under_way::{News, Notes, Peek, Said, Stands, Then, UnderWay, What},
+};
+use fndn::Mode;
+use gpui::AsyncApp;
+use serde_json::json;
+use speech::Language;
+use std::{
+    path::Path,
+    time::{Duration, SystemTime},
+};
+
+/// A window as work behind sees it: what is in it doesn't matter.
+pub fn peek(id: u64) -> Peek {
+    let (wide, high) = (600u32, 400u32);
+    let mut pixels = [248, 246, 245, 255].repeat((wide * high) as usize);
+    let mut draws = |x: u32, y: u32, w: u32, h: u32, color: [u8; 4]| {
+        for (row, column) in (y..y + h).flat_map(|row| (x..x + w).map(move |column| (row, column))) {
+            let at = ((row * wide + column) * 4) as usize;
+            pixels[at..at + 4].copy_from_slice(&color);
+        }
+    };
+    let (dark, line, white, blue) = ([70, 60, 58, 255], [214, 208, 205, 255], [255; 4], [214, 122, 62, 255]);
+    draws(0, 0, wide, 44, [226, 221, 219, 255]);
+    draws(40, 74, 190, 20, dark);
+    for (at, filled) in [(0, true), (1, true), (2, true), (3, false)] {
+        let y = 120 + at * 58;
+        draws(40, y, 110, 9, [150, 142, 138, 255]);
+        draws(40, y + 16, 520, 30, line);
+        draws(41, y + 17, 518, 28, white);
+        if filled {
+            draws(52, y + 26, 150 + at * 40, 10, dark);
+        }
+    }
+    draws(40, 354, 120, 30, blue);
+    Peek { id, wide, high, pixels: pixels.into() }
+}
+
+pub struct Goes(pub Tells);
+
+impl Goes {
+    fn says(&self, english: &'static str, french: &'static str) -> &'static str {
+        self.0.0.pick(english, french)
+    }
+
+    fn calm(&self) -> Shown {
+        Tells::is(Status::Listening)
+    }
+
+    /// It is quiet while others are there.
+    fn quiet(&self) -> Shown {
+        Shown { muted: true, ..Tells::is(Status::Muted) }
+    }
+
+    fn one(&self, id: u64, what: What, name: &str) -> UnderWay {
+        UnderWay { id, what, name: name.into(), now: String::new(), far: None, stands: Stands::Goes }
+    }
+
+    fn form(&self) -> UnderWay {
+        let window = self.says("Registration", "Inscription").into();
+        UnderWay {
+            now: self.says("Milo is in. The family's address now.", "Milo y est. L'adresse, maintenant.").into(),
+            far: Some((4, 6)),
+            ..self.one(1, What::Behind { window }, self.says("Filling in the form", "Je remplis le formulaire"))
+        }
+    }
+
+    fn export(&self) -> UnderWay {
+        self.one(2, What::Watch, self.says("When the export is over", "Quand l'export est fini"))
+    }
+
+    fn call(&self) -> UnderWay {
+        let at = SystemTime::now() + Duration::from_secs(3600);
+        self.one(3, What::Reminder { at }, self.says("Call Tom back", "Rappeler Tom"))
+    }
+
+    fn notes(&self) -> UnderWay {
+        let since = SystemTime::now() - Duration::from_secs(761);
+        self.one(4, What::Notes { since }, self.says("Taking notes", "Prise de notes"))
+    }
+
+    fn earlier(&self) -> Vec<Entry> {
+        let days = |days: u64| SystemTime::now() - Duration::from_secs(days * 86_400);
+        let entry = |id: &str, of, title: &str, last| Entry { id: id.into(), of, title: title.into(), began: last, last };
+        vec![
+            entry("a", Of::Meeting, self.says("Opening of the shop", "Ouverture de la boutique"), days(0)),
+            entry("b", Of::Conversation, self.says("Milo's registration", "Inscription de Milo"), days(1)),
+            entry("c", Of::Conversation, self.says("The invoices", "Les factures"), days(4)),
+        ]
+    }
+
+    pub fn all_of_it(&self) -> Shown {
+        Shown { under_way: vec![self.form(), self.export(), self.call()], earlier: self.earlier(), ..self.calm() }
+    }
+
+    fn taken(&self) -> Shown {
+        let notes = self.notes();
+        let What::Notes { since } = notes.what else { unreachable!("notes") };
+        let said = |at: u64, user, text: &str| Said { at: since + Duration::from_secs(at), user, text: text.into() };
+        Shown {
+            under_way: vec![notes],
+            earlier: self.earlier(),
+            notes: Some(Notes {
+                said: vec![
+                    said(712, false, self.says("So we open on the fifteenth.", "Donc on ouvre le quinze.")),
+                    said(724, true, self.says("Yes. I'll see to the chairs.", "Oui. Je m'occupe des chaises.")),
+                    said(741, false, self.says(
+                        "And the leaflets, can they be printed before Thursday, or is that too short for them?",
+                        "Et les dépliants, on peut les avoir avant jeudi, ou c'est trop court pour eux ?",
+                    )),
+                ],
+                wrote: vec![self.says("chairs: rent, not buy", "chaises : louer").into()],
+                deaf: false,
+            }),
+            ..self.quiet()
+        }
+    }
+
+    fn tells(&self, text: &str, then: Then) -> Shown {
+        Shown { news: Some(News { id: 9, text: text.into(), then }), ..self.calm() }
+    }
+
+    fn asks(&self, input: serde_json::Value) -> Shown {
+        let ask = Ask { tool: String::new(), input, kind: "other".into(), name: String::new() };
+        let mut shown = Tells::is(Status::Asking);
+        shown.view.asked = Some((ask, false));
+        shown.under_way = vec![UnderWay { stands: Stands::Asks, ..self.form() }];
+        shown.asks_for = Some(1);
+        shown.peek = Some(peek(1));
+        shown
+    }
+
+    fn first(&self) -> Shown {
+        let question = self.says(
+            "Do the others know? What everyone says is written down.",
+            "Les autres sont-ils prévenus ? Tout ce qui se dit sera écrit.",
+        );
+        let ask = json!({ "notes": true, "question": question });
+        Shown { in_call: true, under_way: Vec::new(), asks_for: None, peek: None, ..self.asks(ask) }
+    }
+
+    fn sends(&self) -> Shown {
+        self.asks(json!({
+            "question": self.says("Send the registration?", "Envoyer l'inscription ?"),
+            "description": self.says("Milo, judo on Tuesdays, 120 a year.", "Milo, judo le mardi, 120 € par an."),
+        }))
+    }
+
+    fn lesson(&self, step: &str, far: Option<(usize, usize)>) -> Shown {
+        let lesson = UnderWay { now: step.into(), far, ..self.one(5, What::Lesson, "Hide the background") };
+        Shown { under_way: vec![lesson], ..self.calm() }
+    }
+
+    fn states(&self) -> Vec<(Scene, f32)> {
+        let one = |name, shown: Shown| (scene(name, vec![step(0, shown)], vec![1600]), 60.);
+        let later = |name, shown: Shown| (scene(name, vec![step(0, shown)], vec![14_000]), 60.);
+        let card = |name, shown: Shown, words, opened, high| {
+            let step = Step { writing: Some(words), opened, ..step(0, shown) };
+            (scene(name, vec![step], vec![1600]), high)
+        };
+        let mut open = self.all_of_it();
+        open.peek = Some(peek(1));
+        let mut paused = self.all_of_it();
+        paused.under_way[0].stands = Stands::GivesWay;
+        paused.under_way.truncate(1);
+        let mut form = self.all_of_it();
+        form.under_way.truncate(1);
+        let mut deaf = self.taken();
+        deaf.notes = Some(Notes { deaf: true, ..Notes::default() });
+        deaf.under_way[0].now = self.says("I hear the call, but no words.", "J'entends l'appel, mais aucun mot.").into();
+        let mut refused = deaf.clone();
+        refused.under_way[0].now = self
+            .says(
+                "I can't hear the others. Allow Aloud in System Settings, Privacy & Security, Screen & System Audio Recording.",
+                "Je n'entends pas les autres. Autorisez Aloud dans Réglages Système, Confidentialité et sécurité, Enregistrement de l'écran et de l'audio du système.",
+            )
+            .into();
+        let mut written = Shown { under_way: self.taken().under_way, ..self.calm() };
+        written.under_way[0].stands = Stands::Ends;
+        written.under_way[0].name = self.says("Writing the notes", "Rédaction des notes").into();
+        let mut held = Tells::is(Status::Hearing);
+        held.held = true;
+        let first = (scene("first", vec![step(0, self.first())], vec![1600]), 210.);
+        let mut busy = self.all_of_it();
+        busy.view.status = Status::Working;
+        busy.muted = true;
+        let front = json!({ "question": "", "front": self.says("Registration", "Inscription") });
+        vec![
+            card("one", self.all_of_it(), "", None, 340.),
+            card("one, open", open.clone(), "", Some(1), 340.),
+            card("one, notes", self.taken(), "", Some(4), 340.),
+            card("one, alone", self.calm(), "", None, 130.),
+            card("one, words", busy, self.says(
+                "Put the meeting of tomorrow at three, and tell everyone about it before noon please",
+                "Mets la réunion de demain à trois heures, et préviens tout le monde avant midi s'il te plaît",
+            ), None, 380.),
+            card("one, refused", refused.clone(), "", Some(4), 260.),
+            (self.sends_scene(), 290.),
+            first,
+            later("goes, later", form.clone()),
+            one("goes", form),
+            one("paused", paused),
+            one("front", self.asks(front)),
+            one("filled", self.tells(self.says("The form is filled in", "Le formulaire est rempli"), Then::ShowMe)),
+            one("quiet", self.quiet()),
+            one("call", Shown { in_call: true, ..self.quiet() }),
+            one("notes", self.taken()),
+            later("notes, later", self.taken()),
+            one("deaf", deaf),
+            one("refused", refused),
+            one("writes the notes", written),
+            one("ready", self.tells(self.says("The notes are ready", "Les notes sont prêtes"), Then::Open)),
+            one("will tell", self.tells(self.says("I'll tell you", "Je vous préviens"), Then::Nothing)),
+            one("export", self.tells(self.says("The export is over", "L'export est terminé"), Then::ShowMe)),
+            one("remembers", self.tells(self.says("I'll remember", "Je m'en souviendrai"), Then::Undo)),
+            one("shorter", self.tells(self.says("Shorter", "Plus court"), Then::Undo)),
+            one("invoices", self.tells(self.says("The invoices of May", "Les factures de mai"), Then::Undo)),
+            one("bank", self.tells(self.says("I don't look at My bank any more", "Je ne regarde plus Ma banque"), Then::Undo)),
+            one("lesson", self.lesson(self.says("Add a mask", "Ajoutez un masque"), Some((2, 4)))),
+            one("lesson, lost", self.lesson(self.says("Go back to Layers first", "Revenez d'abord aux calques"), None)),
+            one("held", held),
+        ]
+    }
+
+    fn sends_scene(&self) -> Scene {
+        scene("asks, behind", vec![step(0, self.sends())], vec![1600])
+    }
+
+    fn films(&self) -> Vec<(Scene, Part, usize)> {
+        let every = |from: u64, by: u64, count: u64| (0..count).map(|at| from + at * by).collect::<Vec<_>>();
+        let opens = |from, shown: Shown, words, opened| Step { writing: Some(words), opened, ..step(from, shown) };
+        let all = self.all_of_it();
+        let mut seen = all.clone();
+        seen.peek = Some(peek(1));
+        let mut more = all.clone();
+        let photos = self.one(8, What::Behind { window: String::new() }, "Renaming the photos");
+        more.under_way.insert(0, UnderWay { far: Some((1, 3)), ..photos });
+        let mut less = more.clone();
+        less.under_way.remove(2);
+        let words = "Put the meeting of tomorrow at three, and tell everyone about it before noon please";
+        let speaks = self.0.speaks("I'm on it");
+        let mut goes = self.calm();
+        goes.under_way = vec![self.form()];
+        let call = Shown { in_call: true, ..self.quiet() };
+        let mut notes = self.taken();
+        notes.in_call = true;
+        let tall = (300., 0., 440., 340.);
+        let line = (300., 0., 440., 60.);
+        vec![
+            (
+                scene(
+                    "opens",
+                    vec![step(0, all.clone()), opens(6500, all.clone(), "", None), step(7700, all.clone())],
+                    [every(6504, 32, 14), every(7000, 200, 2), every(7704, 32, 14)].concat(),
+                ),
+                tall,
+                6,
+            ),
+            (
+                scene(
+                    "folds",
+                    vec![
+                        opens(0, all.clone(), "", None),
+                        opens(700, all.clone(), "", Some(1)),
+                        opens(780, seen.clone(), "", Some(1)),
+                        opens(1900, seen, "", None),
+                    ],
+                    [every(704, 40, 12), vec![1500], every(1904, 40, 11)].concat(),
+                ),
+                tall,
+                6,
+            ),
+            (
+                scene(
+                    "lines come and go",
+                    vec![opens(0, all.clone(), "", None), opens(700, more, "", None), opens(1500, less, "", None)],
+                    [every(704, 40, 9), every(1504, 40, 9)].concat(),
+                ),
+                tall,
+                6,
+            ),
+            (
+                scene(
+                    "field",
+                    vec![opens(0, all.clone(), "", None), opens(700, all.clone(), words, None), step(1500, all)],
+                    [every(704, 32, 9), every(1504, 32, 9)].concat(),
+                ),
+                tall,
+                6,
+            ),
+            (
+                scene(
+                    "told, then the dot",
+                    vec![step(0, speaks), step(800, goes.clone())],
+                    [every(800, 200, 4), every(1900, 40, 12), vec![2900], every(6860, 40, 20)].concat(),
+                ),
+                line,
+                5,
+            ),
+            (
+                scene(
+                    "asks",
+                    vec![step(0, goes.clone()), step(6500, self.sends()), step(7700, goes)],
+                    [every(6504, 32, 14), vec![7600], every(7704, 32, 15)].concat(),
+                ),
+                tall,
+                6,
+            ),
+            (
+                scene(
+                    "call",
+                    vec![
+                        step(0, self.calm()),
+                        step(300, call.clone()),
+                        step(1500, self.first()),
+                        step(2800, notes),
+                    ],
+                    [every(304, 40, 10), every(1504, 40, 12), every(2804, 40, 12), every(7800, 40, 14)].concat(),
+                ),
+                (300., 0., 440., 220.),
+                6,
+            ),
+        ]
+    }
+}
+
+/// The ball has come by then.
+const RESTS: u64 = 1500;
+
+impl Goes {
+    /// The ball opens, one of what is under way does, and it goes back.
+    fn opened(&self) -> (Scene, Part) {
+        let opens = |from, shown: &Shown, opened| Step { writing: Some(""), opened, ..step(from, shown.clone()) };
+        let all = self.all_of_it();
+        let mut seen = all.clone();
+        seen.peek = Some(peek(1));
+        let steps = vec![
+            step(0, all.clone()),
+            opens(7400, &all, None),
+            opens(10_200, &all, Some(1)),
+            opens(10_280, &seen, Some(1)),
+            step(13_800, all),
+        ];
+        // Only the dot is left of what was told as it began.
+        (film::video("opens", steps, 6200, 15_600), (280., 0., 480., 372.))
+    }
+
+    /// From a call that begins to its notes.
+    fn noted(&self) -> (Scene, Part) {
+        const TAKES: u64 = RESTS + 6700;
+        let mut notes = self.taken();
+        notes.in_call = true;
+        notes.under_way[0].what = What::Notes { since: SystemTime::now() + Duration::from_millis(TAKES) };
+        let mut written = notes.clone();
+        (written.in_call, written.muted, written.notes) = (false, false, None);
+        written.view.status = Status::Listening;
+        written.under_way[0].stands = Stands::Ends;
+        written.under_way[0].name = self.says("Writing the notes", "Rédaction des notes").into();
+        let ready = self.tells(self.says("The notes are ready", "Les notes sont prêtes"), Then::Open);
+        let steps = vec![
+            step(0, self.calm()),
+            step(RESTS + 400, Shown { in_call: true, ..self.quiet() }),
+            step(RESTS + 2500, self.first()),
+            step(TAKES, notes),
+            step(TAKES + 3000, written),
+            step(TAKES + 4800, ready),
+        ];
+        (film::video("call", steps, RESTS, TAKES + 7300), (280., 0., 480., 240.))
+    }
+
+    /// Work behind asks something, and goes on once it is answered.
+    fn answered(&self) -> (Scene, Part) {
+        let mut goes = self.calm();
+        goes.under_way = vec![self.form()];
+        let filled = self.tells(self.says("The form is filled in", "Le formulaire est rempli"), Then::ShowMe);
+        let steps = vec![
+            step(0, self.calm()),
+            step(RESTS + 400, goes.clone()),
+            step(RESTS + 2900, self.sends()),
+            step(RESTS + 7100, goes),
+            step(RESTS + 9500, filled),
+        ];
+        (film::video("asks", steps, RESTS, RESTS + 12_100), (280., 0., 480., 316.))
+    }
+}
+
+/// What moves, as a screen shows it: a folder of frames each, sixty a second.
+/// To make one a video:
+/// `ffmpeg -framerate 60 -i opens/%04d.png -c:v libx264 -crf 16 -pix_fmt yuv420p -movflags +faststart opens.mp4`
+pub async fn videos(folder: &Path, cx: &mut AsyncApp) -> anyhow::Result<()> {
+    let goes = Goes(Tells(Language::English));
+    for video in [Goes::opened, Goes::noted, Goes::answered] {
+        let (mut scene, part) = video(&goes);
+        scene.scale = Some(1.5);
+        let frames = folder.join(scene.name);
+        std::fs::create_dir_all(&frames)?;
+        let mut at = 0;
+        let keeps = |mut picture| {
+            film::on_desk(&mut picture, Mode::Light);
+            at += 1;
+            Ok(picture.save(frames.join(format!("{at:04}.png")))?)
+        };
+        film::plays(&scene, Language::English, Mode::Light, part, keeps, cx).await?;
+    }
+    Ok(())
+}
+
+pub async fn all(folder: &Path, cx: &mut AsyncApp) -> anyhow::Result<()> {
+    for (name, language, mode, scale) in [
+        ("en-light-100", Language::English, Mode::Light, 1.),
+        ("en-dark-150", Language::English, Mode::Dark, 1.5),
+        ("fr-light-150", Language::French, Mode::Light, 1.5),
+        ("fr-dark-100", Language::French, Mode::Dark, 1.),
+    ] {
+        for place in [Place::Top, Place::Bottom] {
+            let (mut cards, mut lines) = (Vec::new(), Vec::new());
+            for (mut scene, high) in Goes(Tells(language)).states() {
+                (scene.place, scene.scale) = (place, Some(scale));
+                let from = if place == Place::Bottom { HIGH - high } else { 0. };
+                let part = ((WIDE - 440.) / 2., from, 440., high);
+                let pictures = film::play(&scene, language, mode, part, cx).await?;
+                if high > 60. { &mut cards } else { &mut lines }.extend(pictures);
+            }
+            sheet(&cards, 3, mode).save(folder.join(format!("cards-{name}-{place:?}.png")))?;
+            sheet(&lines, 3, mode).save(folder.join(format!("lines-{name}-{place:?}.png")))?;
+        }
+    }
+    let goes = Goes(Tells(Language::English));
+    for (mut scene, part, columns) in goes.films() {
+        scene.scale = Some(1.);
+        let pictures = film::play(&scene, Language::English, Mode::Light, part, cx).await?;
+        sheet(&pictures, columns, Mode::Light).save(folder.join(format!("card-film {}.png", scene.name)))?;
+    }
+    // From below, from a side and from a corner.
+    for (place, left, from) in [
+        (Place::Bottom, 300., 280.),
+        (Place::Left, 0., 140.),
+        (Place::TopRight, WIDE - 440., 0.),
+    ] {
+        for (mut scene, _, columns) in goes.films().into_iter().take(4) {
+            (scene.scale, scene.place) = (Some(1.), place);
+            let part = (left, from, 440., 340.);
+            let pictures = film::play(&scene, Language::English, Mode::Dark, part, cx).await?;
+            sheet(&pictures, columns, Mode::Dark).save(folder.join(format!("card-film {place:?} {}.png", scene.name)))?;
+        }
+    }
+    Ok(())
+}

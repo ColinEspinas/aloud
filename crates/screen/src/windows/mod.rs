@@ -4,17 +4,24 @@
 //! picture, nor among the windows and what is in them.
 
 mod apps;
+pub mod behind;
 mod capture;
 mod elements;
 mod frames;
 mod hands;
 mod input;
+mod lit;
+mod pages;
 mod reading;
+mod selected;
+
+pub(crate) use frames::raised;
+pub(crate) use hands::OURS;
 
 use crate::{
     machine::{
         Area, Button, Chord, Display, Done, Element, Frame, Hands, Handling, Machine, Modifier,
-        Pixels, Point,
+        Page, Pixels, Point, Selected, Stacked,
     },
     reading::Word,
 };
@@ -25,14 +32,21 @@ use windows::Win32::UI::{
 
 pub struct Computer {
     reader: elements::Reader,
+    pages: pages::Pages,
 }
 
 impl Computer {
     pub fn new() -> Self {
         Self {
             reader: elements::Reader::default(),
+            pages: pages::Pages::default(),
         }
     }
+}
+
+#[cfg(test)]
+pub fn style(id: isize) -> String {
+    frames::class_of(frames::window(id))
 }
 
 /// Places are counted in the screens' own pixels, on whichever thread.
@@ -59,6 +73,11 @@ impl Machine for Computer {
         capture::pixels(area)
     }
 
+    fn glimpse(&self, area: Area) -> Done<Pixels> {
+        aware();
+        capture::glimpse(area)
+    }
+
     fn pointer(&self) -> Point {
         aware();
         pointer()
@@ -78,6 +97,15 @@ impl Machine for Computer {
         frames::all()
     }
 
+    fn stack(&self) -> Vec<Stacked> {
+        aware();
+        frames::stack()
+    }
+
+    fn page(&self, frame: &Frame, address: bool) -> Option<Page> {
+        self.pages.page(&self.reader, frame, address)
+    }
+
     fn elements(&self, id: isize, area: Area) -> Vec<Element> {
         aware();
         self.reader.elements(frames::with_popups(id), area)
@@ -95,6 +123,14 @@ impl Machine for Computer {
         self.reader.focused()
     }
 
+    fn selected(&self, id: isize) -> Option<Selected> {
+        self.reader.selected(id)
+    }
+
+    fn select(&self, id: isize, text: &str) -> bool {
+        self.reader.select(id, text)
+    }
+
     fn press(&self, at: Point, button: Button, times: u8, held: &[Modifier]) -> Done {
         aware();
         input::press(at, button, times, held)
@@ -105,14 +141,14 @@ impl Machine for Computer {
         input::hover(at)
     }
 
-    fn drag(&self, from: Point, to: Point) -> Done {
+    fn drag(&self, from: Point, to: Point, goes: &dyn Fn() -> bool) -> Done {
         aware();
-        input::drag(from, to)
+        input::drag(from, to, goes)
     }
 
-    fn scroll(&self, at: Point, right: i32, down: i32) -> Done {
+    fn scroll(&self, at: Point, right: i32, down: i32, goes: &dyn Fn() -> bool) -> Done {
         aware();
-        input::scroll(at, right, down)
+        input::scroll(at, right, down, goes)
     }
 
     fn write(&self, text: &str) -> Done {
@@ -136,12 +172,20 @@ impl Machine for Computer {
         frames::give_way();
     }
 
+    fn runs(&self, program: &str) -> Option<bool> {
+        frames::runs(program)
+    }
+
     fn watch(&self, watching: bool) {
         hands::watch(watching);
     }
 
     fn hands(&self) -> Hands {
         hands::hands()
+    }
+
+    fn clicked(&self) -> (u64, Point) {
+        hands::clicked()
     }
 
     fn stopped(&self) -> bool {

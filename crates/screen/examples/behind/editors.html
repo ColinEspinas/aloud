@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Trial page</title>
+<style>
+  body { font: 15px sans-serif; margin: 16px; width: 700px; }
+  .box { border: 1px solid #999; min-height: 60px; margin: 6px 0 14px; padding: 6px; }
+  .surface { background: #f09030; width: 200px; height: 60px; }
+</style>
+<h4>Quill (Slack, forums)</h4><div id="quill" class="box"></div>
+<h4>ProseMirror (ChatGPT, Confluence, many others)</h4><div id="prose" class="box"></div>
+<h4>Lexical (WhatsApp, Facebook)</h4><div id="lexical" class="box" contenteditable aria-label="Lexical" role="textbox" aria-multiline="true"></div>
+<h4>React</h4><div id="react"></div>
+<button>Save</button><div class="surface"></div>
+<script src="/shelf/editors.bundle.js"></script>

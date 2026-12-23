@@ -9,13 +9,22 @@ use speech::Language;
 
 /// Tells the questions asked before a step from the agent's own.
 const ID: &str = "screen";
+/// The same of what goes on beside the conversation, with its number.
+const BESIDE: &str = "beside";
+const SURE: &str = "setting";
+/// The same of the one before notes are taken, and what the window knows it by.
+const NOTES: &str = "notes";
 
 /// Before what the user said, when it cut the agent in the middle of what it
 /// was doing.
 const MIDWAY: &str = "You were in the middle of a task when the user said this. Go on with what is left of it, unless this changes or stops it.\n";
 
 /// Before what the user said while the agent couldn't answer.
-pub const WAITED: &str = "The user said this while they waited for you: take it as one message. What they had asked just before it got no answer, and may no longer matter to them. Answer once, only what they still want.\n";
+const WAITED: &str = "The user said this while they waited for you: take it as one message. What they had asked just before it got no answer, and may no longer matter to them. Answer once, only what they still want.\n";
+
+/// Before what the user said, for the program that takes the conversation up
+/// from one that stopped.
+const AGAIN: &str = "Something went wrong on this computer and stopped you while you answered this, not the user. Go on from where you were, and neither say nor do again what is done.";
 
 /// After what the user said while the agent uses its tools.
 const MEANWHILE: &str = "They said this while you work, and nothing was stopped. If it calls for an answer, give it now, in a few words. Then go on with what you were doing, unless this changes or stops it.";
@@ -26,11 +35,16 @@ pub fn meanwhile(said: &str) -> String {
 }
 
 /// What the agent is told before what the user said, for what it `follows`.
-pub fn before(follows: &Follows) -> &'static str {
-    match (follows.midway, follows.waited) {
-        (true, _) => MIDWAY,
-        (_, true) => WAITED,
-        _ => "",
+pub fn before(follows: &Follows) -> String {
+    match follows {
+        Follows { again: Some(said), .. } if said.is_empty() => format!("{AGAIN}\n"),
+        // It is told what it writes once it is whole: it may not know.
+        Follows { again: Some(said), .. } => {
+            format!("{AGAIN} They already have this of your answer: \"{said}\"\n")
+        }
+        Follows { midway: true, .. } => MIDWAY.into(),
+        Follows { waited: true, .. } => WAITED.into(),
+        _ => String::new(),
     }
 }
 
@@ -86,6 +100,7 @@ pub fn caption(doing: &Doing, language: Language) -> Option<String> {
         Doing::Pressing(name) => named(name, "Clicking", "Je clique sur"),
         Doing::Opening(name) => named(name, "Opening", "J'ouvre"),
         Doing::Writing => language.pick("Typing", "J'écris").into(),
+        Doing::Filling(name) => named(name, "Filling in", "Je remplis"),
         Doing::Keys => language.pick("Pressing keys", "J'utilise le clavier").into(),
         Doing::Scrolling => language.pick("Scrolling", "Je fais défiler").into(),
         Doing::Moving => language.pick("Moving", "Je déplace").into(),
@@ -102,6 +117,14 @@ pub fn asked(question: risk::Question, language: Language) -> (Question, Ask) {
             // Shown, and not read.
             return (own(), ask(json!({ "command": command })));
         }
+        Of::Front(title) => {
+            let words = language.pick(
+                "It needs the window in front. Can I bring it up?",
+                "Il me faut la fenêtre devant. Je peux l'y mettre ?",
+            );
+            // It is answered with "Later", or "Bring it up".
+            return (own(), ask(json!({ QUESTION: words, FRONT: title })));
+        }
         Of::Said(words) => words,
         Of::Press(name, program) if program.is_empty() => language.pick(
             format!("Can I press {name}?"),
@@ -110,6 +133,14 @@ pub fn asked(question: risk::Question, language: Language) -> (Question, Ask) {
         Of::Press(name, program) => language.pick(
             format!("Can I press {name}, in {program}?"),
             format!("Je peux appuyer sur {name}, dans {program} ?"),
+        ),
+        Of::Beside(around, program) if program.is_empty() => language.pick(
+            format!("Can I press the button beside {around}?"),
+            format!("Je peux appuyer sur le bouton à côté de {around} ?"),
+        ),
+        Of::Beside(around, program) => language.pick(
+            format!("Can I press the button beside {around}, in {program}?"),
+            format!("Je peux appuyer sur le bouton à côté de {around}, dans {program} ?"),
         ),
         Of::Agree(name, warning) => language.pick(
             format!("It says: {warning} Can I press {name}?"),
@@ -139,9 +170,54 @@ pub fn asked(question: risk::Question, language: Language) -> (Question, Ask) {
     (own(), ask(json!({ QUESTION: words })))
 }
 
+/// The same of what goes on beside the conversation, under this number: it
+/// says what it is about, for the user is at something else.
+pub fn asked_beside(id: u64, name: &str, question: risk::Question, language: Language) -> (Question, Ask) {
+    // The agent's own words say it, as it is told to.
+    let says = matches!(question, risk::Question::Said(_));
+    let (_, mut ask) = asked(question, language);
+    if let Some(words) = ask.input.get(QUESTION).and_then(Value::as_str).filter(|_| !says) {
+        let words = language.pick(format!("{name}: {words}"), format!("{name} : {words}"));
+        ask.input[QUESTION] = json!(words);
+    }
+    (beside(id), ask)
+}
+
+/// The question to the user before a setting that protects them is changed.
+pub fn sure(words: String) -> (Question, Ask) {
+    (asks_as(json!(SURE)), ask(json!({ QUESTION: words })))
+}
+
+/// Whether `question` was asked before a setting is changed.
+pub fn is_sure(question: &Question) -> bool {
+    question.id == SURE
+}
+
+/// The question before notes are taken for the first time.
+pub fn asked_for_notes(language: Language) -> (Question, Ask) {
+    let words = language.pick(
+        "Do the others know? What everyone says is written down.",
+        "Les autres sont-ils prévenus ? Tout ce qui se dit sera écrit.",
+    );
+    (asks_as(json!(NOTES)), ask(json!({ NOTES: true, QUESTION: words })))
+}
+
+/// Whether `question` is that one.
+pub fn is_for_notes(question: &Question) -> bool {
+    question.id == NOTES
+}
+
 fn own() -> Question {
+    asks_as(json!(ID))
+}
+
+fn beside(id: u64) -> Question {
+    asks_as(json!({ BESIDE: id }))
+}
+
+fn asks_as(id: Value) -> Question {
     Question {
-        id: json!(ID),
+        id,
         options: vec![
             ("yes".into(), OptionKind::AllowOnce),
             ("no".into(), OptionKind::RejectOnce),
@@ -163,9 +239,35 @@ pub fn is_own(question: &Question) -> bool {
     question.id == ID
 }
 
+/// Which of what goes on beside the conversation asked `question`.
+pub fn is_beside(question: &Question) -> Option<u64> {
+    question.id.get(BESIDE)?.as_u64()
+}
+
+/// What is asked for a window to be brought to the front, by its title: the
+/// other answer is "later", not no.
+pub const FRONT: &str = "front";
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_goes_on_beside_says_what_it_asks_about() {
+        let asked = |question, language| {
+            let (question, ask) = asked_beside(4, "The form", question, language);
+            assert_eq!((is_beside(&question), is_own(&question)), (Some(4), false));
+            ask.input
+        };
+        let press = || risk::Question::Press("Register".into(), String::new());
+        assert_eq!(asked(press(), Language::English)[QUESTION], "The form: Can I press Register?");
+        assert_eq!(asked(press(), Language::French)[QUESTION], "The form : Je peux appuyer sur Register ?");
+        let said = risk::Question::Said("Send the registration?".into());
+        assert_eq!(asked(said, Language::English)[QUESTION], "Send the registration?");
+        let front = asked(risk::Question::Front("Paint".into()), Language::English);
+        assert_eq!(front[FRONT], "Paint");
+        assert_eq!(is_beside(&own()), None);
+    }
 
     #[test]
     fn what_was_cut_is_told_before_the_user_s_words() {
@@ -181,6 +283,10 @@ mod tests {
         assert_eq!(super::before(&follows(false, true)), WAITED);
         // A task it had begun is what matters.
         assert_eq!(super::before(&follows(true, true)), MIDWAY);
+        // And above all, that it was stopped.
+        let again = |said: &str| super::before(&Follows { again: Some(said.into()), ..follows(true, false) });
+        assert_eq!(again(""), format!("{AGAIN}\n"));
+        assert!(again("It is noon").ends_with("of your answer: \"It is noon\"\n"));
     }
 
     #[test]
@@ -195,5 +301,8 @@ mod tests {
         }));
         let (_, ask) = asked(risk::Question::Command("rm a".into()), Language::French);
         assert_eq!(ask.input["command"], "rm a");
+        let beside = risk::Question::Beside("Total 49,99 €".into(), "shop".into());
+        let (_, ask) = asked(beside, Language::French);
+        assert_eq!(ask.input[QUESTION], "Je peux appuyer sur le bouton à côté de Total 49,99 €, dans shop ?");
     }
 }

@@ -18,6 +18,7 @@ use crate::{
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::{
+    cell::Cell,
     io::{self, BufRead as _, Read as _, Write as _},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     process::{Child, Command, Stdio},
@@ -65,6 +66,19 @@ const STARTS: u32 = 2;
 /// How long after it is worth another try: the card may have been taken by a
 /// game.
 const LATER: Duration = Duration::from_secs(300);
+/// Found too slow, it is tried again this long after, then twice as long, and
+/// so on, so many times: the computer may only have been busy.
+const AGAIN: Duration = Duration::from_secs(10);
+const TIMES: u32 = 5;
+/// How many times it says a sentence at most to be known: the quickest is what
+/// it can do.
+const BEST_OF: u32 = 3;
+/// A sound that takes longer to come may never: another voice is to be ready.
+/// It takes a tenth of that when all is well.
+const LATE: Duration = Duration::from_millis(800);
+/// How often it is looked whether the program still runs, while nothing is
+/// said.
+const WATCHED: Duration = Duration::from_secs(2);
 
 /// One of [`super::known::NATURAL`].
 struct Recorded {
@@ -132,20 +146,33 @@ pub fn start(
     floor: Floor,
     spoken: impl Fn(Spoken) + Send + 'static,
 ) -> io::Result<Natural> {
+    let start = move |over: &AtomicBool| Server::start(&models, over);
+    begin(Box::new(start), AGAIN, floor, spoken)
+}
+
+fn begin(
+    start: Box<Start>,
+    again: Duration,
+    floor: Floor,
+    spoken: impl Fn(Spoken) + Send + 'static,
+) -> io::Result<Natural> {
     let (say, told) = channel();
     let loading = Arc::new(AtomicBool::new(true));
     let over = Arc::new(AtomicBool::new(false));
     let voice = Voice {
-        models,
         floor,
         spoken: Box::new(spoken),
         manner: Manner::default(),
+        start,
+        again,
         server: None,
+        slow: None,
         starts: 0,
         started: Instant::now(),
         loading: loading.clone(),
         over: over.clone(),
         failed: None,
+        works: Cell::new(false),
     };
     std::thread::Builder::new()
         .name("natural".into())
@@ -153,12 +180,26 @@ pub fn start(
     Ok(Natural { say, loading, over })
 }
 
+/// What starts the program, unless it is told that nobody waits for it.
+type Start = dyn Fn(&AtomicBool) -> io::Result<Server> + Send;
+
+/// The program, found too slow so far.
+struct Slow {
+    server: Server,
+    times: u32,
+    /// When it is tried again.
+    at: Instant,
+}
+
 struct Voice {
-    models: Models,
     floor: Floor,
     spoken: Box<dyn Fn(Spoken) + Send>,
     manner: Manner,
+    start: Box<Start>,
+    /// How long after it was too slow it is tried again.
+    again: Duration,
     server: Option<Server>,
+    slow: Option<Slow>,
     /// How many times it was started in a row without speaking.
     starts: u32,
     /// When it last was.
@@ -168,6 +209,8 @@ struct Voice {
     over: Arc<AtomicBool>,
     /// The turn that failed: its other pieces are let go of.
     failed: Option<u64>,
+    /// What was last told of it.
+    works: Cell<bool>,
 }
 
 impl Voice {
@@ -179,16 +222,25 @@ impl Voice {
         loop {
             let say = if let Some(say) = came.take() {
                 Ok(say)
-            } else if wakes > 0 {
-                told.recv_timeout(AWAKE)
-            } else {
+            } else if let Some(slow) = &self.slow {
+                told.recv_timeout(slow.at.saturating_duration_since(Instant::now()))
+            } else if self.server.is_none() {
                 told.recv().map_err(|_| RecvTimeoutError::Disconnected)
+            } else {
+                told.recv_timeout(if wakes > 0 { AWAKE } else { WATCHED })
             };
             match say {
                 Err(RecvTimeoutError::Disconnected) => return,
-                Err(RecvTimeoutError::Timeout) => {
+                Err(RecvTimeoutError::Timeout) if self.slow.is_some() => self.serve(),
+                Err(RecvTimeoutError::Timeout) if wakes > 0 => {
                     wakes -= 1;
                     came = self.wake(told);
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    if !self.runs() {
+                        log::warn!("voice: the graphics card's program ended");
+                        self.again();
+                    }
                 }
                 Ok(Say::Soon) => {
                     wakes = WAKES;
@@ -198,15 +250,20 @@ impl Voice {
                     self.manner = manner;
                     // The first time, or something was changed: it is
                     // worth another try.
-                    if self.server.is_none() {
+                    if self.server.is_none() && self.slow.is_none() {
                         self.starts = 0;
                         self.serve();
                     }
                 }
+                Ok(Say::Rest) => {}
                 Ok(Say::End { turn }) => {
                     wakes = 0;
                     if self.failed != Some(turn) && self.floor.has(turn) {
                         (self.spoken)(Spoken::Done { turn });
+                        // Again: another may have been asked for meanwhile.
+                        if self.works.get() {
+                            (self.spoken)(Spoken::Works(true));
+                        }
                     }
                 }
                 Ok(Say::Piece { turn, text }) => {
@@ -218,6 +275,7 @@ impl Voice {
                     if let Err(error) = self.say(turn, &text) {
                         log::warn!("voice: the graphics card couldn't speak: {error}");
                         self.failed = Some(turn);
+                        self.tell(false);
                         (self.spoken)(Spoken::Failed {
                             turn,
                             why: Failure::Other("The graphics card couldn't speak.".into()),
@@ -229,29 +287,59 @@ impl Voice {
         }
     }
 
-    /// Starts the program, and waits for it to be ready.
+    /// Tells whether it can be counted on, if that changed.
+    fn tell(&self, works: bool) {
+        if self.works.replace(works) != works {
+            (self.spoken)(Spoken::Works(works));
+        }
+    }
+
+    /// Starts the program, or tries again the one there is, and waits for it
+    /// to be ready. One that is too slow is still said to be loading: it may
+    /// not be in a moment.
     fn serve(&mut self) {
         self.loading.store(true, Ordering::Release);
-        while self.server.is_none() && self.starts < STARTS && !self.is_over() {
-            self.starts += 1;
-            self.started = Instant::now();
-            match Server::start(&self.models, &self.over) {
-                Ok(server) => {
+        while self.server.is_none() && !self.is_over() {
+            let (started, times) = match self.slow.take() {
+                Some(slow) => (Ok(slow.server), slow.times),
+                None if self.starts < STARTS => {
+                    self.starts += 1;
+                    self.started = Instant::now();
+                    ((self.start)(&self.over), 0)
+                }
+                None => break,
+            };
+            let tried = started.and_then(|server| Ok((server.try_out(&self.over)?, server)));
+            match tried {
+                Ok((faster, server)) if faster >= FASTER => {
                     log::info!("voice: the graphics card is ready after {:?}", self.started.elapsed());
                     self.server = Some(server);
                 }
+                Ok((faster, server)) if times < TIMES => {
+                    log::info!("voice: the graphics card is only {faster:.1} times as fast as speech so far");
+                    let at = Instant::now() + self.again * 2u32.pow(times);
+                    self.slow = Some(Slow { server, times: times + 1, at });
+                    // Nobody is waited for: it is told what it is to do.
+                    return;
+                }
+                Ok((faster, _)) => {
+                    log::warn!("voice: the graphics card is only {faster:.1} times as fast as speech");
+                    // Starting it again wouldn't make it faster.
+                    self.starts = STARTS;
+                }
                 // Nobody waits for it any more.
                 Err(_) if self.is_over() => {}
-                Err(error) => {
-                    log::warn!("voice: the graphics card can't speak: {error}");
-                    // Trying again wouldn't make it faster.
-                    if error.kind() == io::ErrorKind::Unsupported {
-                        self.starts = STARTS;
-                    }
-                }
+                Err(error) => log::warn!("voice: the graphics card can't speak: {error}"),
             }
         }
         self.loading.store(false, Ordering::Release);
+        if self.server.is_some() {
+            self.tell(true);
+        }
+    }
+
+    fn runs(&mut self) -> bool {
+        self.server.as_mut().is_some_and(Server::is_running)
     }
 
     fn is_over(&self) -> bool {
@@ -260,9 +348,10 @@ impl Voice {
 
     /// Starts it again if it ended.
     fn again(&mut self) {
-        if self.server.as_mut().is_some_and(Server::is_running) {
+        if self.runs() || self.slow.is_some() {
             return;
         }
+        self.tell(false);
         self.server = None;
         if self.started.elapsed() > LATER {
             self.starts = 0;
@@ -285,6 +374,10 @@ impl Voice {
                 }
                 if sound.begun.elapsed() > SPEAKS_WITHIN {
                     return Err(io::ErrorKind::TimedOut.into());
+                }
+                // Better known now than once there is something to say.
+                if sound.begun.elapsed() > LATE {
+                    self.tell(false);
                 }
             }
             Ok(None)
@@ -318,6 +411,8 @@ impl Voice {
                 last = Instant::now();
             } else if last.elapsed() > SPEAKS_WITHIN {
                 return Err(io::ErrorKind::TimedOut.into());
+            } else if last.elapsed() > LATE {
+                self.tell(false);
             }
             let samples = trim.push(&samples_of(&bytes, &mut odd));
             if !samples.is_empty() {
@@ -330,6 +425,7 @@ impl Voice {
             }
         }
         self.starts = 0;
+        self.tell(true);
         log::debug!(
             "voice: {} characters made in {:?}, heard after {:?}",
             text.chars().count(),
@@ -381,28 +477,29 @@ struct Server {
 }
 
 impl Server {
+    /// Starts the program, with its voices.
     fn start(models: &Models, over: &AtomicBool) -> io::Result<Self> {
         let program = models.program().ok_or(io::ErrorKind::NotFound)?;
         // One that is free: it is taken a moment later.
         let at = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?;
-        let mut command = Command::new(&program);
+        let mut command = Command::new(std::path::absolute(program)?);
         command
-            .arg("--model")
-            .arg(models.path(Model::Natural))
-            .arg("--codec")
-            .arg(models.path(Model::NaturalCodec))
+            .args(["--model", Model::Natural.name(), "--codec", Model::NaturalCodec.name()])
             .args(["--host", "127.0.0.1", "--port", &at.port().to_string()])
+            // It can't open a file whose path has an accent, as one with the
+            // user's name may: it is started where they are.
+            .current_dir(models.folder())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
-        if let Some(folder) = program.parent() {
-            command.current_dir(folder);
-        }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt as _;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            command.creation_flags(CREATE_NO_WINDOW);
+            // As the application itself (see `ahead`): with the computer busy,
+            // it took a minute to be ready, and stopped inside its words.
+            const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
+            command.creation_flags(CREATE_NO_WINDOW | ABOVE_NORMAL_PRIORITY_CLASS);
         }
         let mut child = command.spawn()?;
         let tied = Tied::to_this(&child);
@@ -442,18 +539,23 @@ impl Server {
                 )?;
             }
         }
-        server.try_out()?;
         Ok(server)
     }
 
     /// Has it speak in both languages: the first time takes longer, and it
-    /// may be too slow on this card.
-    fn try_out(&self) -> io::Result<()> {
+    /// may be too slow on this card. How many times faster than speech it is,
+    /// in the language it is slowest in.
+    fn try_out(&self, over: &AtomicBool) -> io::Result<f32> {
         let mut manner = Manner::default();
+        let mut slowest = f32::MAX;
         for (language, text) in Language::ALL.into_iter().zip(TRIED) {
             manner.language = language;
+            let mut best = 0f32;
             // The first of them only warms it up.
-            for heard in [false, true] {
+            for time in 0..=BEST_OF {
+                if over.load(Ordering::Acquire) {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
                 let mut sound = self.ask("/v1/audio/speech", &said(text, &manner))?;
                 let mut made = 0;
                 while let Some(bytes) = sound.next()? {
@@ -463,16 +565,20 @@ impl Server {
                     }
                 }
                 let speech = made as f32 / 2. / RATE as f32;
-                let faster = speech / sound.begun.elapsed().as_secs_f32();
-                if heard && faster < FASTER {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Unsupported,
-                        format!("it is only {faster:.1} times as fast as speech"),
-                    ));
+                if time > 0 {
+                    best = best.max(speech / sound.begun.elapsed().as_secs_f32());
+                }
+                if best >= FASTER {
+                    break;
                 }
             }
+            slowest = slowest.min(best);
+            // Nothing the other language does would change it.
+            if slowest < FASTER {
+                break;
+            }
         }
-        Ok(())
+        Ok(slowest)
     }
 
     fn is_running(&mut self) -> bool {
@@ -740,6 +846,130 @@ pub fn has_card() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{process::ChildStdin, sync::{Mutex, atomic::{AtomicU32, AtomicU64}}};
+
+    /// How the program played by a test does.
+    #[derive(Clone, Default)]
+    struct Played {
+        /// How long it takes to say anything, in milliseconds.
+        takes: Arc<AtomicU64>,
+        starts: Arc<AtomicU32>,
+        /// It runs until this is dropped.
+        runs: Arc<Mutex<Option<ChildStdin>>>,
+    }
+
+    impl Played {
+        /// What it says of anything lasts a tenth of a second.
+        const SAYS: usize = 2 * RATE as usize / 10;
+
+        fn takes(&self, lasting: u64) {
+            self.takes.store(lasting, Ordering::Relaxed);
+        }
+
+        fn start(&self) -> io::Result<Server> {
+            self.starts.fetch_add(1, Ordering::Relaxed);
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+            let at = listener.local_addr()?;
+            let takes = self.takes.clone();
+            std::thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    let takes = takes.load(Ordering::Relaxed);
+                    std::thread::spawn(move || answer(stream, takes));
+                }
+            });
+            // It ends once there is nothing more to sort.
+            let mut child = Command::new("sort").stdin(Stdio::piped()).stdout(Stdio::null()).spawn()?;
+            *self.runs.lock().expect("held") = child.stdin.take();
+            Ok(Server { child, at, _tied: None })
+        }
+
+        /// The voice of it, and what it tells.
+        fn voice(&self) -> (Natural, Receiver<Spoken>) {
+            let (told, spoken) = channel();
+            let this = self.clone();
+            let voice = begin(
+                Box::new(move |_| this.start()),
+                Duration::from_millis(20),
+                Floor::default(),
+                move |said| drop(told.send(said)),
+            )
+            .expect("a thread");
+            voice.say.send(Say::Manner(Manner::default())).expect("told");
+            (voice, spoken)
+        }
+    }
+
+    fn answer(mut stream: TcpStream, takes: u64) -> io::Result<()> {
+        let mut asked = Vec::new();
+        let mut room = [0; 4096];
+        while !asked.ends_with(b"}") {
+            let read = stream.read(&mut room)?;
+            asked.extend_from_slice(&room[..read]);
+        }
+        std::thread::sleep(Duration::from_millis(takes));
+        write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", Played::SAYS)?;
+        stream.write_all(&[0x40; Played::SAYS])
+    }
+
+    const SOON: Duration = Duration::from_secs(20);
+
+    fn piece(turn: u64) -> Say {
+        Say::Piece { turn, text: "Yes.".into() }
+    }
+
+    #[test]
+    fn a_card_found_too_slow_is_tried_again() {
+        let played = Played::default();
+        // As when the computer is busy.
+        played.takes(150);
+        let (voice, spoken) = played.voice();
+        assert!(spoken.recv_timeout(Duration::from_millis(1500)).is_err());
+        assert!(voice.is_loading(), "another voice speaks");
+        played.takes(0);
+        assert_eq!(spoken.recv_timeout(SOON), Ok(Spoken::Works(true)));
+        assert!(!voice.is_loading());
+        assert_eq!(played.starts.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_card_that_stays_too_slow_is_let_be() {
+        let played = Played::default();
+        played.takes(80);
+        let (voice, spoken) = played.voice();
+        while voice.is_loading() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        voice.say.send(piece(1)).expect("told");
+        assert!(matches!(
+            spoken.recv_timeout(SOON),
+            Ok(Spoken::Failed { turn: 1, .. })
+        ));
+        assert_eq!(played.starts.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_program_that_ends_is_started_again_before_it_is_needed() {
+        let played = Played::default();
+        let (voice, spoken) = played.voice();
+        assert_eq!(spoken.recv_timeout(SOON), Ok(Spoken::Works(true)));
+        played.runs.lock().expect("held").take();
+        assert_eq!(spoken.recv_timeout(SOON), Ok(Spoken::Works(false)));
+        assert_eq!(spoken.recv_timeout(SOON), Ok(Spoken::Works(true)));
+        assert_eq!(played.starts.load(Ordering::Relaxed), 2);
+        drop(voice);
+    }
+
+    #[test]
+    fn another_voice_is_made_ready_as_soon_as_this_one_is_late() {
+        let played = Played::default();
+        let (voice, spoken) = played.voice();
+        assert_eq!(spoken.recv_timeout(SOON), Ok(Spoken::Works(true)));
+        played.takes(1500);
+        voice.say.send(piece(1)).expect("told");
+        assert_eq!(spoken.recv_timeout(SOON), Ok(Spoken::Works(false)));
+        assert!(matches!(spoken.recv_timeout(SOON), Ok(Spoken::Sound { turn: 1, .. })));
+        assert_eq!(spoken.recv_timeout(SOON), Ok(Spoken::Works(true)));
+    }
 
     #[test]
     fn an_answer_is_read_however_it_is_cut() {

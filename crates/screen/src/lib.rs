@@ -12,17 +12,23 @@
 //! - [`quiet`] finds where there is room to write on it;
 //! - [`doer`] does the steps, one after the other: the user's own hands come
 //!   first, and what can't be undone waits for their yes ([`risk`]), unless
-//!   it is what they asked for ([`leave`]).
+//!   it is what they asked for ([`leave`]);
+//! - [`key`] is the one the user talks with, from any program.
 
 pub mod access;
+pub mod behind;
+mod change;
 pub mod command;
 pub mod doer;
+mod follow;
 pub mod given;
 mod dragging;
+pub mod key;
 pub mod leave;
 pub mod machine;
 pub mod marks;
 pub mod picture;
+pub mod private;
 pub mod quiet;
 pub mod reading;
 pub mod risk;
@@ -37,7 +43,7 @@ mod windows;
 
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 /// The user's pointer is borrowed for the agent.
@@ -69,18 +75,65 @@ impl Drop for Borrowed {
     }
 }
 
-/// The computer the application runs on, when an agent can act on it.
+/// How many agents have the user's hands watched: one may work in a window
+/// behind while another has the computer.
+static WATCHERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Counts one more of them, or one less: whether any is left.
+#[cfg(any(windows, target_os = "macos", test))]
+fn is_watched(one_more: bool) -> bool {
+    let count = |count: usize| Some(if one_more { count + 1 } else { count.saturating_sub(1) });
+    let before = WATCHERS.try_update(Ordering::SeqCst, Ordering::SeqCst, count);
+    before.ok().and_then(count).is_some_and(|left| left > 0)
+}
+
+/// The computer the application runs on, when an agent can act on it, without
+/// what the user keeps to themselves.
 pub fn this_computer() -> Option<Arc<dyn machine::Machine>> {
     #[cfg(windows)]
-    {
-        Some(Arc::new(windows::Computer::new()))
-    }
+    let computer: Arc<dyn machine::Machine> = Arc::new(windows::Computer::new());
     #[cfg(target_os = "macos")]
+    let computer: Arc<dyn machine::Machine> = Arc::new(macos::Computer::new());
+    #[cfg(any(windows, target_os = "macos"))]
     {
-        Some(Arc::new(macos::Computer::new()))
+        Some(Arc::new(private::Discreet::new(computer.clone(), computer)))
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
         None
+    }
+}
+
+/// The computer as if it were only the window of this number, worked in from
+/// behind while the user goes on in theirs. `None` when there is no such
+/// window, or when it is the application's own.
+pub fn only(window: isize) -> Option<Arc<dyn machine::Machine>> {
+    let computer = this_computer()?;
+    #[cfg(windows)]
+    let own = windows::behind::Only::new(window)?;
+    #[cfg(target_os = "macos")]
+    let own = macos::behind::Only::new(window)?;
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        let behind = Arc::new(behind::Behind::new(Box::new(own), computer.clone()));
+        // What the user keeps private is so in there too.
+        Some(Arc::new(private::Discreet::new(behind, computer)))
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = (window, computer);
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_hands_are_watched_until_the_last_agent_is_done() {
+        assert!(is_watched(true) && is_watched(true) && is_watched(false));
+        assert!(!is_watched(false) && !is_watched(false) && is_watched(true));
+        is_watched(false);
     }
 }

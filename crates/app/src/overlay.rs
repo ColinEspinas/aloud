@@ -23,6 +23,7 @@ use crate::{
     awake::Frames,
     ball::{self, LIGHT, Seat, Spot as Middle},
     home::Home,
+    legible,
     native::{self, Native, Screen},
     orb::Cast,
     pill, words,
@@ -160,7 +161,7 @@ pub fn open(home: &Entity<Home>, cx: &mut App) {
                     },
                     home.ball.clone(),
                     shown.view.status,
-                    home.settings.writes,
+                    home.is_written(),
                 )
             });
             told.user = (!screen::borrows_pointer())
@@ -330,7 +331,7 @@ pub struct Overlay {
     doing: Doing,
     /// The lines that are whole, with their edge, by the number of the mark:
     /// they are the same at each frame.
-    whole: HashMap<u64, Option<[Path; 2]>>,
+    whole: HashMap<u64, (Shape, Option<[Path; 2]>)>,
     /// Where the engine wants the pointer: what is there is about to be
     /// pressed.
     target: Option<Bounds<Pixels>>,
@@ -491,7 +492,10 @@ impl Overlay {
         let mine = |drawn: &&Drawn| drawn.screen == screen;
         let before = self.notes.len();
         self.notes.retain(|note| hand.drawn.iter().any(|drawn| drawn.mark.id == note.id));
-        self.whole.retain(|id, _| hand.drawn.iter().any(|drawn| drawn.mark.id == *id));
+        // One that went with what it is about has other lines.
+        self.whole.retain(|id, (shape, _)| {
+            hand.drawn.iter().any(|drawn| drawn.mark.id == *id && drawn.mark.shape == *shape)
+        });
         let mut changed = self.notes.len() != before;
 
         // What the words keep off: all that is drawn, or will be, and what
@@ -640,12 +644,11 @@ impl Overlay {
                     .on_click(cx.listener(move |overlay, _, _, cx| overlay.copies(id, cx))),
             )
             .child(
-                Button::new(("away", id))
+                legible::quiet(Button::new(("away", id)), theme)
                     .icon(IconName::X)
                     .variant(ButtonVariant::Ghost)
                     .size(ButtonSize::Sm)
                     .shape(Form::Pill)
-                    .muted()
                     .tooltip(language.pick("Close", "Fermer"), None::<String>)
                     .on_click(cx.listener(move |overlay, _, _, cx| overlay.closes(id, cx))),
             )
@@ -722,9 +725,11 @@ impl Overlay {
             }
             if seen.from == 0. && seen.to == 1. {
                 // It is the same until it leaves.
-                let whole = self.whole.entry(drawn.mark.id).or_insert_with(|| {
+                let (_, whole) = self.whole.entry(drawn.mark.id).or_insert_with(|| {
                     let all = trace.between(0., 1.);
-                    Some([surface::pen(&all, EDGE)?, surface::pen(&all, THICK)?])
+                    let lines = [EDGE, THICK].map(|thick| surface::pen(&all, thick));
+                    let [around, inside] = lines;
+                    (drawn.mark.shape.clone(), around.zip(inside).map(<[Path; 2]>::from))
                 });
                 if let Some([around, inside]) = whole {
                     window.paint_path(around.clone(), edge.opacity(shown));
@@ -790,6 +795,7 @@ impl Overlay {
                 opacity: 1.,
             };
             ball.orb.paint_share(cast, share, window, cx);
+            ball.dot.paint(cast, share, now, window, cx);
         }
         let accent = Hsla::from(cx.theme().colors().accent);
         if let Some((at, share)) = hand.ring(now) {

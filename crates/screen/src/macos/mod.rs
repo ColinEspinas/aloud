@@ -9,17 +9,21 @@
 //! settings of macOS: see [`crate::access`].
 
 mod apps;
+pub mod behind;
 mod capture;
 mod elements;
 mod frames;
 mod hands;
 mod input;
+mod lit;
 mod reading;
+
+pub(crate) use hands::OURS;
 
 use crate::{
     machine::{
         Area, Button, Chord, Display, Done, Element, Frame, Hands, Handling, Machine, Modifier,
-        Pixels, Point,
+        Pixels, Point, Selected, Stacked,
     },
     reading::Word,
 };
@@ -109,6 +113,10 @@ impl Machine for Computer {
         autoreleasepool(|_| reading::read(area))
     }
 
+    fn stack(&self) -> Vec<Stacked> {
+        frames::stack()
+    }
+
     fn frames(&self) -> Vec<Frame> {
         autoreleasepool(|_| frames::all())
     }
@@ -129,6 +137,14 @@ impl Machine for Computer {
         autoreleasepool(|_| elements::focused())
     }
 
+    fn selected(&self, id: isize) -> Option<Selected> {
+        autoreleasepool(|_| elements::selected(id))
+    }
+
+    fn select(&self, id: isize, text: &str) -> bool {
+        autoreleasepool(|_| elements::select(id, text))
+    }
+
     fn press(&self, at: Point, button: Button, times: u8, held: &[Modifier]) -> Done {
         autoreleasepool(|_| input::press(at, button, times, held))
     }
@@ -137,12 +153,12 @@ impl Machine for Computer {
         autoreleasepool(|_| input::hover(at))
     }
 
-    fn drag(&self, from: Point, to: Point) -> Done {
-        autoreleasepool(|_| input::drag(from, to))
+    fn drag(&self, from: Point, to: Point, goes: &dyn Fn() -> bool) -> Done {
+        autoreleasepool(|_| input::drag(from, to, goes))
     }
 
-    fn scroll(&self, at: Point, right: i32, down: i32) -> Done {
-        autoreleasepool(|_| input::scroll(at, right, down))
+    fn scroll(&self, at: Point, right: i32, down: i32, goes: &dyn Fn() -> bool) -> Done {
+        autoreleasepool(|_| input::scroll(at, right, down, goes))
     }
 
     fn write(&self, text: &str) -> Done {
@@ -165,12 +181,23 @@ impl Machine for Computer {
         autoreleasepool(|_| frames::give_way());
     }
 
+    fn runs(&self, program: &str) -> Option<bool> {
+        let all = std::process::Command::new("/bin/ps").args(["-axco", "comm"]).output().ok()?;
+        let wanted = program.trim().to_lowercase();
+        let all = String::from_utf8_lossy(&all.stdout).to_lowercase();
+        Some(all.lines().any(|name| name.trim() == wanted))
+    }
+
     fn watch(&self, watching: bool) {
         hands::watch(watching);
     }
 
     fn hands(&self) -> Hands {
         hands::hands()
+    }
+
+    fn clicked(&self) -> (u64, Point) {
+        hands::clicked()
     }
 
     fn stopped(&self) -> bool {

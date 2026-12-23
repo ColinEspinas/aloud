@@ -3,8 +3,8 @@
 //! It asks the other application, which may be slow, or stuck: it is asked
 //! from a thread of its own, and waited for only so long.
 
-use super::frames::{is_ours, window};
-use crate::machine::{Area, Element, Point};
+use super::frames::{area_of, is_ours, program_of, window};
+use crate::machine::{Area, Element, Page, Point, Selected};
 use std::{
     sync::{
         Mutex,
@@ -22,8 +22,9 @@ use windows::{
             Accessibility::{
                 AutomationElementMode_Full, AutomationElementMode_None, CUIAutomation8,
                 IUIAutomation, IUIAutomation2, IUIAutomationCacheRequest, IUIAutomationCondition,
-                IUIAutomationElement, IUIAutomationTextPattern, TreeScope_Descendants,
-                TreeScope_Element, TreeScope_Subtree, UIA_AcceleratorKeyPropertyId,
+                IUIAutomationElement, IUIAutomationTextPattern, IUIAutomationTextRange,
+                TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start, TextUnit_Line,
+                TreeScope_Descendants, TreeScope_Element, TreeScope_Subtree, UIA_AcceleratorKeyPropertyId,
                 UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId, UIA_CONTROLTYPE_ID,
                 UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId,
                 UIA_CustomControlTypeId, UIA_DataItemControlTypeId, UIA_DocumentControlTypeId,
@@ -41,7 +42,7 @@ use windows::{
             WindowsAndMessaging::{GA_ROOT, GetAncestor, WindowFromPoint},
         },
     },
-    core::{Interface, Result},
+    core::{BSTR, Interface, Result},
 };
 use windows::Win32::System::Variant::VARIANT;
 
@@ -49,6 +50,8 @@ use windows::Win32::System::Variant::VARIANT;
 const PATIENCE: Duration = Duration::from_millis(900);
 /// The most characters read of a window.
 const READ: i32 = 24_000;
+/// The most lines read of a terminal, from its end.
+const LINES: i32 = 200;
 /// The most characters given of a field.
 const VALUE: usize = 160;
 
@@ -57,6 +60,9 @@ enum Job {
     Text(isize, Sender<String>),
     At(Point, Sender<Option<Element>>),
     Focused(Sender<Option<Element>>),
+    Selected(isize, Sender<Option<Selected>>),
+    Select(isize, String, Sender<bool>),
+    Page(isize, bool, Sender<Page>),
 }
 
 #[derive(Default)]
@@ -96,6 +102,18 @@ impl Reader {
 
     pub fn focused(&self) -> Option<Element> {
         self.ask(Job::Focused)
+    }
+
+    pub fn selected(&self, window: isize) -> Option<Selected> {
+        self.ask(|answer| Job::Selected(window, answer))
+    }
+
+    pub fn select(&self, window: isize, text: &str) -> bool {
+        self.ask(|answer| Job::Select(window, text.into(), answer))
+    }
+
+    pub fn page(&self, window: isize, address: bool) -> Page {
+        self.ask(|answer| Job::Page(window, address, answer))
     }
 }
 
@@ -146,15 +164,15 @@ fn only_when_used(role: &str) -> bool {
     matches!(role, "image" | "control" | "text")
 }
 
-struct Asking {
-    automation: IUIAutomation,
+pub(super) struct Asking {
+    pub(super) automation: IUIAutomation,
     /// What can be acted on, and can be seen.
     wanted: IUIAutomationCondition,
-    told: IUIAutomationCacheRequest,
+    pub(super) told: IUIAutomationCacheRequest,
 }
 
 impl Asking {
-    fn new() -> Result<Self> {
+    pub(super) fn new() -> Result<Self> {
         // SAFETY: every object is used on this thread, and counted.
         unsafe {
             let automation: IUIAutomation =
@@ -246,6 +264,16 @@ impl Asking {
                     };
                     let _ = answer.send(focused.ok().and_then(|element| read(&element)));
                 }
+                Job::Selected(id, answer) => {
+                    let _ = answer.send(super::selected::selected(&self.automation, id));
+                    log::debug!("screen: what is selected told in {:?}", start.elapsed());
+                }
+                Job::Select(id, text, answer) => {
+                    let _ = answer.send(super::selected::select(&self.automation, id, &text));
+                }
+                Job::Page(id, address, answer) => {
+                    let _ = answer.send(super::pages::page(&self.automation, id, address));
+                }
             }
         }
     }
@@ -294,8 +322,38 @@ impl Asking {
         }
     }
 
+    /// What is at `at` in `windows`, the one over the others first, whatever
+    /// other window is over them.
+    pub(super) fn within(
+        &self,
+        windows: &[isize],
+        at: Point,
+    ) -> Result<Option<(IUIAutomationElement, Element)>> {
+        let Some(id) = windows.iter().find(|id| area_of(window(**id)).has(at)) else {
+            return Ok(None);
+        };
+        // SAFETY: every object is used on this thread, and counted.
+        unsafe {
+            let root = self.automation.ElementFromHandle(window(*id))?;
+            let all =
+                root.FindAllBuildCache(TreeScope_Descendants, &self.wanted, &self.told_whole()?)?;
+            let mut found: Option<(IUIAutomationElement, Element)> = None;
+            for place in 0..all.Length()? {
+                let element = all.GetElement(place)?;
+                let Some(told) = read(&element).filter(|told| told.area.has(at)) else { continue };
+                let size = |area: Area| i64::from(area.width) * i64::from(area.height);
+                // The smallest there: a list is behind its rows. Of two that
+                // are as large, the last one is over the other.
+                if found.as_ref().is_none_or(|(_, best)| size(told.area) <= size(best.area)) {
+                    found = Some((element, told));
+                }
+            }
+            Ok(found)
+        }
+    }
+
     /// As what is told of each, with the element itself to go on from.
-    fn told_whole(&self) -> Result<IUIAutomationCacheRequest> {
+    pub(super) fn told_whole(&self) -> Result<IUIAutomationCacheRequest> {
         // SAFETY: every object is used on this thread, and counted.
         unsafe {
             let told = self.told.Clone()?;
@@ -308,14 +366,9 @@ impl Asking {
         // SAFETY: every object is used on this thread, and counted.
         unsafe {
             let root = self.automation.ElementFromHandle(window(id))?;
-            let holds = self.automation.CreatePropertyCondition(
-                UIA_IsTextPatternAvailablePropertyId,
-                &VARIANT::from(true),
-            )?;
-            let seen = self
-                .automation
-                .CreatePropertyCondition(UIA_IsOffscreenPropertyId, &VARIANT::from(false))?;
-            let both = self.automation.CreateAndCondition(&holds, &seen)?;
+            let both = seen_with_text(&self.automation)?;
+            // What is run in a terminal last is at its end.
+            let last = crate::risk::is_terminal(&program_of(window(id)).0);
             // The longest: an address bar has a text too.
             let mut longest = String::new();
             let all = root.FindAll(TreeScope_Subtree, &both)?;
@@ -326,7 +379,8 @@ impl Asking {
                 }
                 let text = element
                     .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
-                    .and_then(|pattern| pattern.DocumentRange()?.GetText(READ))
+                    .and_then(|pattern| pattern.DocumentRange())
+                    .and_then(|range| if last { end(&range) } else { range.GetText(READ) })
                     .map(|text| text.to_string())
                     .unwrap_or_default();
                 if text.len() > longest.len() {
@@ -350,6 +404,31 @@ impl Asking {
             text.truncate(text.floor_char_boundary(READ as usize));
             Ok(text)
         }
+    }
+}
+
+/// What holds a text of its own, and can be seen.
+pub fn seen_with_text(automation: &IUIAutomation) -> Result<IUIAutomationCondition> {
+    // SAFETY: every object is used on the thread it is of, and counted.
+    unsafe {
+        let holds = automation
+            .CreatePropertyCondition(UIA_IsTextPatternAvailablePropertyId, &VARIANT::from(true))?;
+        let seen =
+            automation.CreatePropertyCondition(UIA_IsOffscreenPropertyId, &VARIANT::from(false))?;
+        automation.CreateAndCondition(&holds, &seen)
+    }
+}
+
+/// The last lines of what is in `range`.
+fn end(range: &IUIAutomationTextRange) -> Result<BSTR> {
+    // SAFETY: the object is used on the thread it is of, and counted.
+    unsafe {
+        let lines = range.Clone()?;
+        lines.MoveEndpointByRange(TextPatternRangeEndpoint_Start, range, TextPatternRangeEndpoint_End)?;
+        lines.MoveEndpointByUnit(TextPatternRangeEndpoint_Start, TextUnit_Line, -LINES)?;
+        let text = lines.GetText(-1)?;
+        // An old console's text goes on below what is written.
+        if text.to_string().trim().is_empty() { range.GetText(READ) } else { Ok(text) }
     }
 }
 
@@ -377,7 +456,7 @@ fn is(element: &IUIAutomationElement, property: UIA_PROPERTY_ID) -> bool {
 }
 
 /// What is told of an element, without asking its application again.
-fn read(element: &IUIAutomationElement) -> Option<Element> {
+pub(super) fn read(element: &IUIAutomationElement) -> Option<Element> {
     // SAFETY: the element was told of with these properties.
     let (kind, name, rect, enabled) = unsafe {
         (

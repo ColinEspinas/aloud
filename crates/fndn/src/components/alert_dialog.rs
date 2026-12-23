@@ -19,6 +19,7 @@ pub struct AlertDialog {
     title: SharedString,
     description: SharedString,
     action: SharedString,
+    cancel: SharedString,
     danger: bool,
     on_action: Option<Handler>,
     on_cancel: Option<Handler>,
@@ -32,6 +33,7 @@ impl AlertDialog {
             title: SharedString::default(),
             description: SharedString::default(),
             action: "OK".into(),
+            cancel: "Cancel".into(),
             danger: false,
             on_action: None,
             on_cancel: None,
@@ -53,6 +55,12 @@ impl AlertDialog {
     /// Names the action's button: a verb, the one of the title.
     pub fn action(mut self, label: impl Into<SharedString>) -> Self {
         self.action = label.into();
+        self
+    }
+
+    /// Names the button that backs out, in another language.
+    pub fn cancel(mut self, label: impl Into<SharedString>) -> Self {
+        self.cancel = label.into();
         self
     }
 
@@ -106,7 +114,7 @@ impl RenderOnce for AlertDialog {
             .action(
                 Button::new(part("cancel"))
                     .keys(&cancel_keys)
-                    .label("Cancel")
+                    .label(self.cancel)
                     .variant(ButtonVariant::Ghost)
                     .size(ButtonSize::Sm)
                     .shape(Shape::Rounded)

@@ -58,6 +58,8 @@ const GLANCE: Duration = Duration::from_millis(8);
 const CONNECTS_WITHIN: Duration = Duration::from_secs(4);
 /// How long the sound of a piece is waited for.
 const LONGEST_WAIT: Duration = Duration::from_secs(12);
+/// Past it, it may never come: another voice is to be ready.
+const LATE: Duration = Duration::from_millis(1500);
 
 type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
 
@@ -82,6 +84,7 @@ pub fn start(
                 connection: None,
                 failed: None,
                 current: None,
+                works: false,
             }
             .run(&receiver);
         })?;
@@ -117,9 +120,18 @@ struct Voice {
     /// The turn that failed: its other pieces are let go of.
     failed: Option<u64>,
     current: Option<Current>,
+    /// What was last told of it.
+    works: bool,
 }
 
 impl Voice {
+    /// It can't be counted on from now on.
+    fn fails(&mut self) {
+        if std::mem::take(&mut self.works) {
+            (self.spoken)(Spoken::Works(false));
+        }
+    }
+
     fn run(mut self, told: &Receiver<Say>) {
         loop {
             let busy = self
@@ -169,8 +181,10 @@ impl Voice {
                     && let Err(why) = self.connect()
                 {
                     log::warn!("elevenlabs: not connected ahead: {why:?}");
+                    self.fails();
                 }
             }
+            Say::Rest => {}
             Say::Manner(manner) => {
                 let same = manner.elevenlabs_voice == self.manner.elevenlabs_voice
                     && manner.elevenlabs_model == self.manner.elevenlabs_model
@@ -342,6 +356,7 @@ impl Voice {
         };
         current.left_alone = false;
         let (pieces, ended) = (current.pieces.clone(), current.ended);
+        self.fails();
         log::info!("elevenlabs: the connection was gone, another is made");
         self.connection = None;
         let said = pieces
@@ -357,6 +372,7 @@ impl Voice {
     fn fail(&mut self, turn: u64, why: Failure) {
         self.failed = Some(turn);
         self.connection = None;
+        self.fails();
         (self.spoken)(Spoken::Failed { turn, why });
     }
 
@@ -404,8 +420,12 @@ impl Voice {
                     io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                 ) =>
             {
+                let waited = connection.used.elapsed();
+                if waited > LATE && self.current.as_ref().is_some_and(|current| !current.sounded) {
+                    self.fails();
+                }
                 if let Some(turn) = turn
-                    && connection.used.elapsed() > LONGEST_WAIT
+                    && waited > LONGEST_WAIT
                 {
                     log::warn!("elevenlabs: nothing came");
                     self.fail(turn, Failure::Unreachable);
@@ -470,6 +490,10 @@ impl Voice {
                 .is_some_and(|connection| connection.turns.remove(&turn));
             if was_there && self.floor.has(turn) {
                 (self.spoken)(Spoken::Done { turn });
+                if self.current.as_ref().is_some_and(|current| current.sounded) {
+                    self.works = true;
+                    (self.spoken)(Spoken::Works(true));
+                }
             }
         }
     }

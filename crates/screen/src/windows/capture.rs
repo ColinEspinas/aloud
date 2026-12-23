@@ -17,6 +17,7 @@ use windows::{
                 SelectObject,
             },
         },
+        Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow},
         UI::{
             HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
             WindowsAndMessaging::{
@@ -162,6 +163,11 @@ pub fn pixels(wanted: Area) -> Done<Pixels> {
     taken
 }
 
+/// The same, with the application's windows.
+pub fn glimpse(wanted: Area) -> Done<Pixels> {
+    copy(wanted)
+}
+
 fn copy(wanted: Area) -> Done<Pixels> {
     let refused = || {
         Trouble(
@@ -230,5 +236,69 @@ fn copy(wanted: Area) -> Done<Pixels> {
                 })
             },
         )
+    }
+}
+
+/// The picture of `target`, that is at `wanted`, whatever is over it: it is
+/// asked to draw itself, with what the graphics card draws in it.
+pub fn of_window(target: HWND, wanted: Area) -> Done<Pixels> {
+    let refused = || Trouble("The window can't be seen now.".into());
+    let mut rect = RECT::default();
+    // SAFETY: `rect` is written to during the call only.
+    unsafe { GetWindowRect(target, &mut rect) }.map_err(|_| refused())?;
+    let whole = area(rect);
+    if whole.width <= 0 || whole.height <= 0 {
+        return Err(refused());
+    }
+    let pixels = drawn(whole.width, whole.height, |into| {
+        // Two: what is drawn by the graphics card too.
+        // SAFETY: what it draws into lasts for the call.
+        unsafe { PrintWindow(target, into, PRINT_WINDOW_FLAGS(2)) }.as_bool()
+    })
+    .ok_or_else(refused)?;
+    // Windows counts the shadow of a window in it.
+    Ok(match wanted.within(whole) {
+        Some(seen) if seen != whole => crate::picture::cut(&pixels, whole, seen),
+        _ => pixels,
+    })
+}
+
+/// What `draws` draws, in a picture of this size.
+fn drawn(width: i32, height: i32, draws: impl FnOnce(HDC) -> bool) -> Option<Pixels> {
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            // From the top down.
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    // SAFETY: each thing made is given back, the bitmap once its pixels are
+    // copied; it has four bytes for each pixel.
+    unsafe {
+        let memory = CreateCompatibleDC(None);
+        let mut bits = std::ptr::null_mut();
+        let bitmap = CreateDIBSection(Some(memory), &info, DIB_RGB_COLORS, &mut bits, None, 0);
+        let taken = bitmap.ok().and_then(|bitmap| {
+            let before = SelectObject(memory, bitmap.into());
+            let taken = draws(memory).then(|| {
+                let length = width as usize * height as usize * 4;
+                std::slice::from_raw_parts(bits.cast::<u8>(), length).to_vec()
+            });
+            SelectObject(memory, before);
+            let _ = DeleteObject(bitmap.into());
+            taken
+        });
+        let _ = DeleteDC(memory);
+        taken.map(|bytes| Pixels {
+            width: width as u32,
+            height: height as u32,
+            bytes,
+        })
     }
 }

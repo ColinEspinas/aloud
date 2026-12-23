@@ -126,6 +126,11 @@ pub struct Consent {
 }
 
 impl Consent {
+    /// What they asked for since then, in their words.
+    pub fn said(&self) -> &[String] {
+        &self.said
+    }
+
     /// Another request begins: it is the same task when it `goes_on` with
     /// the one before.
     pub fn begins(&mut self, said: &str, goes_on: bool) {

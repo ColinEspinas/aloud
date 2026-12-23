@@ -1,12 +1,15 @@
 //! What the bar becomes, and what lies under it: how it comes, its parts one
 //! after the other, and how it goes.
 
-use super::{Pill, show::Card};
-use crate::motion::{How, Value};
+use super::{Pill, folds::Folds, show::Card};
+use crate::{
+    legible,
+    motion::{How, Value},
+};
 use conversation::Command;
-use fndn::{IconName, ScrollArea, tokens};
+use fndn::{ActiveTheme as _, IconName, ScrollArea, tokens};
 use gpui::{
-    AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _, Pixels,
+    AnyElement, Context, ElementId, InteractiveElement as _, IntoElement, ParentElement as _, Pixels,
     StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, px,
 };
 use std::time::{Duration, Instant};
@@ -104,7 +107,13 @@ impl Pieces {
                 }
             }
         }
-        if let Some(card) = card {
+        if let Some(Card::One(_)) = card
+            && let Some(back) = self.0.iter_mut().find(|piece| matches!(piece.card, Card::One(_)))
+        {
+            // Called back on its way out, it is the same one.
+            back.gone = false;
+            back.shown.go(1., How::SHOW, now);
+        } else if let Some(card) = card {
             self.0.push(Piece {
                 card: card.clone(),
                 since: now,
@@ -112,6 +121,10 @@ impl Pieces {
                 gone: false,
             });
         }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
     }
 
     pub fn moves(&self, still: bool, now: Instant) -> bool {
@@ -122,14 +135,42 @@ impl Pieces {
 }
 
 impl Pill {
-    /// Each of the cards, as it is now.
-    pub(super) fn cards(
+    /// Each of the parts of the one card, as it is now.
+    pub(super) fn parts(
         &mut self,
         still: bool,
         now: Instant,
         window: &mut gpui::Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
+        let (parts, pops, shown): (Vec<_>, _, _) = {
+            let mut face = self.face.borrow_mut();
+            let face = &mut *face;
+            let mut pieces = face.pieces.0.iter_mut();
+            let Some(piece) = pieces.find(|piece| matches!(piece.card, Card::One(_))) else {
+                face.folds = Folds::default();
+                return Vec::new();
+            };
+            // As it goes, it keeps what it held.
+            if let (Card::One(parts), false) = (&piece.card, piece.gone) {
+                let anew = face.folds.0.is_empty();
+                face.folds.holds(parts.clone(), anew, now);
+            }
+            let folds = face.folds.0.iter_mut();
+            let parts = folds.map(|fold| (fold.part.clone(), fold.now(now), !fold.gone)).collect();
+            (parts, piece.pops(still, now), piece.shown.value(now))
+        };
+        parts
+            .into_iter()
+            .map(|(part, (high, there), live)| {
+                let inside = self.part(&part, high, live && pops.live, &pops, window, cx);
+                div().w(px(super::bar::ONE)).opacity(shown * there).child(inside).into_any_element()
+            })
+            .collect()
+    }
+
+    /// Each of the other cards, as it is now.
+    pub(super) fn cards(&mut self, still: bool, now: Instant, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let pieces: Vec<(Card, Pops, f32)> = {
             let mut face = self.face.borrow_mut();
             let all = face.pieces.0.iter_mut();
@@ -144,28 +185,31 @@ impl Pill {
         };
         pieces
             .into_iter()
-            .map(|(card, pops, shown)| {
+            .enumerate()
+            .map(|(at, (card, pops, shown))| {
                 let inside = match &card {
                     Card::Approval(asked) => self.approval(asked, &pops, cx),
                     Card::Step(step) => self.step(step, &pops, cx),
                     Card::Told(told) => self.told(told, &pops, cx),
                     Card::Answer(answer) => self.answered(answer, &pops, cx),
-                    Card::Writes => return self.field(&pops, shown, window, cx),
+                    Card::First(why) => self.first(why, &pops, cx),
+                    // It is drawn part by part.
+                    Card::One(_) => return div().into_any_element(),
                 };
                 let corner = self.corner(&card, &pops, cx);
                 div()
-                    .id(if pops.live { "card" } else { "card-gone" })
+                    .id(if pops.live { "card".into() } else { ElementId::from(("card-gone", at)) })
                     .relative()
                     .w(px(super::bar::CARD))
                     // The ball is at its corner.
-                    .pl(px(36.))
+                    .pl(px(28.))
                     .opacity(shown)
                     .child(inside)
                     .children(corner.map(|corner| {
                         div()
                             .absolute()
-                            .top(px(8.))
-                            .right(px(8.))
+                            .top(px(4.))
+                            .right(px(6.))
                             .flex()
                             .child(corner)
                     }))
@@ -177,6 +221,7 @@ impl Pill {
     /// What is at the corner of a card: a way to stop what goes on, or to
     /// put it away.
     fn corner(&self, card: &Card, pops: &Pops, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let theme = cx.theme();
         let language = self.home.read(cx).language();
         let live = pops.live;
         let puts_away = match card {
@@ -185,17 +230,16 @@ impl Pill {
                     && (step.action.is_some() || step.wrong)
                     && super::setup::hears(&self.home.read(cx).shown)
             }
-            Card::Writes => return None,
+            Card::One(_) => return None,
             _ => true,
         };
-        let stops = !matches!(card, Card::Approval(_)) && self.busy(cx);
+        let stops = !matches!(card, Card::Approval(_) | Card::First(_)) && self.busy(cx);
         if !stops && !puts_away {
             return None;
         }
         let card = card.clone();
         let button = |id, icon, name: &str| {
-            Self::button(id, icon)
-                .muted()
+            legible::quiet(Self::button(id, icon), theme)
                 .tooltip(name.to_string(), None::<String>)
         };
         Some(
@@ -206,7 +250,7 @@ impl Pill {
                     .gap(px(2.))
                     .when(stops, |corner| {
                         corner.child(
-                            Self::stop("stop-card", None)
+                            Self::stop("stop-card", None, theme)
                                 .tooltip(language.pick("Stop", "Arrêter"), None::<String>)
                                 .on_click(cx.listener(move |pill, _, _, cx| {
                                     if live {
@@ -216,7 +260,8 @@ impl Pill {
                         )
                     })
                     .when(puts_away, |corner| {
-                        let name = match card {
+                        let name = match &card {
+                            Card::Approval(asked) if asked.front => language.pick("Later", "Plus tard"),
                             Card::Approval(_) => language.pick("Deny", "Refuser"),
                             _ => language.pick("Close", "Fermer"),
                         };
@@ -225,8 +270,10 @@ impl Pill {
                                 if !live {
                                     return;
                                 }
-                                if let Card::Approval(_) = card {
-                                    pill.answers(agents::Answer::Deny, cx);
+                                match card {
+                                    Card::Approval(_) => pill.answers(agents::Answer::Deny, cx),
+                                    Card::First(_) => pill.answers(agents::Answer::Deny, cx),
+                                    _ => {}
                                 }
                                 pill.past.puts_away(&card);
                                 cx.notify();
@@ -246,6 +293,7 @@ impl Pill {
     fn told(&self, told: &str, pops: &Pops, cx: &mut Context<Self>) -> AnyElement {
         div()
             .p(px(tokens::SPACE_3))
+            .pt(px(8.))
             .pr(self.clear(cx))
             .text_size(px(tokens::TEXT_SM))
             .line_height(px(19.5))
@@ -263,6 +311,7 @@ impl Pill {
         let text = ScrollArea::element("answer-area", text).tracking(&self.answered);
         div()
             .p(px(tokens::SPACE_3))
+            .pt(px(8.))
             .pr(self.clear(cx))
             .text_size(px(tokens::TEXT_SM))
             .line_height(px(19.5))

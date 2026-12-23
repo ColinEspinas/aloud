@@ -3,7 +3,7 @@
 
 use crate::{
     given::{self, News},
-    machine::{Area, Display, Done, Element, Frame, Machine, Pixels, Point, Trouble},
+    machine::{Area, BEFORE, Display, Done, Element, Frame, Machine, Pixels, Point, Selected, Trouble},
     picture::{self, Jpeg, Sharpness, Sight},
     quiet::{self, Quiet},
     reading::{self, Reader},
@@ -19,6 +19,8 @@ use std::{
 const MOST: usize = 170;
 /// The most characters of a name.
 const NAME: usize = 80;
+/// The same, of what the user selected: `/read` gives a longer text.
+const CHOSEN: usize = 4000;
 /// The most windows told of besides the one in front.
 const WINDOWS: usize = 12;
 /// How long an application that says nothing of itself is given before it is
@@ -46,6 +48,8 @@ pub struct View {
     /// The elements that were too many.
     pub left_out: usize,
     pub pointer: Point,
+    /// What they selected in the window in front, or where they write in it.
+    pub selected: Option<Selected>,
     pub picture: Option<Arc<Jpeg>>,
     /// The part of the screen the picture is of, when the agent asked for one.
     pub part: Option<Area>,
@@ -55,6 +59,8 @@ pub struct View {
     pub known: Option<Arc<Vec<(u32, String)>>>,
     /// Where there is room to write something on it.
     pub quiet: Option<Quiet>,
+    /// Why the window says nothing of what is in it.
+    pub silent: Option<Trouble>,
 }
 
 impl View {
@@ -144,6 +150,23 @@ impl View {
                 let _ = writeln!(told, "in front: {}", named(front));
             }
             None => told.push_str("in front: nothing\n"),
+        }
+        if let Some(why) = &self.silent {
+            let _ = writeln!(told, "Little of it answers: {why}.");
+        }
+        if let Some(selected) = &self.selected {
+            let text = selected.text.trim();
+            let before = selected.before.rsplit('\n').next().unwrap_or_default().trim();
+            let more = text.chars().count().saturating_sub(CHOSEN);
+            if !text.is_empty() {
+                let _ = write!(told, "selected by the user: “{}”", harmless(text, CHOSEN));
+                if more > 0 {
+                    let _ = write!(told, " and {more} more characters");
+                }
+                told.push('\n');
+            } else if !before.is_empty() {
+                let _ = writeln!(told, "the user's cursor is after “{}”", harmless(before, BEFORE));
+            }
         }
         if !self.others.is_empty() {
             let others: Vec<String> = self
@@ -293,18 +316,18 @@ impl Looker {
         let sight = Sight::of(display.area, wanted.sharpness);
         // Both at once: each waits for another program.
         let shared = OnceLock::new();
-        let (elements, picture, quiet) = std::thread::scope(|scope| {
+        let (elements, selected, picture, quiet) = std::thread::scope(|scope| {
             let reading = scope.spawn(|| {
                 let Some(front) = &front else {
-                    return Vec::new();
+                    return (Vec::new(), None);
                 };
-                let elements = machine.elements(front.id, display.area);
-                if !elements.is_empty() {
-                    return elements;
+                let mut elements = machine.elements(front.id, display.area);
+                if elements.is_empty() {
+                    // Some only begin to say it once they are asked.
+                    std::thread::sleep(WOKEN);
+                    elements = machine.elements(front.id, display.area);
                 }
-                // Some only begin to say it once they are asked.
-                std::thread::sleep(WOKEN);
-                machine.elements(front.id, display.area)
+                (elements, machine.selected(front.id))
             });
             // Of another screen, they are of no use.
             let taken = taken.filter(|pixels| {
@@ -331,7 +354,7 @@ impl Looker {
                     Err(why) => Err(why.clone()),
                 })
             });
-            let mut elements = reading.join().unwrap_or_default();
+            let (mut elements, selected) = reading.join().unwrap_or_default();
             if let Some(front) = &front {
                 let pixels = taken.as_ref().ok().and_then(Option::as_ref);
                 let of = (display.area, display.scale);
@@ -339,7 +362,7 @@ impl Looker {
                 elements.extend(read);
             }
             let gone = || Some(Err(Trouble("The picture failed.".into())));
-            (elements, made.join().unwrap_or_else(|_| gone()), quiet)
+            (elements, selected, made.join().unwrap_or_else(|_| gone()), quiet)
         });
         let read = start.elapsed();
         let left_out = elements.len().saturating_sub(MOST);
@@ -353,6 +376,7 @@ impl Looker {
                 .map_or(0, |picture| picture.bytes.len() / 1024)
         );
         Ok(View {
+            silent: machine.silent(),
             taken: Instant::now(),
             sight,
             screen: (which + 1, displays.len()),
@@ -364,6 +388,7 @@ impl Looker {
             elements,
             left_out,
             pointer,
+            selected,
             picture: picture.transpose()?.map(Arc::new),
             part: None,
             news: News::All,

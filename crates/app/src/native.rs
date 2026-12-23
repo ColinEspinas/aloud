@@ -17,7 +17,7 @@ mod system;
 mod system;
 
 use screen::machine::{Area, Point};
-pub use system::{Native, drawn_for, screens};
+pub use system::{Native, drawn_for, lets_another_answer, reduces_motion, screens};
 
 /// Whether a window between two screens is seen on both. On macOS, where each
 /// has its own spaces, it is on the one that has most of it.

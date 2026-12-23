@@ -10,10 +10,10 @@ use crate::{
 };
 use gpui::{
     App, ElementId, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
-    RenderOnce, StatefulInteractiveElement as _, Styled as _, Window, div, hsla,
+    RenderOnce, Role, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, hsla,
     prelude::FluentBuilder as _, px,
 };
-use std::sync::Arc;
+use std::{rc::Rc, sync::Arc};
 
 /// The space between the thumb and the track's edge.
 const INSET: f32 = 2.;
@@ -43,6 +43,7 @@ type ChangeHandler = Box<dyn Fn(bool, &mut Window, &mut App) + 'static>;
 pub struct Switch {
     id: ElementId,
     on: bool,
+    name: Option<SharedString>,
     size: SwitchSize,
     disabled: bool,
     tab_stop: bool,
@@ -55,12 +56,19 @@ impl Switch {
         Self {
             id: id.into(),
             on,
+            name: None,
             size: SwitchSize::default(),
             disabled: false,
             tab_stop: true,
             focused: false,
             on_change: None,
         }
+    }
+
+    /// What a screen reader calls it: what is beside it isn't part of it.
+    pub fn named(mut self, name: impl Into<SharedString>) -> Self {
+        self.name = Some(name.into());
+        self
     }
 
     pub fn size(mut self, size: SwitchSize) -> Self {
@@ -123,6 +131,9 @@ impl RenderOnce for Switch {
         let ring = !self.disabled && (self.focused || focus::shows(&keys, window));
         div()
             .id(self.id)
+            .role(Role::Switch)
+            .aria_toggled(on.into())
+            .when_some(self.name, |switch, name| switch.aria_label(name))
             .track_focus(&keys)
             .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
             .on_key_down(|event, _, cx| {
@@ -159,7 +170,10 @@ impl RenderOnce for Switch {
                 switch.cursor_pointer().on_hover(on_hover).when_some(
                     self.on_change,
                     |switch, on_change| {
-                        switch.on_click(move |_, window, cx| on_change(!on, window, cx))
+                        let on_change = Rc::new(on_change);
+                        let read = on_change.clone();
+                        focus::read(switch, move |window, cx| read(!on, window, cx))
+                            .on_click(move |_, window, cx| on_change(!on, window, cx))
                     },
                 )
             })

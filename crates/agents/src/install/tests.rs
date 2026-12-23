@@ -953,3 +953,17 @@ fn a_download_goes_on_with_what_was_kept_unless_it_is_given_whole() {
     let asked = served.join().expect("served");
     assert_eq!(asked, [Some("bytes=4-".into()), Some("bytes=3-".into())]);
 }
+
+#[test]
+fn a_download_goes_through_the_proxy_there_is() {
+    let door = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+    let proxy = format!("http://{}", door.local_addr().expect("an address"));
+    let asked = std::thread::spawn(move || {
+        let (stream, _) = door.accept().expect("someone");
+        let mut line = String::new();
+        io::BufRead::read_line(&mut io::BufReader::new(stream), &mut line).expect("read");
+        line
+    });
+    assert!(https(Some(proxy)).get("https://models.invalid/one").call().is_err());
+    assert_eq!(asked.join().expect("asked").trim(), "CONNECT models.invalid:443 HTTP/1.1");
+}

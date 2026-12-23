@@ -352,7 +352,7 @@ impl Hands {
 
 async fn chooses(home: &Entity<Home>, folder: &Path, cx: &mut AsyncApp) -> anyhow::Result<()> {
     // Where things are, as the pictures have them.
-    const CHANGE: (f32, f32) = (570., 92.);
+    const CHANGE: (f32, f32) = (570., 87.);
     const PLAY: f32 = 134.;
     const NAME: f32 = 250.;
     const FRENCH: (f32, f32) = (487., 258.);
@@ -467,11 +467,11 @@ async fn chooses(home: &Entity<Home>, folder: &Path, cx: &mut AsyncApp) -> anyho
     // And on the screen, as the user opens it: a Mac nobody is at.
     #[cfg(target_os = "macos")]
     {
-        cx.update(|cx| crate::preferences::open(home, cx));
+        cx.update(|cx| crate::window::open(home, crate::window::Page::Settings, cx));
         cx.background_executor().timer(Duration::from_secs(2)).await;
-        let opened = cx.update(|cx| cx.windows().iter().find_map(|window| window.downcast::<Preferences>()));
+        let opened = cx.update(|cx| cx.windows().iter().find_map(|window| window.downcast::<crate::window::Main>()));
         let page = opened.ok_or_else(|| anyhow::anyhow!("the settings didn't open"))?;
-        let picker = page.update(cx, |page, _, _| page.picker.clone())?;
+        let picker = page.update(cx, |page, _, cx| page.settings.read(cx).picker.clone())?;
         picker.update(cx, |picker, cx| picker.still(Some(Need::Computer), None, None, cx));
         log::info!("on the screen");
         cx.background_executor().timer(Duration::from_secs(5)).await;

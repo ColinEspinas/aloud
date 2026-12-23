@@ -11,7 +11,9 @@
 mod awake;
 mod ball;
 mod choice;
+mod dot;
 mod home;
+mod legible;
 #[cfg(target_os = "macos")]
 mod menus;
 mod motion;
@@ -25,7 +27,7 @@ mod pictures;
 mod preferences;
 mod saying;
 mod secret;
-mod shortcut;
+mod window;
 mod words;
 
 use home::{Home, Start};
@@ -78,6 +80,10 @@ fn main() -> ExitCode {
 
     #[cfg(feature = "pictures")]
     if let Some(folder) = after("--pictures") {
+        let _ = fs::create_dir_all(&folder);
+        if let Ok(log) = fs::File::create(folder.join("log.txt")) {
+            let _ = KEPT.set(log);
+        }
         pictures::take(folder);
         return ExitCode::SUCCESS;
     }
@@ -108,11 +114,24 @@ fn main() -> ExitCode {
     }
 
     #[cfg(feature = "pictures")]
+    if let Some(folder) = after("--whole") {
+        if let Ok(log) = fs::File::create(folder.join("log.txt")) {
+            let _ = KEPT.set(log);
+        }
+        pictures::whole(folder);
+        return ExitCode::SUCCESS;
+    }
+
+    #[cfg(feature = "pictures")]
     if let Some(seconds) = after("--live") {
         pictures::live(seconds.to_string_lossy().parse().unwrap_or(10));
         return ExitCode::SUCCESS;
     }
 
+    if let Err(why) = started_well(std::env::args().skip(1), cfg!(debug_assertions)) {
+        log::error!("{why}");
+        return ExitCode::FAILURE;
+    }
     let tried = after("--profile");
     let trying = tried.is_some();
     let Some(folder) = tried.or_else(|| Some(dirs::data_local_dir()?.join(words::NAME))) else {
@@ -127,6 +146,8 @@ fn main() -> ExitCode {
         Ok(Ok(lock)) => lock,
         Ok(Err(_)) => {
             log::warn!("it runs already: it is asked to show itself");
+            // Whoever starts a program may be answered by it, and by no other.
+            native::lets_another_answer();
             let _ = fs::write(folder.join(home::DOOR), "");
             return ExitCode::SUCCESS;
         }
@@ -147,6 +168,7 @@ fn main() -> ExitCode {
     menus::bring_back(&application);
     application.run(move |cx| {
         fndn::init(cx);
+        fndn::Theme::set_reduced_motion(native::reduces_motion(), cx);
         awake::stay(cx);
         let settings = home::settings(&start.folder);
         home::apply_theme(&settings, cx);
@@ -207,9 +229,55 @@ fn keep_log(folder: &Path) {
     }
 }
 
+/// Whether these arguments start the application, or why they don't. It listens
+/// and acts as soon as it runs: a mistake in them never does so on what the
+/// user keeps, nor does a build made to be tried, which is told where to keep
+/// its own.
+fn started_well(arguments: impl Iterator<Item = String>, tried_out: bool) -> Result<(), String> {
+    const USAGE: &str = "aloud [--profile <folder> [--silent]] [--resume <conversation>]";
+    let (mut arguments, mut profile) = (arguments, false);
+    while let Some(argument) = arguments.next() {
+        match argument.as_str() {
+            "--silent" => {}
+            // Finder starts an application with one of these.
+            finder if finder.starts_with("-psn_") => {}
+            "--profile" | "--resume" => {
+                if arguments.next().is_none_or(|value| value.starts_with("--")) {
+                    return Err(format!("{argument} says nothing. {USAGE}"));
+                }
+                profile |= argument == "--profile";
+            }
+            _ => return Err(format!("{argument} isn't known. {USAGE}")),
+        }
+    }
+    if tried_out && !profile {
+        return Err(format!("a build for development needs a folder of its own. {USAGE}"));
+    }
+    Ok(())
+}
+
 /// What follows `name` among the arguments.
 fn after(name: &str) -> Option<PathBuf> {
     let mut arguments = std::env::args_os().skip_while(|argument| argument != name);
     arguments.next()?;
     arguments.next().map(PathBuf::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_mistake_in_how_it_is_started_starts_nothing() {
+        let starts = |arguments: &[&str], tried_out| {
+            started_well(arguments.iter().map(ToString::to_string), tried_out).is_ok()
+        };
+        assert!(starts(&[], false) && starts(&["-psn_0_1"], false) && starts(&["--resume", "a"], false));
+        assert!(starts(&["--profile", "try", "--silent"], true));
+        for wrong in [&["--help"][..], &["help"], &["--profile"], &["--profile", "--silent"], &["--card"]] {
+            assert!(!starts(wrong, false), "{wrong:?}");
+        }
+        // One to be tried never runs on what the user keeps.
+        assert!(!starts(&[], true) && !starts(&["--silent"], true));
+    }
 }

@@ -42,6 +42,11 @@ impl Trim {
             let start = first.saturating_sub(self.rate / 100);
             self.held.drain(..start);
             end -= start;
+            // From nothing: the noise there is before a word would click.
+            let before = first - start;
+            for (at, sample) in self.held[..before].iter_mut().enumerate() {
+                *sample *= at as f32 / before as f32;
+            }
         }
         self.held.drain(..end).collect()
     }
@@ -58,6 +63,15 @@ mod tests {
         samples.extend([0.0; 1000]);
         assert_eq!(Trim::new(1000).push(&samples).len(), 10 + 99 + 120);
         assert!(Trim::new(1000).push(&[0.0; 50]).is_empty());
+    }
+
+    #[test]
+    fn what_is_said_begins_from_nothing() {
+        let mut samples = vec![0.009; 1000];
+        samples.extend([0.5; 100]);
+        let said = Trim::new(1000).push(&samples);
+        assert_eq!((said[0], said[10]), (0.0, 0.5));
+        assert!(said[1..10].windows(2).all(|two| two[0] < two[1]));
     }
 
     #[test]

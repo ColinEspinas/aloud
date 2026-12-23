@@ -250,12 +250,20 @@ impl RenderOnce for CardFooter {
 #[derive(IntoElement, Default)]
 pub struct CardBody {
     divided: bool,
+    low: bool,
     children: Vec<AnyElement>,
 }
 
 impl CardBody {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Less room above and under it (8px): a row among many, with a control at
+    /// its end.
+    pub fn low(mut self) -> Self {
+        self.low = true;
+        self
     }
 
     /// Draws a soft hairline under the part: it is one row of several.
@@ -274,7 +282,12 @@ impl ParentElement for CardBody {
 impl RenderOnce for CardBody {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         div()
-            .p(px(tokens::SPACE_3))
+            .px(px(tokens::SPACE_3))
+            .py(px(if self.low {
+                tokens::SPACE_2
+            } else {
+                tokens::SPACE_3
+            }))
             .when(self.divided, |body| {
                 body.border_b_1()
                     .border_color(cx.theme().colors().line_soft)

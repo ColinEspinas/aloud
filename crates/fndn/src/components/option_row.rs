@@ -14,9 +14,10 @@
 use crate::{ActiveTheme as _, focus, tokens};
 use gpui::{
     AnyElement, App, ClickEvent, ElementId, InteractiveElement as _, IntoElement,
-    ParentElement as _, RenderOnce, SharedString, StatefulInteractiveElement as _, Styled as _,
+    ParentElement as _, RenderOnce, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
     Window, div, prelude::FluentBuilder as _, px,
 };
+use std::rc::Rc;
 
 type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 
@@ -31,6 +32,7 @@ pub struct OptionRow {
     description_stays: bool,
     description_mono: bool,
     meta: Option<AnyElement>,
+    chosen: Option<bool>,
     disabled: bool,
     danger: bool,
     tab_stop: bool,
@@ -55,6 +57,7 @@ impl OptionRow {
             description_stays: false,
             description_mono: false,
             meta: None,
+            chosen: None,
             disabled: false,
             danger: false,
             tab_stop: false,
@@ -101,6 +104,13 @@ impl OptionRow {
         self
     }
 
+    /// It is a row of a list one is chosen of, and whether it is that one,
+    /// for a screen reader: how it looks is told with the rest.
+    pub fn chosen(mut self, chosen: bool) -> Self {
+        self.chosen = Some(chosen);
+        self
+    }
+
     /// The row cannot be chosen now: it is faint and takes no press.
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
@@ -135,7 +145,9 @@ impl RenderOnce for OptionRow {
         let colors = cx.theme().colors();
         let reachable = self.tab_stop && !self.disabled && self.on_click.is_some();
         let id = self.id;
-        let row = div().id(id.clone());
+        let row = div().id(id.clone()).when_some(self.chosen, |row, chosen| {
+            row.role(Role::ListBoxOption).aria_label(self.text.clone()).aria_selected(chosen)
+        });
         let row = if reachable {
             focus::pressable(row, &id, Self::RADIUS, window, cx)
         } else {
@@ -219,7 +231,12 @@ impl RenderOnce for OptionRow {
                 )
             })
             .when_some(self.on_click.filter(|_| !self.disabled), |row, handler| {
-                row.on_click(handler)
+                let handler = Rc::new(handler);
+                let read = handler.clone();
+                row.when(self.chosen.is_some(), |row| {
+                    focus::read(row, move |window, cx| read(&ClickEvent::default(), window, cx))
+                })
+                .on_click(move |event, window, cx| handler(event, window, cx))
             })
     }
 }

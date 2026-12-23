@@ -10,14 +10,32 @@
 //! icon takes the dot's place. Sizes md (24px) and sm (22px). A tag has no
 //! motion of its own.
 //!
-//! The recipe's remove button is not drawn here: nothing in the browser
-//! removes a tag yet.
+//! A tag that can be taken away ends with a small cross, tinted with the
+//! tag's own colour under the pointer, and is 26px high to hold it.
 
-use crate::{ActiveTheme as _, Icon, IconName, Mode, motion::mix, tokens};
-use gpui::{
-    App, IntoElement, ParentElement as _, RenderOnce, Rgba, SharedString, Styled as _, Window, div,
-    prelude::FluentBuilder as _, px,
+use crate::{
+    ActiveTheme as _, Icon, IconName, Mode, focus,
+    motion::{self, faded, mix},
+    tokens,
 };
+use gpui::{
+    App, ClickEvent, ElementId, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement as _, RenderOnce, Rgba, Role, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Window, div, prelude::FluentBuilder as _, px,
+};
+use std::sync::Arc;
+
+/// The button that takes it away, and its cross.
+const REMOVE: f32 = 24.;
+const CROSS: f32 = 12.;
+
+type RemoveHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
+
+struct Remove {
+    id: ElementId,
+    name: SharedString,
+    handler: RemoveHandler,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TagTone {
@@ -61,6 +79,7 @@ pub struct Tag {
     size: TagSize,
     dot: bool,
     icon: Option<IconName>,
+    remove: Option<Remove>,
 }
 
 impl Tag {
@@ -72,6 +91,7 @@ impl Tag {
             size: TagSize::default(),
             dot: false,
             icon: None,
+            remove: None,
         }
     }
 
@@ -102,10 +122,26 @@ impl Tag {
         self.icon = icon;
         self
     }
+
+    /// Ends it with a cross that takes it away. `name` is what a screen
+    /// reader calls it.
+    pub fn removable(
+        mut self,
+        id: impl Into<ElementId>,
+        name: impl Into<SharedString>,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.remove = Some(Remove {
+            id: id.into(),
+            name: name.into(),
+            handler: Box::new(handler),
+        });
+        self
+    }
 }
 
 impl RenderOnce for Tag {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let colors = cx.theme().colors();
         let dark = cx.theme().mode() == Mode::Dark;
         let hue: Rgba = match self.tone {
@@ -137,6 +173,44 @@ impl RenderOnce for Tag {
             TagSize::Md => (24., 7., tokens::TEXT_SM, tokens::RADIUS_CONTROL, 12.),
             TagSize::Sm => (22., 6., 11.5, tokens::RADIUS_CHIP, 11.),
         };
+        // The border is part of the button's height.
+        let height = if self.remove.is_some() {
+            height + 2.
+        } else {
+            height
+        };
+        let remove = self.remove.map(|Remove { id, name, handler }| {
+            let keys = focus::handle(&id, true, window, cx);
+            let ringed = focus::shows(&keys, window);
+            let (hovered, on_hover) = motion::hover(
+                ElementId::NamedChild(Arc::new(id.clone()), "hover".into()),
+                window,
+                cx,
+            );
+            div()
+                .id(id)
+                .role(Role::Button)
+                .aria_label(name)
+                .track_focus(&keys)
+                .relative()
+                .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .ml(px(-2.))
+                .size(px(REMOVE))
+                .rounded(px(tokens::RADIUS_CHIP))
+                .bg(faded(ink, 0.12 * hovered))
+                .active(|style| style.bg(faded(ink, 0.22)))
+                .cursor_pointer()
+                .on_hover(on_hover)
+                .on_click(handler)
+                .child(Icon::new(IconName::X).size(px(CROSS)).color(ink))
+                .when(ringed, |button| {
+                    button.child(focus::inset_ring(tokens::RADIUS_CHIP, colors.accent))
+                })
+        });
         let dot = (self.dot || self.variant == TagVariant::Outline) && self.icon.is_none();
         div()
             .flex()
@@ -145,7 +219,8 @@ impl RenderOnce for Tag {
             .gap(px(5.))
             .max_w_full()
             .h(px(height))
-            .px(px(inset))
+            .pl(px(inset))
+            .when(remove.is_none(), |tag| tag.pr(px(inset)))
             .rounded(px(radius))
             .border_1()
             .border_color(border)
@@ -166,5 +241,6 @@ impl RenderOnce for Tag {
                 }))
             })
             .child(div().min_w_0().truncate().child(self.label))
+            .children(remove)
     }
 }

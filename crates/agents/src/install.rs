@@ -663,10 +663,10 @@ fn last_line(text: &str) -> Option<&str> {
 }
 
 /// Where the user's npm is: on the `PATH` of their shell, or where Node.js
-/// installs it. Waits for the shell's `PATH`: not to be called from the
-/// window's thread.
+/// installs it. Waits for the shell's `PATH`, asked for again as Node.js may
+/// just have been installed: not to be called from the window's thread.
 pub fn find_npm() -> Option<PathBuf> {
-    let _ = crate::user_path::path();
+    let _ = crate::user_path::path_again();
     let mut also = Vec::new();
     if let Some(home) = process::home() {
         also.push(home.join(".volta").join("bin"));
@@ -695,7 +695,11 @@ impl Run for System {
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
         // npm is a script that `node` runs, and runs it again.
-        crate::user_path::give(&mut command, crate::user_path::path());
+        crate::user_path::give(&mut command, &crate::user_path::path());
+        // It doesn't look for the system's.
+        if let Some(proxy) = crate::proxy::address() {
+            command.env("HTTPS_PROXY", proxy);
+        }
         for (name, value) in &launch.environment {
             command.env(name, value);
         }
@@ -767,7 +771,7 @@ impl Fetch for Https {
     ) -> Result<(), String> {
         // What another download left there is of no use.
         let _ = fs::remove_file(file);
-        bring(&https(), url, file, limit, progress)
+        bring(&https(crate::proxy::address()), url, file, limit, progress)
     }
 }
 
@@ -782,16 +786,26 @@ impl Https {
         limit: u64,
         progress: &mut dyn FnMut(u64, Option<u64>),
     ) -> Result<(), String> {
-        bring(&https(), url, file, limit, progress)
+        bring(&https(crate::proxy::address()), url, file, limit, progress)
     }
 }
 
-fn https() -> ureq::Agent {
-    ureq::AgentBuilder::new()
+/// What downloads, through `proxy` when there is one.
+fn https(proxy: Option<String>) -> ureq::Agent {
+    let agent = ureq::AgentBuilder::new()
         .https_only(true)
         .timeout_connect(Duration::from_secs(20))
-        .timeout_read(Duration::from_secs(60))
-        .build()
+        .timeout_read(Duration::from_secs(60));
+    // One of another kind isn't one it can go through.
+    match proxy.filter(|proxy| !proxy.starts_with("socks")).map(ureq::Proxy::new) {
+        Some(Ok(proxy)) => agent.proxy(proxy),
+        Some(Err(error)) => {
+            log::warn!("agents: the proxy can't be used: {error}");
+            agent
+        }
+        None => agent,
+    }
+    .build()
 }
 
 const UNFINISHED: &str = "The download didn't finish. Check your connection.";

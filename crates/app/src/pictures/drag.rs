@@ -14,6 +14,7 @@ use conversation::{
     engine::{Agent, Shown},
     settings::Place,
     talk::By,
+    under_way::{News, Then},
 };
 use gpui::{AppContext as _, AsyncApp, Entity, QuitMode, WindowHandle};
 use screen::machine::{Area, Point};
@@ -383,9 +384,9 @@ impl Trials {
         let mut trials = vec![
             trial("by its ball, to the bottom", (0.1, 0.5), there(0, 0.5, 0.8), 900, Ends::Stops, (0, Place::Bottom)),
             trial("by a button, thrown to the left", (0.93, 0.5), there(0, 0.3, 0.72), 260, Ends::Throws, (0, Place::Left)),
-            trial("by the switch, to a corner", (0.3, 0.6), there(0, 0.9, 0.1), 700, Ends::Stops, (0, Place::TopRight)),
+            trial("by its words, to a corner", (0.3, 0.6), there(0, 0.9, 0.1), 700, Ends::Stops, (0, Place::TopRight)),
             trial("put back", (0.75, 0.4), there(0, 0.4, 0.6), 500, Ends::Escapes, (0, Place::TopRight)),
-            trial("in a flick", (0.5, 0.5), Point { x: first.x + first.width - 160, y: first.y + 330 }, 60, Ends::Throws, (0, Place::Right)),
+            trial("in a flick", (0.5, 0.5), Point { x: first.x + first.width - 160, y: first.y + 480 }, 60, Ends::Throws, (0, Place::Right)),
         ];
         if last > 0 {
             trials.extend([
@@ -401,15 +402,15 @@ impl Trials {
 
         self.says("a click that slips");
         let was = self.window.update(cx, |pill, _, _| pill.rests_at())?;
-        let writes = cx.read_entity(&self.home, |home, _| home.settings.writes);
         self.clicks((0.06, 0.5), cx).await?;
         let field = self.window.update(cx, |pill, _, cx| pill.state(cx).1)?;
-        self.checks("on the bar, it opens the field", field);
+        self.checks("on the bar, it opens the card", field);
         self.window.update(cx, |pill, _, cx| pill.closes(cx))?;
         waits(700, cx).await;
-        self.clicks((0.36, 0.5), cx).await?;
-        let is = cx.read_entity(&self.home, |home, _| home.settings.writes);
-        self.checks("on the switch, it presses it", is != writes);
+        self.clicks((0.9, 0.5), cx).await?;
+        // The news it was about is gone: only the ball is left.
+        let wide = self.window.update(cx, |pill, _, _| pill.bar())?.map(|bar| f32::from(bar.size.width));
+        self.checks("on its button, it presses it", wide.is_some_and(|wide| wide < 40.));
         self.checks("the bar stays", self.window.update(cx, |pill, _, _| pill.rests_at())? == was);
         waits(1500, cx).await;
 
@@ -460,6 +461,8 @@ pub fn tried(folder: PathBuf) {
         let shown = Shown {
             agent: Agent::Ready,
             view: View { status: Status::Listening, ..View::default() },
+            // Something to say, with a button at its end.
+            news: Some(News { id: 1, text: "I'll remember that you like it".into(), then: Then::Undo }),
             ..Shown::default()
         };
         let home = cx.new(|_| Home::still(Settings::default(), shown));

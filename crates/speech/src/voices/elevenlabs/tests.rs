@@ -115,6 +115,8 @@ fn a_turn_is_said_a_piece_at_a_time_on_one_connection() {
             );
         }
         assert_eq!(hears.recv_timeout(SOON), Ok(Spoken::Done { turn }));
+        // The computer's own voice can rest.
+        assert_eq!(hears.recv_timeout(SOON), Ok(Spoken::Works(true)));
     }
     // One connection said both.
     assert!(opens.try_recv().is_err());
@@ -159,11 +161,16 @@ fn a_turn_is_not_lost_when_the_connection_left_alone_is_gone() {
         let text = "Bonjour.".to_string();
         voice.send(Say::Piece { turn, text }).expect("told");
         voice.send(Say::End { turn }).expect("told");
+        if turn == 2 {
+            // Another is to be ready, until it is known that it isn't needed.
+            assert_eq!(hears.recv_timeout(SOON), Ok(Spoken::Works(false)));
+        }
         assert!(matches!(
             hears.recv_timeout(SOON),
             Ok(Spoken::Sound { turn: said, .. }) if said == turn
         ));
         assert_eq!(hears.recv_timeout(SOON), Ok(Spoken::Done { turn }));
+        assert_eq!(hears.recv_timeout(SOON), Ok(Spoken::Works(true)));
     }
     assert_eq!(opens.try_iter().count(), 2);
 }

@@ -6,7 +6,11 @@
 //! as the names of tabs and buttons are, and only where the window says
 //! nothing of itself.
 
-use crate::machine::{Area, Element, Machine, Pixels};
+use crate::{
+    change::CARET,
+    given::Print,
+    machine::{Area, Element, Machine, Pixels},
+};
 
 /// A word read in a picture, and where it is on the desktop.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,6 +36,12 @@ const NARROW: f32 = 90.;
 /// Where the window names something this near, it says what is there: in
 /// times the height of the words, across and down.
 const NEAR: (i32, i32) = (9, 4);
+/// What is read above and below what changed, in points: letters at the edge of
+/// a picture are read badly.
+const MARGIN: f32 = 24.;
+/// How many times only what changed is read before all of it is again: a word
+/// may be read otherwise with all that is around it.
+const MOST_PARTS: usize = 8;
 
 /// The words that go together among those of the same line.
 fn together(line: Vec<Word>) -> Vec<Word> {
@@ -116,22 +126,77 @@ fn cut(pixels: &Pixels, area: Area, part: Area) -> Pixels {
     }
 }
 
-/// A number that is another's for another picture.
-fn seal(pixels: &Pixels) -> u64 {
-    let turned = |seal: u64, more: u64| (seal.rotate_left(5) ^ more).wrapping_mul(0x517c_c1b7_2722_0a95);
-    pixels
-        .bytes
-        .as_chunks::<8>()
-        .0
-        .iter()
-        .fold(0, |seal, eight| turned(seal, u64::from_le_bytes(*eight)))
+/// The rows of `part` to read again, when these squares of it changed since
+/// `words` were read there. `None` when reading all of it is as well.
+fn bands(changed: &[Area], words: &[Vec<Word>], part: Area, scale: f32) -> Option<Vec<Area>> {
+    let margin = (MARGIN * scale) as i32;
+    let mut rows: Vec<(i32, i32)> = changed.iter().map(|one| (one.y, one.y + one.height)).collect();
+    rows.dedup();
+    let high = |rows: &[(i32, i32)]| rows.iter().map(|(top, bottom)| bottom - top).sum::<i32>();
+    if high(&rows) * 2 > part.height {
+        return None;
+    }
+    // A word is read whole.
+    let touched = words.iter().flatten().filter(|word| touches(word, changed));
+    rows.extend(touched.map(|word| (word.area.y, word.area.y + word.area.height)));
+    rows.sort_unstable();
+    let mut bands: Vec<(i32, i32)> = Vec::new();
+    for (top, bottom) in rows {
+        let (top, bottom) = (top - margin, bottom + margin);
+        match bands.last_mut() {
+            Some(last) if top <= last.1 => last.1 = last.1.max(bottom),
+            _ => bands.push((top, bottom)),
+        }
+    }
+    let areas = bands.iter().filter_map(|&(top, bottom)| {
+        Area { y: top, height: bottom - top, ..part }.within(part)
+    });
+    (high(&bands) * 2 <= part.height).then(|| areas.collect())
 }
 
-/// Reads the windows, and keeps what it read last: a picture that didn't
-/// change isn't read twice.
+fn touches(word: &Word, changed: &[Area]) -> bool {
+    changed.iter().any(|one| one.within(word.area).is_some())
+}
+
+/// `old` with what was `read` again where these squares changed.
+fn put_together(old: &[Vec<Word>], read: Vec<Vec<Word>>, changed: &[Area]) -> Vec<Vec<Word>> {
+    // What is beside is as it was, and its letters may have been cut.
+    let read: Vec<_> =
+        read.into_iter().filter(|line| line.iter().any(|word| touches(word, changed))).collect();
+    let again = |old: &Word| {
+        let is = |new: &Word| new.area.has(old.area.middle()) || old.area.has(new.area.middle());
+        read.iter().flatten().any(is)
+    };
+    let mut lines: Vec<Vec<Word>> = old
+        .iter()
+        .map(|line| {
+            let stays = line.iter().filter(|word| !touches(word, changed) && !again(word));
+            stays.cloned().collect()
+        })
+        .filter(|line: &Vec<Word>| !line.is_empty())
+        .collect();
+    let top = |line: &[Word]| line.first().map_or(0, |word| word.area.y);
+    for line in read {
+        let at = lines.iter().position(|other| top(other) > top(&line)).unwrap_or(lines.len());
+        lines.insert(at, line);
+    }
+    lines
+}
+
+/// What was read last.
+#[derive(Debug)]
+struct Read {
+    print: Print,
+    lines: Vec<Vec<Word>>,
+    /// How many times only a part was read since all of it was.
+    parts: usize,
+}
+
+/// Reads the windows, and keeps what it read last: only what changed in the
+/// picture is read again.
 #[derive(Debug, Default)]
 pub struct Reader {
-    last: Option<(Area, u64, Vec<Vec<Word>>)>,
+    last: Option<Read>,
 }
 
 impl Reader {
@@ -160,18 +225,52 @@ impl Reader {
                 Err(_) => return Vec::new(),
             },
         };
-        let seal = seal(&pixels);
-        let same = |(at, was, _): &&(Area, u64, _)| *at == part && *was == seal;
-        let lines = match self.last.as_ref().filter(same) {
-            Some((.., lines)) => lines.clone(),
-            None => {
-                let lines = machine.read(&pixels, part, scale);
-                // Nothing read isn't kept: there may have been no time to.
-                self.last = (!lines.is_empty()).then(|| (part, seal, lines.clone()));
-                lines
-            }
-        };
+        let lines = self.lines(&pixels, part, scale, &|pixels, part| machine.read(pixels, part, scale));
         untold(lines, known, window)
+    }
+
+    /// The lines written in `pixels`, which are of `part`.
+    fn lines(
+        &mut self,
+        pixels: &Pixels,
+        part: Area,
+        scale: f32,
+        read: &dyn Fn(&Pixels, Area) -> Vec<Vec<Word>>,
+    ) -> Vec<Vec<Word>> {
+        let print = Print::of(part, pixels);
+        if let Some(last) = self.last.as_mut().filter(|last| last.print.area() == part) {
+            // A caret that blinks is nothing to read.
+            if print.change(&last.print, part, CARET, |_| true).is_none() {
+                return last.lines.clone();
+            }
+            let others = print.others(&last.print);
+            let mut changed: Vec<Area> = Vec::new();
+            for square in (0..others.len()).filter(|at| others[*at]).map(|at| print.square(at)) {
+                match changed.last_mut() {
+                    Some(last) if last.y == square.y && last.x + last.width == square.x => {
+                        last.width += square.width;
+                    }
+                    _ => changed.push(square),
+                }
+            }
+            let bands = (last.parts < MOST_PARTS)
+                .then(|| bands(&changed, &last.lines, part, scale))
+                .flatten();
+            if let Some(bands) = bands {
+                let found: Vec<Vec<Vec<Word>>> =
+                    bands.iter().map(|&band| read(&cut(pixels, part, band), band)).collect();
+                let sure = found.iter().all(|lines| !lines.is_empty());
+                let found = found.into_iter().flatten().collect();
+                let lines = put_together(&last.lines, found, &changed);
+                let parts = last.parts + 1;
+                // Nothing read isn't kept: there may have been no time to.
+                self.last = sure.then(|| Read { print, lines: lines.clone(), parts });
+                return lines;
+            }
+        }
+        let lines = read(pixels, part);
+        self.last = (!lines.is_empty()).then(|| Read { print, lines: lines.clone(), parts: 0 });
+        lines
     }
 }
 
@@ -272,6 +371,99 @@ mod tests {
         assert_eq!((part.width, part.height), (2, 2));
         let firsts: Vec<u8> = part.bytes.chunks(4).map(|pixel| pixel[0]).collect();
         assert_eq!(firsts, [5, 6, 9, 10]);
+    }
+
+    /// The picture of `words`, each in colors of its own.
+    fn picture(words: &[Word], area: Area) -> Pixels {
+        let mut bytes = vec![255; (area.width * area.height * 4) as usize];
+        for word in words {
+            let Area { x, y, width, height } = word.area;
+            for row in y..y + height {
+                for column in x..x + width {
+                    // One letter every ten.
+                    let letter = word.text.as_bytes().get(((column - x) / 10) as usize).copied();
+                    let at = ((row * area.width + column) * 4) as usize;
+                    bytes[at] = letter.unwrap_or_default().wrapping_add(((column + row) % 3) as u8);
+                }
+            }
+        }
+        Pixels { width: area.width as u32, height: area.height as u32, bytes }
+    }
+
+    /// Reads `words` in their picture: the lines, and the parts that were read.
+    fn reads(reader: &mut Reader, words: &[Word]) -> (Vec<String>, Vec<Area>) {
+        let parts = std::cell::RefCell::new(Vec::new());
+        let area = Area { width: 600, height: 400, ..WINDOW };
+        let read = |pixels: &Pixels, part: Area| {
+            assert_eq!((pixels.width as i32, pixels.height as i32), (part.width, part.height));
+            parts.borrow_mut().push(part);
+            let mut lines: Vec<Vec<Word>> = Vec::new();
+            for word in words {
+                let Some(seen) = word.area.within(part) else { continue };
+                // One that is cut is read as something else.
+                let cut = seen != word.area;
+                let word = Word { text: if cut { "%".into() } else { word.text.clone() }, area: seen };
+                match lines.last_mut().filter(|line| line[0].area.y == word.area.y) {
+                    Some(line) => line.push(word),
+                    None => lines.push(vec![word]),
+                }
+            }
+            lines
+        };
+        let lines = reader.lines(&picture(words, area), area, 1., &read);
+        let texts = |line: &Vec<Word>| {
+            line.iter().map(|word| word.text.as_str()).collect::<Vec<_>>().join(" ")
+        };
+        (lines.iter().map(texts).collect(), parts.into_inner())
+    }
+
+    #[test]
+    fn only_what_changed_is_read_again() {
+        let mut reader = Reader::default();
+        let mut words: Vec<Word> =
+            (0..12).map(|line| word(&format!("line{line:02}"), 20, 10 + line * 30, 60)).collect();
+        words.insert(6, word("beside", 300, 10 + 5 * 30, 60));
+        let (before, parts) = reads(&mut reader, &words);
+        assert_eq!((before.len(), parts.len()), (12, 1));
+        assert_eq!(before[5], "line05 beside");
+        assert_eq!(reads(&mut reader, &words), (before.clone(), vec![]));
+        // One more word at the end of a line, and the word before is longer.
+        words[5] = word("line05th", 20, 160, 80);
+        words.insert(7, word("more", 380, 160, 40));
+        let (now, parts) = reads(&mut reader, &words);
+        assert_eq!(now[5], "line05th beside more");
+        assert_eq!([&now[..5], &now[6..]].concat(), [&before[..5], &before[6..]].concat());
+        assert_eq!(parts.len(), 1);
+        assert!(parts[0].height < 120 && parts[0].width == 600, "{parts:?}");
+        // One that is gone, and one far from it that wasn't there.
+        words.retain(|word| word.text != "line01");
+        words.push(word("last", 20, 380, 40));
+        let (now, parts) = reads(&mut reader, &words);
+        assert_eq!((now[1].as_str(), now[11].as_str(), now.len()), ("line02", "last", 12));
+        assert_eq!(parts.len(), 2);
+        // Another page is read at once.
+        let words: Vec<Word> =
+            (0..12).map(|line| word(&format!("page{line:02}"), 20, 14 + line * 30, 60)).collect();
+        assert_eq!(reads(&mut reader, &words).1, [Area { width: 600, height: 400, ..WINDOW }]);
+    }
+
+    #[test]
+    fn all_of_it_is_read_again_in_time() {
+        let mut reader = Reader::default();
+        let mut words: Vec<Word> =
+            (0..12).map(|line| word(&format!("line{line:02}"), 20, 10 + line * 30, 60)).collect();
+        reads(&mut reader, &words);
+        let mut whole = 0;
+        for time in 0..=MOST_PARTS {
+            words[4].text = format!("time{time:02}");
+            let (now, parts) = reads(&mut reader, &words);
+            assert_eq!(now[4], words[4].text);
+            whole += usize::from(parts[0].height == 400);
+        }
+        assert_eq!(whole, 1);
+        // A caret is nothing to read.
+        words.push(word("|", 300, 130, 2));
+        assert_eq!(reads(&mut reader, &words).1, []);
     }
 
     #[test]

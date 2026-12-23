@@ -247,7 +247,7 @@ fn stop_stops_and_is_not_told_to_the_agent() {
 fn a_tool_is_allowed_out_loud_by_a_plain_yes_alone() {
     let mut told = Told::new();
     told.heard(Heard::Started);
-    told.heard(said("Take notes."));
+    told.heard(said("Note it all."));
     let acts = told.agent(asks());
     assert_eq!(
         says(&acts),
@@ -283,7 +283,7 @@ fn allows(acts: &[Act]) -> bool {
 fn a_yes_said_before_the_question_was_heard_allows_nothing() {
     let mut told = Told::new();
     told.heard(Heard::Started);
-    told.heard(said("Take notes."));
+    told.heard(said("Note it all."));
     // The user was already speaking when it came.
     told.heard(Heard::Started);
     told.agent(asks());
@@ -305,7 +305,7 @@ fn a_yes_said_before_the_question_was_heard_allows_nothing() {
 #[test]
 fn what_the_voice_says_itself_allows_nothing() {
     let mut told = Told::new();
-    told.answered("Take notes.", "Shall I do it? Yes, go ahead. ");
+    told.answered("Note it all.", "Shall I do it? Yes, go ahead. ");
     told.agent(asks());
     told.now += NOTICED;
     told.heard(Heard::Started);
@@ -358,7 +358,7 @@ fn a_yes_is_a_message_when_tools_are_not_allowed_out_loud() {
     let mut told = Told::new();
     told.talk.approves_aloud = false;
     told.heard(Heard::Started);
-    told.heard(said("Take notes."));
+    told.heard(said("Note it all."));
     told.agent(asks());
     told.now += NOTICED;
     told.heard(Heard::Started);
@@ -435,7 +435,11 @@ fn an_agent_that_goes_away_says_so() {
     let mut told = Told::new();
     told.heard(Heard::Started);
     told.heard(said("Hello."));
-    told.talk.agent_gone("Claude stopped.".into());
+    // Aloud: they may not be looking.
+    let acts = told.talk.agent_gone("Claude stopped.".into());
+    assert_eq!(says(&acts), ["Claude stopped."]);
+    assert!(matches!(acts[..], [Act::Say { .. }, Act::SaidAll { .. }]));
+    told.talk.quiet();
     assert_eq!(told.talk.status(), Status::Listening);
     assert!(told.talk.view().lines[1].failed);
     // What it says of itself with nothing asked is the window's to show.
@@ -621,7 +625,8 @@ fn a_compaction_is_left_however_it_ends() {
         told.agent(Event::Compacting(true));
         speaks(&mut told, "Hello?");
         let acts = told.talk.agent_gone("Claude stopped.".into());
-        assert!(matches!(acts[..], [Act::SaidAll { .. }]));
+        assert_eq!(says(&acts), ["Claude stopped."]);
+        assert!(matches!(acts.last(), Some(Act::SaidAll { .. })));
         assert!(!told.talk.view().compacting && !told.talk.works());
         told.talk.quiet();
         assert_eq!(told.talk.status(), Status::Listening);
@@ -1006,8 +1011,9 @@ fn a_word_of_approval_changes_nothing_of_what_the_agent_does() {
     assert_eq!(told.heard(said("Very good.")), [Act::Resume]);
     let lines = told.talk.view().lines;
     assert!(lines.iter().any(|line| line.by == By::Agent && line.going));
-    // Nobody is at work: it is an answer like any other.
+    // Nobody is at work, nor speaks: it is an answer like any other.
     told.agent(ended());
+    told.talk.quiet();
     assert_eq!(prompts(&speaks(&mut told, "Thanks.")), ["Thanks."]);
     // What it asks is answered.
     told.agent(tool("2", "Look"));
@@ -1075,4 +1081,113 @@ fn what_is_said_during_the_steps_comes_with_what_came_of_them() {
     let given = told.talk.joins(told.now);
     assert_eq!(given.as_deref(), Some("My name is Zoé.\nWith an accent."));
     assert!(told.talk.listens() && told.talk.follows().cut);
+}
+
+#[test]
+fn a_voice_that_fails_midway_goes_on_with_the_other() {
+    let mut told = Told::new();
+    let turn = told.answered("Tell me all.", "One is here. Two is there. Three is far. Four");
+    told.talk.reaches(1);
+    let acts = told.talk.voice_failed(turn, &Failure::Unreachable, false);
+    assert_eq!(acts[..2], [Act::FallBack(Failure::Unreachable), Act::Hush { turn: turn + 1 }]);
+    assert_eq!(says(&acts), ["Two is there.", "Three is far."]);
+    // The rest comes after it, in the same turn.
+    let acts = told.agent(ended());
+    assert_eq!(acts, [Act::Say { turn: turn + 1, text: "Four".into() }, Act::SaidAll { turn: turn + 1 }]);
+    // One that was given it all is told so.
+    let mut told = Told::new();
+    let turn = told.answered("Tell me all.", "One is here. Two");
+    told.agent(ended());
+    told.talk.reaches(1);
+    let acts = told.talk.voice_failed(turn, &Failure::Unreachable, false);
+    assert_eq!((says(&acts), acts.last()), (vec!["Two"], Some(&Act::SaidAll { turn: turn + 1 })));
+}
+
+#[test]
+fn a_word_that_it_is_all_right_doesn_t_cut_the_voice() {
+    for written in [false, true] {
+        for word in ["OK.", "D'accord.", "Merci."] {
+            let mut told = Told::new();
+            told.answered("Tell me all.", "One is here. Two is there. Three is far. Four");
+            if written {
+                told.agent(ended());
+            }
+            told.heard(Heard::Started);
+            assert_eq!(told.heard(Heard::Partly(word.into())), [], "{word}");
+            assert_eq!(told.heard(said(word)), [Act::Resume], "{word}");
+            assert_eq!(told.talk.status(), Status::Speaking);
+        }
+    }
+    // It answers what was asked, at once.
+    let mut told = Told::new();
+    told.answered("Write to Nora.", "It's written. Shall I send it?");
+    told.agent(ended());
+    told.heard(Heard::Started);
+    assert!(matches!(told.heard(Heard::Partly("OK.".into()))[..], [Act::Hush { .. }]));
+    assert_eq!(prompts(&told.heard(said("OK."))), ["OK."]);
+}
+
+#[test]
+fn a_noise_first_taken_for_words_doesn_t_end_the_answer() {
+    let mut told = Told::new();
+    told.answered("Tell me all.", "One is here. Two is there. Three is far. Four");
+    told.talk.reaches(1);
+    told.heard(Heard::Started);
+    assert!(matches!(told.heard(Heard::Partly("Hello.".into()))[..], [Act::Hush { .. }]));
+    // What it goes on writing meanwhile comes after.
+    told.agent(text(" is last. It"));
+    let acts = told.heard(said(""));
+    assert_eq!(says(&acts), ["Two is there.", "Three is far.", "Four is last."]);
+    assert_eq!(acts.last(), Some(&Act::Resume));
+    assert_eq!(says(&told.agent(ended())), ["It"]);
+    // One that was whole is said to its end, and is over then.
+    let mut told = Told::new();
+    told.answered("Tell me all.", "One is here. Two");
+    told.agent(ended());
+    told.heard(Heard::Started);
+    told.heard(Heard::Partly("Hello.".into()));
+    let acts = told.heard(said("Hum."));
+    assert!(matches!(acts[..], [Act::Hush { .. }, Act::Say { .. }, Act::Say { .. }, Act::SaidAll { .. }, Act::Resume]), "{acts:?}");
+    // And words are words.
+    told.heard(Heard::Started);
+    told.heard(Heard::Partly("Hello.".into()));
+    assert_eq!(says(&told.heard(said("Hello."))), Vec::<&str>::new());
+}
+
+#[test]
+fn what_failed_is_said_in_plain_words() {
+    let mut told = Told::new();
+    speaks(&mut told, "Hello.");
+    let why = "Claude reached your usage limit: You've hit your session limit · resets 3pm";
+    let acts = told.agent(Event::Said(Said::Ended { failed: true, text: why.into(), cost_usd: None }));
+    assert_eq!(says(&acts), ["Claude reached your usage limit."]);
+    // All of it is written.
+    assert_eq!(told.talk.view().lines.last().map(|line| line.text.as_str()), Some(why));
+    for (why, said) in [
+        ("Claude reached its limit and stopped.", "Claude reached its limit and stopped."),
+        ("Claude couldn't answer: its service can't be reached.", "Claude couldn't answer: its service can't be reached."),
+        ("Claude couldn't answer: getaddrinfo ENOTFOUND api.anthropic.com", "Claude couldn't answer."),
+        ("Claude n'a pas pu répondre : « it broke »", "Claude n'a pas pu répondre."),
+        ("Codex isn't signed in. Run `codex login` in a terminal, then try again.", "Codex isn't signed in. Run codex login in a terminal, then try again."),
+    ] {
+        assert_eq!(aloud(why), said);
+    }
+    // Written answers are.
+    told.talk.reads = false;
+    speaks(&mut told, "Hello?");
+    assert_eq!(says(&told.agent(Event::Said(Said::Ended { failed: true, text: why.into(), cost_usd: None }))), Vec::<&str>::new());
+}
+
+#[test]
+fn a_yes_to_something_else_allows_nothing() {
+    let sends = |question: &str| {
+        let mut told = Told::new();
+        speaks(&mut told, "Tidy my mail.");
+        let Event::Asked(asked, ask) = asks() else { panic!("a question") };
+        told.agent(Event::Asked(asked, Ask { input: json!({ QUESTION: question }), ..ask }));
+        told.now += NOTICED;
+        allows(&speaks(&mut told, "Yes, send it."))
+    };
+    assert!(sends("Can I send it, in Mail?"));
+    assert!(!sends("Can I delete this for good?"));
 }

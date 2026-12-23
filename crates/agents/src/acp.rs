@@ -20,15 +20,16 @@
 //!
 //! What the agent says that is used: `session/update` notifications (text
 //! as it is written, its tools' calls and their ends, the compaction of what
-//! it remembers, how much that is), its
+//! it remembers, how much that is, the title it gives), its
 //! `session/request_permission` requests, which the user answers, and the
 //! end of each prompt with its stop reason. Anything else is let be, and a
 //! request that isn't served is answered that it isn't there: a newer agent
 //! may say more than this reads.
 
 use super::{
-    AgentKind, Answer, Ask, ConfigOption, Event, Login, Message, OptionKind, Question, Reading,
-    Said, Setup,
+    AgentKind, Answer, Ask, ConfigOption, Event, Login, Message, OptionKind, Past, Question,
+    Reading, Said, Setup,
+    memory::Notes,
     spare::{self, Since, Spare, Stage},
 };
 use base64::{Engine as _, prelude::BASE64_STANDARD};
@@ -36,6 +37,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{HashMap, VecDeque},
     path::PathBuf,
+    time::SystemTime,
 };
 
 /// The version of the protocol the chat speaks.
@@ -44,6 +46,10 @@ pub const PROTOCOL_VERSION: u64 = 1;
 const NO_SUCH_METHOD: i64 = -32601;
 /// The protocol's code for a request refused until the user signs in.
 const AUTH_REQUIRED: i64 = -32000;
+/// The protocol's code for a session, or another thing, that isn't there.
+const NOT_FOUND: i64 = -32002;
+/// And for a limit of the user's account that is reached.
+const QUOTA_EXCEEDED: i64 = -32003;
 
 /// What the chat's requests to the agent were, by their id.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,6 +73,8 @@ enum Asked {
     Shorten,
     /// A session that isn't used any more, let go of.
     Close,
+    /// One the user deleted.
+    Delete,
 }
 
 /// The id the session's models are given when an agent lists them the
@@ -80,6 +88,9 @@ pub const SESSION_MODEL: &str = "session-model";
 const COMPACT: &str = "compact";
 /// The command that has an agent shorten what it remembers.
 const SHORTEN: &str = "compact";
+/// Before how it is to behave, for one that takes up a conversation it was
+/// told otherwise in, or may have been: it keeps what it was started with.
+const TOLD_AGAIN: &str = "How you are to behave in this conversation, which replaces all you were told of it before:\n";
 
 /// The agent spoken to in the Agent Client Protocol.
 pub struct Acp {
@@ -87,14 +98,20 @@ pub struct Acp {
     folder: PathBuf,
     /// The MCP servers it is given.
     servers: Vec<Value>,
+    /// What Claude noted in the user's other sessions there.
+    pub notes: Option<Notes>,
     /// How it is to behave, until it was told.
     instructions: Option<String>,
+    /// That is all it is given.
+    bare: bool,
+    /// The same, kept with the conversation.
+    behaves: String,
     next_id: u64,
     requests: Vec<(u64, Asked)>,
     /// The session, once the agent made it.
     session: Option<String>,
     /// The one to take up again.
-    resumes: Option<String>,
+    resumes: Option<Past>,
     /// The options still to be set before the agent is given a message.
     to_set: VecDeque<(String, String)>,
     /// The session is there, its options set.
@@ -105,6 +122,9 @@ pub struct Acp {
     turn: u64,
     /// The questions the agent asked that the user hasn't answered.
     pending: Vec<Value>,
+    /// The turn under way was asked to stop: what it still asks is answered
+    /// with that.
+    stopping: bool,
     /// The session's options as the agent last gave them.
     options: Vec<ConfigOption>,
     /// The agent takes pictures.
@@ -125,19 +145,35 @@ pub struct Acp {
     /// How it is to behave, when that was told with the first message: a
     /// shortened copy may have forgotten it.
     told: Option<String>,
+    /// It couldn't go on from the conversation it was to take up.
+    forgot: bool,
     /// The agent copies a session, and lets go of one.
     copies: bool,
     closes: bool,
+    /// It deletes what it keeps of one.
+    deletes: bool,
+    /// What was said before in a conversation it doesn't have, for it to be told.
+    before: Option<String>,
     /// It has a command that shortens what it remembers.
     shortens: bool,
     /// How much it remembers, of how much it can.
     used: Option<(u64, u64)>,
+    /// How much it did at the first message, its instructions and tools.
+    first: Option<u64>,
+    /// When it was last asked something. By the clock, which goes on while the
+    /// computer sleeps.
+    asked: Option<SystemTime>,
+    /// It took in something of what it was asked: the conversation can be
+    /// taken up again.
+    begun: bool,
+    /// Its instructions aren't those it was started with.
+    changed: bool,
     /// How much it must remember for a copy to be made, after one that came
     /// to nothing.
     after: u64,
     /// The copy the conversation is to go on in.
     spare: Option<Spare>,
-    /// What was said in the last turn.
+    /// What was said last.
     last: Since,
     /// What the copy it goes on in is to be told with the next message.
     since: Option<String>,
@@ -150,7 +186,10 @@ impl Acp {
             kind,
             folder: setup.folder.clone(),
             servers: setup.servers.clone(),
+            notes: None,
             instructions: (!setup.instructions.is_empty()).then(|| setup.instructions.clone()),
+            bare: setup.bare,
+            behaves: setup.instructions.clone(),
             next_id: 0,
             requests: Vec::new(),
             session: None,
@@ -160,6 +199,7 @@ impl Acp {
             waiting: Vec::new(),
             turn: 0,
             pending: Vec::new(),
+            stopping: false,
             options: Vec::new(),
             pictures: false,
             steers: false,
@@ -169,10 +209,17 @@ impl Acp {
             compacted: None,
             started: Value::Null,
             told: None,
+            forgot: false,
             copies: false,
             closes: false,
+            deletes: false,
+            before: (!setup.before.is_empty()).then(|| setup.before.clone()),
             shortens: false,
             used: None,
+            first: None,
+            asked: None,
+            begun: false,
+            changed: false,
             after: 0,
             spare: None,
             last: Since::default(),
@@ -196,9 +243,11 @@ impl Acp {
             return String::new();
         };
         self.turn += 1;
+        self.stopping = false;
         self.kinds.clear();
         self.names.clear();
-        self.last = Since::default();
+        self.last = self.last.end();
+        self.asked = Some(SystemTime::now());
         let said = if message.said.is_empty() { &message.text } else { &message.said };
         self.note(|since| since.asks(said));
         let mut prompt = Vec::new();
@@ -279,19 +328,40 @@ impl Acp {
             .get("message")
             .and_then(Value::as_str)
             .unwrap_or_default();
+        // Said by what carries the message, and nothing of it.
+        let message = message.trim().trim_start_matches("Internal error: ");
         let lower = message.to_lowercase();
-        if code == Some(AUTH_REQUIRED)
+        let name = self.kind.name();
+        let limit = code == Some(QUOTA_EXCEEDED)
+            || lower.contains("usage limit")
+            || lower.contains("hit your") && lower.contains("limit");
+        if limit {
+            // It tells when it can be used again.
+            if message.is_empty() || lower == "quota exceeded" {
+                format!("{name} reached your usage limit.")
+            } else {
+                format!("{name} reached your usage limit: {message}")
+            }
+        } else if code == Some(AUTH_REQUIRED)
             || lower.contains("auth")
             || lower.contains("login")
             || lower.contains("log in")
             || lower.contains("sign in")
         {
             self.kind.signed_out()
-        } else if message.trim().is_empty() {
-            format!("{} couldn't answer.", self.kind.name())
+        } else if message.is_empty() {
+            format!("{name} couldn't answer.")
         } else {
-            format!("{} couldn't answer: {}", self.kind.name(), message.trim())
+            format!("{name} couldn't answer: {message}")
         }
+    }
+
+    /// Whether `error`, of a message, says that the agent has the conversation
+    /// no more. Claude's adapter outlives Claude, and says so each time.
+    fn is_lost(error: &Value) -> bool {
+        let why = text_of(error.get("message")).to_lowercase();
+        let missing = error.get("code").and_then(Value::as_i64) == Some(NOT_FOUND);
+        missing && why.contains("session") || why.contains("start a new session")
     }
 
     /// What an answer to one of the chat's requests says.
@@ -301,6 +371,13 @@ impl Acp {
         };
         let (_, asked) = self.requests.remove(at);
         if let Some(error) = line.get("error") {
+            if asked == Asked::Prompt && Self::is_lost(error) {
+                log::warn!("agents: {} lost the conversation: {}", self.kind.name(), text_of(error.get("message")));
+                return Reading {
+                    events: vec![Event::Lost],
+                    replies: Vec::new(),
+                };
+            }
             let why = match asked {
                 Asked::Steer(said) => {
                     log::warn!("agents: {} couldn't be told during its turn", self.kind.name());
@@ -315,6 +392,10 @@ impl Acp {
                         self.kind.name(),
                         error.get("message").and_then(Value::as_str).unwrap_or("")
                     );
+                    self.begins(params.get("systemPrompt").is_some());
+                    // Told what was said, it goes on with it all the same.
+                    self.forgot = self.before.is_none();
+                    self.since = self.before.take();
                     return Reading {
                         events: Vec::new(),
                         replies: vec![self.request(Asked::NewSession, "session/new", params)],
@@ -338,6 +419,11 @@ impl Acp {
                     };
                 }
                 Asked::Close => return Reading::default(),
+                Asked::Delete => {
+                    let why = error.get("message").and_then(Value::as_str).unwrap_or("");
+                    log::warn!("agents: {} couldn't delete a conversation: {why}", self.kind.name());
+                    return Reading::default();
+                }
                 // The option stays as it was, which the chat still shows.
                 // The options stay as they were: said again, for what
                 // showed the change to take it back.
@@ -388,7 +474,7 @@ impl Acp {
                         .and_then(|sessions| sessions.get(what))
                         .is_some_and(|can| !can.is_null())
                 };
-                (self.copies, self.closes) = (can("fork"), can("close"));
+                (self.copies, self.closes, self.deletes) = (can("fork"), can("close"), can("delete"));
                 let mut params = json!({
                     "cwd": self.folder,
                     "mcpServers": self.servers,
@@ -398,34 +484,56 @@ impl Acp {
                     // Claude's own applications: these, and their copies,
                     // would fill the list there. Forbidden rather than not
                     // asked for, the agent would tell of it in its answers.
-                    params["_meta"] = json!({
-                        "claudeCode": { "options": { "settings": { "remoteControlAtStartup": false } } },
-                    });
+                    //
+                    // And it adds to its own notes on the user, though nobody
+                    // asked for it: they have one place where they read,
+                    // correct and empty what is remembered of them. Those
+                    // there are already are told below.
+                    let mut apart = json!({ "remoteControlAtStartup": false, "autoMemoryEnabled": false });
+                    if let Some(notes) = &self.notes {
+                        apart["permissions"] = notes.rules();
+                    }
+                    params["_meta"] = json!({ "claudeCode": { "options": { "settings": apart } } });
+                    if self.bare {
+                        let options = &mut params["_meta"]["claudeCode"]["options"];
+                        options["tools"] = json!([]);
+                        options["skills"] = json!([]);
+                        // Nor what the user wrote for it to read, nor their
+                        // own servers, which would be started for nothing.
+                        options["env"] = json!({ "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1" });
+                        options["strictMcpConfig"] = json!(true);
+                        options["settingSources"] = json!(["user"]);
+                        // Nobody takes it up again.
+                        options["persistSession"] = json!(false);
+                    }
                 }
                 // Added to the agent's own: replaced, it would forget how
-                // to use its tools.
-                if result
-                    .pointer("/agentCapabilities/sessionCapabilities/systemPrompt")
-                    .is_some_and(|takes| !takes.is_null())
-                    && let Some(instructions) = self.instructions.take()
-                {
-                    params["systemPrompt"] = json!({
-                        "mode": "append",
-                        "content": [{ "type": "text", "text": instructions }],
-                    });
+                // to use its tools. Unless it has none.
+                if can("systemPrompt") {
+                    let notes = self.notes.as_ref().map(Notes::told);
+                    let told: Vec<String> = self.instructions.take().into_iter().chain(notes).collect();
+                    if !told.is_empty() {
+                        params["systemPrompt"] = json!({
+                            "mode": if self.bare { "override" } else { "append" },
+                            "content": [{ "type": "text", "text": told.join("\n\n") }],
+                        });
+                    }
                 }
                 self.started = params.clone();
                 let logins = logins_of(result.get("authMethods"));
-                let takes_up = result
-                    .pointer("/agentCapabilities/sessionCapabilities/resume")
-                    .is_some_and(|takes| !takes.is_null());
-                let asks = match self.resumes.take().filter(|_| takes_up) {
-                    Some(session) => {
+                self.forgot = self.resumes.is_some() && !can("resume") && self.before.is_none();
+                let asks = match self.resumes.take().filter(|_| can("resume")) {
+                    Some(past) => {
                         let new = params.clone();
+                        let session = past.session.clone();
                         params["sessionId"] = json!(session);
+                        self.takes_up(past);
                         self.request(Asked::Resumes(session, new), "session/resume", params)
                     }
-                    None => self.request(Asked::NewSession, "session/new", params),
+                    None => {
+                        self.since = self.before.take();
+                        self.request(Asked::NewSession, "session/new", params)
+                    }
                 };
                 Reading {
                     events: if logins.is_empty() {
@@ -437,7 +545,12 @@ impl Acp {
                 }
             }
             Asked::Resumes(session, _) => {
-                log::info!("agents: {} took up the conversation", self.kind.name());
+                log::info!(
+                    "agents: {} took up the conversation, {} tokens, last asked {:?} ago",
+                    self.kind.name(),
+                    self.used.map_or(0, |(used, _)| used),
+                    self.asked.and_then(|asked| asked.elapsed().ok()).unwrap_or_default()
+                );
                 self.session = Some(session);
                 self.settle_with(session_options(result))
             }
@@ -453,7 +566,11 @@ impl Acp {
                     };
                 };
                 self.session = Some(session.to_string());
-                self.settle_with(session_options(result))
+                let mut reading = self.settle_with(session_options(result));
+                if std::mem::take(&mut self.forgot) {
+                    reading.events.insert(0, Event::Forgot);
+                }
+                reading
             }
             Asked::Steer(said) => {
                 let taken = result.get("outcome").and_then(Value::as_str) == Some("injected");
@@ -482,7 +599,7 @@ impl Acp {
                 events: Vec::new(),
                 replies: self.shortened(),
             },
-            Asked::Close => Reading::default(),
+            Asked::Close | Asked::Delete => Reading::default(),
             Asked::SetModel(model) => {
                 let mut options = self.options.clone();
                 if let Some(option) = options.iter_mut().find(|option| option.id == SESSION_MODEL) {
@@ -492,6 +609,7 @@ impl Acp {
             }
             Asked::Prompt => {
                 self.pending.clear();
+                self.begun = true;
                 let reason = result
                     .get("stopReason")
                     .and_then(Value::as_str)
@@ -528,6 +646,46 @@ impl Acp {
         reading
     }
 
+    /// Goes on from `past`, if the agent has it.
+    fn takes_up(&mut self, past: Past) {
+        self.changed = past.changed || past.behaves != self.behaves;
+        if self.changed && !self.behaves.is_empty() {
+            self.instructions = Some(format!("{TOLD_AGAIN}{}", self.behaves));
+        }
+        // All of it counts as said, when that isn't known.
+        (self.used, self.first, self.after) = (past.used, past.first.or(Some(0)), past.after);
+        (self.asked, self.since, self.begun) = (past.asked, past.since, true);
+    }
+
+    /// It has nothing to go on from: it is told how to behave, unless it was
+    /// `told` as it starts.
+    fn begins(&mut self, told: bool) {
+        self.instructions = (!told && !self.behaves.is_empty()).then(|| self.behaves.clone());
+        (self.used, self.first, self.after) = (None, None, 0);
+        (self.asked, self.since) = (None, None);
+        (self.begun, self.changed) = (false, false);
+    }
+
+    /// The conversation as it is, to be taken up again by another program.
+    /// `None` before anything was said in it.
+    pub fn past(&self) -> Option<Past> {
+        let session = self.session.clone().filter(|_| self.begun)?;
+        Some(Past {
+            session,
+            behaves: self.behaves.clone(),
+            changed: self.changed,
+            used: self.used,
+            first: self.first,
+            // A copy that was being made comes to nothing.
+            after: match (&self.spare, self.used) {
+                (Some(_), Some((used, _))) => spare::again(used),
+                _ => self.after,
+            },
+            asked: self.asked,
+            since: self.since.clone(),
+        })
+    }
+
     /// Notes what was said, for a copy to be told.
     fn note(&mut self, said: impl Fn(&mut Since)) {
         said(&mut self.last);
@@ -541,7 +699,7 @@ impl Acp {
         let session = result.get("sessionId").and_then(Value::as_str);
         let Some(spare) = &mut self.spare else {
             // It was let go of meanwhile.
-            return session.map(|session| self.close(session.into())).unwrap_or_default();
+            return session.map(|session| self.lets_go(session.into())).unwrap_or_default();
         };
         let Some(session) = session else {
             return self.drops_spare("it made no copy");
@@ -600,7 +758,27 @@ impl Acp {
         };
         log::warn!("agents: {} has no shorter copy of the conversation: {why}", self.kind.name());
         self.after = spare::again(self.used.map_or(0, |(used, _)| used));
-        spare.session.map(|session| self.close(session)).unwrap_or_default()
+        spare.session.map(|session| self.lets_go(session)).unwrap_or_default()
+    }
+
+    /// The lines that let go of a copy nothing was ever said in: it is of no
+    /// use to anyone.
+    fn lets_go(&mut self, copy: String) -> Vec<String> {
+        if self.deletes { self.forget(copy) } else { self.close(copy) }
+    }
+
+    /// The lines that have the agent delete what it keeps of `session`, if it
+    /// can: none otherwise.
+    pub fn forget(&mut self, session: String) -> Vec<String> {
+        if !self.deletes || self.session.as_ref() == Some(&session) {
+            return Vec::new();
+        }
+        vec![self.request(Asked::Delete, "session/delete", json!({ "sessionId": session }))]
+    }
+
+    /// The ids of the conversation, and of its copy.
+    pub fn sessions(&self) -> Vec<String> {
+        self.session.iter().chain(self.spare.iter().filter_map(|spare| spare.session.as_ref())).cloned().collect()
     }
 
     fn close(&mut self, session: String) -> Vec<String> {
@@ -610,11 +788,35 @@ impl Acp {
         vec![self.request(Asked::Close, "session/close", json!({ "sessionId": session }))]
     }
 
-    /// Goes on in the copy, if it is ready. Or has one made, once the
-    /// conversation is long, unless `busy`. To be called while nothing is
-    /// asked of the agent: whether it goes on in the copy, which knows what
-    /// was said and none of the screens, and the lines to write.
+    /// Whether a copy may be made as it is, of a conversation that is long, or
+    /// that will be once the user is `away`.
+    fn wants_spare(&self, away: bool) -> bool {
+        self.copies
+            && self.shortens
+            && self.spare.is_none()
+            && self.used.is_some_and(|(used, size)| {
+                used >= self.after
+                    && (spare::is_long(used, size)
+                        || away && spare::is_long_away(used, size, self.first.unwrap_or_default()))
+            })
+    }
+
+    /// Whether the conversation is to be made shorter once the user was away
+    /// for a while: [`Acp::tidy`] is to be called now and then.
+    pub fn awaits(&self) -> bool {
+        self.settled && self.wants_spare(true)
+    }
+
     pub fn tidy(&mut self, busy: bool) -> (bool, Vec<String>) {
+        self.tidy_at(busy, SystemTime::now())
+    }
+
+    /// Goes on in the copy, if it is ready. Or has one made, once the
+    /// conversation is long, or the user left it, unless `busy`. To be called
+    /// while nothing is asked of the agent: whether it goes on in the copy,
+    /// which knows what was said and none of the screens, and the lines to
+    /// write.
+    pub fn tidy_at(&mut self, busy: bool, now: SystemTime) -> (bool, Vec<String>) {
         if !self.settled || self.under_way() {
             return (false, Vec::new());
         }
@@ -624,17 +826,16 @@ impl Acp {
         if self.spare.as_ref().is_some_and(|spare| spare.stage == Stage::Ready) {
             return (true, self.goes_over());
         }
-        let long = self.used.is_some_and(|(used, size)| {
-            used >= self.after && spare::is_long(used, size)
-        });
-        let Some(session) = self
-            .session
-            .clone()
-            .filter(|_| long && !busy && self.spare.is_none() && self.copies && self.shortens)
-        else {
+        let since = self.asked.and_then(|asked| now.duration_since(asked).ok()).unwrap_or_default();
+        let wanted = !busy && self.wants_spare(spare::is_away(since));
+        let Some(session) = self.session.clone().filter(|_| wanted) else {
             return (false, Vec::new());
         };
-        log::info!("agents: {} makes a shorter copy of the conversation", self.kind.name());
+        log::info!(
+            "agents: {} makes a shorter copy of the conversation, {} tokens, last asked {since:?} ago",
+            self.kind.name(),
+            self.used.map_or(0, |(used, _)| used)
+        );
         let mut params = self.started.clone();
         params["sessionId"] = json!(session);
         if self.kind == AgentKind::ClaudeCode {
@@ -664,6 +865,7 @@ impl Acp {
             self.kind.name()
         );
         self.used = Some((used, size));
+        self.first = None;
         // One that isn't much shorter would be copied again at once.
         self.after = if spare::is_long(used, size) { spare::again(used) } else { 0 };
         let mut lines = self
@@ -744,6 +946,7 @@ impl Acp {
     /// Takes in what a `session/update` says, and what it comes to.
     fn told_of(&mut self, update: &Value) -> Reading {
         let events = self.update(update);
+        self.begun |= self.under_way() && events.iter().any(|event| matches!(event, Event::Said(_)));
         // It is being shortened where it is: the copy comes too late.
         let late = events.contains(&Event::Compacting(true));
         Reading {
@@ -825,6 +1028,12 @@ impl Acp {
             Some("usage_update") => {
                 let count = |of: &str| update.get(of).and_then(Value::as_u64);
                 self.used = count("used").zip(count("size")).or(self.used);
+                if self.under_way() {
+                    // It is told as each of its requests begins.
+                    self.asked = Some(SystemTime::now());
+                    self.begun = true;
+                    self.first = self.first.or(self.used.map(|(used, _)| used));
+                }
                 Vec::new()
             }
             Some("available_commands_update") => {
@@ -833,6 +1042,10 @@ impl Acp {
                     command.get("name").and_then(Value::as_str) == Some(SHORTEN)
                 });
                 Vec::new()
+            }
+            Some("session_info_update") => {
+                let title = text_of(update.get("title"));
+                return (!title.trim().is_empty()).then_some(Event::Titled(title)).into_iter().collect();
             }
             Some("config_option_update") => {
                 return options_of(update.get("configOptions"))
@@ -910,6 +1123,7 @@ impl Acp {
             .drain(..)
             .map(|id| withdrawn(&id))
             .collect();
+        self.stopping = self.under_way();
         lines.push(
             json!({ "jsonrpc": "2.0", "method": "session/cancel", "params": { "sessionId": session } })
                 .to_string(),
@@ -953,11 +1167,13 @@ impl Acp {
                 }
             }
             (Some("session/request_permission"), Some(id))
-                if line.pointer("/params/sessionId").and_then(Value::as_str).is_some_and(|of| {
-                    self.session.as_deref().is_some_and(|session| of != session)
-                }) =>
+                if self.stopping
+                    || line.pointer("/params/sessionId").and_then(Value::as_str).is_some_and(|of| {
+                        self.session.as_deref().is_some_and(|session| of != session)
+                    }) =>
             {
-                // The copy has nothing to do but be shorter.
+                // It crossed the user's stop. Or the copy asks, that has
+                // nothing to do but be shorter.
                 Reading {
                     events: Vec::new(),
                     replies: vec![withdrawn(id)],

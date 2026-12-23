@@ -1,50 +1,54 @@
-//! The window of the settings.
+//! The settings, a page of the window: the eleven lines that matter, and the
+//! rest folded under them.
 
-mod companions;
+pub mod companion;
+pub mod dialogs;
 pub mod picker;
 pub mod row;
 
 use crate::{
     home::Home,
     permissions, pill,
-    shortcut::{Does, Refused},
+    window::field::{self, boxed},
     words,
 };
-use agents::AgentKind;
+use companion::Companion;
 use conversation::{
-    Command, Settings,
+    Settings,
     engine::Agent,
-    settings::{Asks, Pace, Place, Reading, Voice},
+    settings::{Asks, Listens, Pace, Place, Reading, Voice},
 };
+use dialogs::Dialogs;
 use fndn::{
-    ActiveTheme as _, Alert, AlertTone, Button, ButtonSize, Card, ScrollArea, SegmentedControl,
-    Select, Switch, TextArea, TextAreaEvent, focus, tokens,
+    ActiveTheme as _, Alert, AlertTone, Button, ButtonSize, ButtonVariant, Card, Collapsible,
+    IconName, ScrollArea, SegmentedControl, Select, Switch, Tag, TextField, TextFieldEvent, focus,
+    tokens,
 };
 use gpui::{
-    AnyElement, App, AppContext as _, Bounds, Context, Entity, FocusHandle, Global,
-    InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, Render, Role,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Task, TitlebarOptions, Window, WindowBounds,
-    WindowHandle, WindowOptions, div, prelude::FluentBuilder as _, px, size,
+    AnyElement, App, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _,
+    IntoElement, KeyDownEvent, ParentElement as _, PathPromptOptions, Render, Role, ScrollHandle,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div,
+    prelude::FluentBuilder as _, px,
 };
-use companions::Companions;
 use picker::Picker;
 use row::SettingRow;
+use screen::key::Key;
 use speech::{
     Language,
     audio::{Device, microphones, speakers},
 };
 use std::time::Duration;
 
-const WIDTH: f32 = 640.;
-const HEIGHT: f32 = 720.;
-/// The width of a field at the end of a row.
-const FIELD: f32 = 220.;
+/// The width of what is chosen at the end of a line, and of what is written.
+const PICK: f32 = 190.;
+const MANNER: f32 = 300.;
 const SPEEDS: [f32; 5] = [0.8, 0.9, 1.05, 1.15, 1.2];
 /// How long the user may pause.
 const PATIENCE: [u64; 3] = [300, 400, 900];
-
-/// The width past which a row is harder to follow from end to end.
-const WIDEST: f32 = 720.;
+const THEMES: [&str; 3] = ["system", "light", "dark"];
+const LISTENS: [Listens; 3] = [Listens::Always, Listens::Named, Listens::Held];
+/// The width past which a line is harder to follow from end to end.
+const WIDEST: f32 = 780.;
 
 /// Which of `values` is the nearest to `value`: a file of settings may
 /// hold any.
@@ -53,89 +57,110 @@ fn nearest(values: &[f32], value: f32) -> Option<usize> {
     (0..values.len()).min_by(|a, b| far(a).total_cmp(&far(b)))
 }
 
-const KEPT_AFTER: Duration = Duration::from_millis(700);
-
-struct Opened(WindowHandle<Preferences>);
-
-impl Global for Opened {}
-
-/// Opens the settings, or brings them forward.
-pub fn open(home: &Entity<Home>, cx: &mut App) {
-    if let Some(window) = cx.try_global::<Opened>().map(|opened| opened.0)
-        && window
-            .update(cx, |_, window, _| window.activate_window())
-            .is_ok()
-    {
-        cx.activate(true);
-        return;
-    }
-    let language = home.read(cx).language();
-    let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-            None,
-            size(px(WIDTH), px(HEIGHT)),
-            cx,
-        ))),
-        titlebar: Some(TitlebarOptions {
-            title: Some(
-                format!("{} – {}", words::NAME, language.pick("Settings", "Réglages")).into(),
-            ),
-            ..Default::default()
-        }),
-        window_min_size: Some(size(px(480.), px(480.))),
-        ..Default::default()
-    };
-    let home = home.clone();
-    let opening = cx.open_window(options, |window, cx| {
-        cx.new(|cx| Preferences::new(home, window, cx))
-    });
-    cx.spawn(async move |cx| match opening.await {
-        // From the pill, which leaves the program the user is in the active
-        // one, it would come behind it on macOS.
-        Ok(window) => cx.update(|cx| {
-            cx.set_global(Opened(window));
-            cx.activate(true);
-        }),
-        Err(error) => log::warn!("settings: their window couldn't be opened: {error}"),
-    })
-    .detach();
+/// The keys on offer, as the settings keep them, the last of them none: not
+/// while only the key has it listen, when nothing would be heard.
+fn keys_on_offer(listens: Listens) -> Vec<&'static str> {
+    let none = (listens != Listens::Held).then_some("");
+    Key::offered()
+        .iter()
+        .map(|key| key.name())
+        .chain(none)
+        .collect()
 }
+
+fn key_name(key: &str, l: Language) -> &'static str {
+    match words::one_key(key, l) {
+        "" => l.pick("None", "Aucune"),
+        name => name,
+    }
+}
+
+fn on_a_line(text: &str) -> String {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// How what it remembers is told in a line: the first ones, in the user's
+/// words, and how many more there are.
+fn remembered(lines: &[String], l: Language) -> String {
+    let quoted = |line: &String| l.pick(format!("“{line}”"), format!("« {line} »"));
+    let first: Vec<String> = lines.iter().take(2).map(quoted).collect();
+    let more = match lines.len().saturating_sub(first.len()) {
+        0 => String::new(),
+        1 => l.pick(" And one more.", " Et une autre.").into(),
+        more => l.pick(format!(" And {more} more."), format!(" Et {more} autres.")),
+    };
+    if first.is_empty() {
+        return l
+            .pick(
+                "Nothing yet. Say “remember that…”",
+                "Rien encore. Dites « retenez que… »",
+            )
+            .into();
+    }
+    format!("{}{more}", first.join(" "))
+}
+
+/// Settings written with a pause are kept once the user stops.
+const KEPT_AFTER: Duration = Duration::from_millis(700);
 
 pub struct Preferences {
     home: Entity<Home>,
-    /// What has the keys while none of its controls does.
-    keys: FocusHandle,
     pub picker: Entity<Picker>,
-    style: Entity<TextArea>,
-    companions: Entity<Companions>,
-    /// The personality is kept once the user stops writing it.
+    dialogs: Entity<Dialogs>,
+    companion: Entity<Companion>,
+    manner: Entity<TextField>,
+    /// The name it wakes at.
+    name: Entity<TextField>,
+    /// What it never looks at, while one more is written, and what ends that.
+    adds: Option<(Entity<TextField>, Subscription)>,
+    /// What is written is kept once the user stops.
     keeping: Option<Task<()>>,
     microphones: Vec<Device>,
     speakers: Vec<Device>,
+    scroll: ScrollHandle,
 }
 
 impl Preferences {
     pub fn new(home: Entity<Home>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let kept = home.read(cx).settings.style.clone();
-        let style = cx.new(|cx| {
-            let mut area = TextArea::new(window, cx).most_lines(4);
-            area.set_text(kept, cx);
-            area
-        });
-        cx.subscribe(&style, |this, area, event, cx| {
-            if matches!(event, TextAreaEvent::Changed) {
-                let area = area.clone();
-                this.keeping = Some(cx.spawn(async move |this, cx| {
-                    cx.background_executor().timer(KEPT_AFTER).await;
-                    let _ = this.update(cx, |this: &mut Self, cx| {
-                        let text = area.read(cx).text().to_string();
-                        this.change(cx, |settings| settings.style = text);
-                    });
-                }));
+        // It was written on several lines before.
+        let kept = on_a_line(&home.read(cx).settings.style);
+        let called = home.read(cx).settings.name.clone();
+        let mut field = |text: String, cx: &mut Context<Self>| {
+            cx.new(|cx| {
+                let mut field = TextField::new(window, cx);
+                field.set_text(text, cx);
+                field.show_start(cx);
+                field
+            })
+        };
+        let (manner, name) = (field(kept, cx), field(called, cx));
+        for field in [&manner, &name] {
+            cx.subscribe(field, |this, _, event, cx| {
+                if matches!(event, TextFieldEvent::Changed) {
+                    this.keeping = Some(cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(KEPT_AFTER).await;
+                        let _ = this.update(cx, |this: &mut Self, cx| this.keeps(cx));
+                    }));
+                }
+            })
+            .detach();
+        }
+        // The window may be closed before that.
+        cx.on_release(|this, cx| {
+            if this.keeping.is_some() {
+                this.keeps(cx);
             }
         })
         .detach();
-        cx.observe(&home, |_, _, cx| cx.notify()).detach();
+        cx.observe_in(&home, window, |this, _, window, cx| {
+            this.follows(window, cx);
+            cx.notify();
+        })
+        .detach();
         // Asking the system for its devices may wait.
         cx.spawn(async move |this, cx| {
             let found = cx
@@ -148,24 +173,80 @@ impl Preferences {
             });
         })
         .detach();
-        let companions = cx.new(|cx| Companions::new(home.clone(), cx));
-        let picker = cx.new(|cx| Picker::new(home.clone(), window, cx));
-        let keys = cx.focus_handle();
-        window.focus(&keys, cx);
+        let dialogs = cx.new(|cx| Dialogs::new(home.clone(), cx));
+        cx.observe(&dialogs, |_, _, cx| cx.notify()).detach();
         Self {
+            companion: cx.new(|cx| Companion::new(home.clone(), 24., cx)),
+            picker: cx.new(|cx| Picker::new(home.clone(), window, cx)),
+            dialogs,
             home,
-            keys,
-            picker,
-            style,
-            companions,
+            manner,
+            name,
+            adds: None,
             keeping: None,
             microphones: Vec::new(),
             speakers: Vec::new(),
+            scroll: ScrollHandle::new(),
         }
     }
 
     fn change(&self, cx: &mut Context<Self>, change: impl FnOnce(&mut Settings)) {
         self.home.update(cx, |home, cx| home.change(change, cx));
+    }
+
+    /// What is written in its fields may be changed by saying it.
+    fn follows(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.keeping.is_some() {
+            return;
+        }
+        let settings = &self.home.read(cx).settings;
+        let are = [(self.manner.clone(), on_a_line(&settings.style)), (self.name.clone(), settings.name.clone())];
+        for (field, is) in are {
+            if field.read(cx).text() != is && !field.focus_handle(cx).is_focused(window) {
+                field.update(cx, |field, cx| {
+                    field.set_text(is, cx);
+                    field.show_start(cx);
+                });
+            }
+        }
+    }
+
+    /// Keeps what is written in its fields.
+    fn keeps(&mut self, cx: &mut App) {
+        self.keeping = None;
+        let (manner, name) = (
+            self.manner.read(cx).text().to_string(),
+            self.name.read(cx).text().trim().to_string(),
+        );
+        self.home.update(cx, |home, cx| {
+            home.change(
+                |settings| {
+                    // What wasn't touched keeps its lines.
+                    if manner != on_a_line(&settings.style) {
+                        settings.style = manner;
+                    }
+                    // It has to be called something.
+                    if !name.is_empty() {
+                        settings.name = name;
+                    }
+                },
+                cx,
+            );
+        });
+    }
+
+    /// Opens what it remembers, or what the agent is, as the user would.
+    #[cfg(feature = "pictures")]
+    pub fn still(&mut self, dialog: Option<dialogs::Which>, cx: &mut Context<Self>) {
+        self.dialogs
+            .update(cx, |dialogs, cx| dialogs.still(dialog, cx));
+    }
+
+    /// Writes over a line of what it remembers, as the user would.
+    #[cfg(feature = "pictures")]
+    pub fn writes(&mut self, at: usize, words: &str, cx: &mut Context<Self>) {
+        self.dialogs
+            .update(cx, |dialogs, cx| dialogs.writes(at, words, cx));
     }
 
     /// A control that takes one of `options`, whose chosen one is at
@@ -178,44 +259,31 @@ impl Preferences {
         cx: &mut Context<Self>,
         chosen: impl Fn(&mut Settings, usize) + 'static,
     ) -> Select {
+        self.select_of(PICK, id, options, selected, cx, chosen)
+    }
+
+    fn select_of(
+        &self,
+        wide: f32,
+        id: impl Into<gpui::ElementId>,
+        options: impl IntoIterator<Item = SharedString>,
+        selected: Option<usize>,
+        cx: &mut Context<Self>,
+        chosen: impl Fn(&mut Settings, usize) + 'static,
+    ) -> Select {
         let this = cx.entity().downgrade();
         options
             .into_iter()
             .fold(
-                Select::new(id, selected.unwrap_or(usize::MAX), px(FIELD)),
+                Select::new(id, selected.unwrap_or(usize::MAX), px(wide))
+                    .small()
+                    .subtle(),
                 Select::option,
             )
             .on_change(move |at, _, cx| {
                 let _ = this.update(cx, |this, cx| {
                     this.change(cx, |settings| chosen(settings, at));
                 });
-            })
-    }
-
-    /// The keys of a shortcut, among those offered and the one there is.
-    fn shortcut(&self, does: Does, used: &str, l: Language) -> Select {
-        let mut offered: Vec<String> = does.offered().map(Into::into).to_vec();
-        if !offered.iter().any(|keys| keys == used) {
-            offered.insert(0, used.into());
-        }
-        let id = match does {
-            Does::Microphone => "shortcut",
-            Does::Writing => "writes-shortcut",
-        };
-        let home = self.home.clone();
-        let selected = offered.iter().position(|keys| keys == used);
-        offered
-            .iter()
-            .map(|keys| match keys.as_str() {
-                "" => l.pick("None", "Aucun").to_string(),
-                keys => words::keys(keys),
-            })
-            .fold(
-                Select::new(id, selected.unwrap_or(usize::MAX), px(FIELD)),
-                |select, keys| select.option(SharedString::from(keys)),
-            )
-            .on_change(move |at, _, cx| {
-                home.update(cx, |home, cx| home.use_shortcut(does, &offered[at], cx));
             })
     }
 
@@ -232,7 +300,9 @@ impl Preferences {
         options
             .iter()
             .fold(
-                SegmentedControl::new(id, selected.unwrap_or_default()).segment_width(px(92.)),
+                SegmentedControl::new(id, selected.unwrap_or_default())
+                    .small()
+                    .hug(),
                 |control, option| control.option(*option),
             )
             .on_change(move |at, _, cx| {
@@ -257,104 +327,391 @@ impl Preferences {
         })
     }
 
-    fn voice(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// How it talks, and is talked to.
+    fn you_and_it(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let home = self.home.read(cx);
         let l = home.language();
         let settings = home.settings.clone();
-        let manner = &settings.manner;
-        // Those of France have the pace of who recorded them.
-        let has_pace = match settings.who() {
-            Voice::Computer => manner.from_france().is_none(),
-            Voice::Natural => false,
-            Voice::ElevenLabs => true,
-        };
-        let named = |label: &str| SharedString::from(label.to_string());
-
-        let speed = self.select(
-            "speed",
-            SPEEDS.map(|speed| {
-                named(&match speed {
-                    1.05 => l.pick("Normal", "Normal").to_string(),
-                    _ => format!("{speed}×"),
-                })
-            }),
-            nearest(&SPEEDS, manner.speed),
-            cx,
-            |settings, at| settings.manner.speed = SPEEDS[at],
-        );
-        let reading = self.segments(
-            "reading",
+        let answers = self.segments(
+            "writes",
             &[
-                l.pick("Short", "Court"),
-                l.pick("Longer", "Plus long"),
+                l.pick("Aloud", "À voix haute"),
+                l.pick("In writing", "Par écrit"),
             ],
-            Some(settings.reading as usize),
+            Some(usize::from(settings.writes)),
             cx,
-            |settings, at| {
-                settings.reading = [Reading::Short, Reading::Everything][at];
-            },
+            |settings, at| settings.writes = at == 1,
         );
-        let writes = self.switch("writes", settings.writes, cx, |settings, on| {
-            settings.writes = on;
+        let named = l.pick(
+            format!("When I say “{}”", settings.name),
+            format!("Quand je dis « {} »", settings.name),
+        );
+        let choices = [
+            SharedString::from(l.pick("Always", "Toujours")),
+            named.into(),
+            l.pick("Only while I hold the key", "Quand je tiens la touche")
+                .into(),
+        ];
+        let listens = self.select(
+            "listens",
+            choices,
+            LISTENS
+                .iter()
+                .position(|listens| *listens == settings.listens),
+            cx,
+            |settings, at| settings.listens_when(LISTENS[at]),
+        );
+        // The name is any, and is changed where it is chosen.
+        let name = l.pick("Its name", "Son nom");
+        self.name
+            .update(cx, |field, cx| field.set_placeholder(name, cx));
+        let called = (settings.listens == Listens::Named).then(|| {
+            div().w(px(96.)).child(boxed(
+                "name",
+                &self.name,
+                name,
+                field::Kind::Small,
+                [None, None],
+                window,
+                cx,
+            ))
         });
-        let colors = cx.theme().colors();
-        let mut rows = Vec::new();
-        if has_pace {
-            rows.push(SettingRow::named(l.pick("Speed", "Vitesse"), speed));
-        }
-        rows.push(SettingRow::new(
-            l.pick("Answer in writing", "Répondre par écrit"),
-            l.pick(
-                "You still talk. Answers are written on the screen instead of said.",
-                "Vous parlez toujours. Les réponses s'écrivent à l'écran au lieu d'être dites.",
-            ),
-            writes,
-        ));
-        rows.push(SettingRow::new(
-            l.pick("Answers", "Réponses"),
-            l.pick(
-                "How much is said, aloud or in writing.",
-                "Ce qui est dit, à voix haute ou par écrit.",
-            ),
-            reading,
-        ));
-        self.style.update(cx, |area, cx| {
-            area.set_placeholder(
+        let listening = l.pick("It listens", "Aloud écoute");
+        let keys = keys_on_offer(settings.listens);
+        let is = |known: &str| keys.iter().position(|key| *key == known);
+        let key = self.select(
+            "key",
+            keys.iter()
+                .map(|key| SharedString::from(key_name(key, l)))
+                .collect::<Vec<_>>(),
+            // One this system hasn't is none.
+            is(&settings.key).or_else(|| is("")),
+            cx,
+            move |settings, at| settings.key = keys[at].into(),
+        );
+        let manner = l.pick("Manner", "Manière");
+        self.manner.update(cx, |field, cx| {
+            field.set_placeholder(
                 l.pick(
-                    "For example: warm and direct, a little dry humour, no small talk",
-                    "Par exemple : chaleureux et direct, un peu d'humour, sans bavardage",
+                    "Warm and direct, short answers",
+                    "Chaleureux et direct, réponses courtes",
                 ),
                 cx,
             );
         });
-        rows.push(
+        let rows = vec![
+            SettingRow::named(l.pick("It answers", "Aloud répond"), answers),
             SettingRow::new(
-                l.pick("Personality", "Personnalité"),
+                listening,
+                l.pick("In a call, it goes quiet by itself.", "Pendant un appel, Aloud se tait de lui-même."),
+                div().flex().items_center().gap(px(6.)).children(called).child(listens.named(listening)),
+            ),
+            SettingRow::new(
+                l.pick("Key", "Touche"),
                 l.pick(
-                    "How you want to be talked to. It applies from the next conversation.",
-                    "Comment vous voulez qu'on vous parle. S'applique à la prochaine conversation.",
+                    "Hold it to talk, press it once for quiet. You can do without.",
+                    "Tenez-la pour parler, appuyez une fois pour le silence. Vous pouvez vous en passer.",
                 ),
-                div()
-                    .w_full()
-                    .px(px(10.))
-                    .py(px(tokens::SPACE_2))
-                    .min_h(px(56.))
-                    .border_1()
-                    .border_color(colors.line)
-                    .rounded(px(tokens::RADIUS_CONTROL))
-                    .bg(colors.field)
-                    .text_size(px(tokens::TEXT_MD))
-                    .child(self.style.clone()),
-            )
-            .tall(),
-        );
-        card_after(self.picker.clone(), l.pick("Voice", "Voix"), rows)
+                key,
+            ),
+            SettingRow::named(
+                manner,
+                div().w(px(MANNER)).max_w_full().child(boxed(
+                    "manner",
+                    &self.manner,
+                    manner,
+                    field::Kind::Small,
+                    [None, None],
+                    window,
+                    cx,
+                )),
+            ),
+        ];
+        rows_of(
+            Card::new()
+                .title(l.pick("You and it", "Vous et Aloud"))
+                .child(self.picker.clone()),
+            rows,
+        )
     }
 
-    fn listening(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// What it may do, see and keep in mind.
+    fn what_it_may_do(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let home = self.home.read(cx);
+        let l = home.language();
+        let (settings, lines) = (home.settings.clone(), home.shown.remembers.clone());
+        let (agent, problem) = self.agent(cx);
+        let asks = self.segments(
+            "asks",
+            &[
+                l.pick("Important", "Important"),
+                l.pick("Always", "Toujours"),
+                l.pick("Never", "Jamais"),
+            ],
+            Some(settings.asks as usize),
+            cx,
+            |settings, at| settings.asks = [Asks::Risky, Asks::Always, Asks::Never][at],
+        );
+        let warning = (settings.asks == Asks::Never).then(|| {
+            l.pick(
+                "It can send, buy and delete without your yes.",
+                "Il peut envoyer, acheter et supprimer sans votre accord.",
+            )
+        });
+        let open = |which| {
+            let dialogs = self.dialogs.downgrade();
+            move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
+                let _ = dialogs.update(cx, |dialogs, cx| dialogs.opens(which, cx));
+            }
+        };
+        let rows = vec![
+            SettingRow::new(
+                "Agent",
+                agent,
+                small("change-agent", l.pick("Change", "Changer"))
+                    .on_click(open(dialogs::Which::Agent)),
+            )
+            .problem(problem),
+            SettingRow::named(l.pick("It asks first", "Aloud demande avant"), asks)
+                .problem(warning),
+            SettingRow::new(
+                l.pick("It never looks at", "Aloud ne regarde jamais"),
+                l.pick(
+                    "On the screen. The agent can still open files with its own tools.",
+                    "À l'écran. L'agent peut encore ouvrir vos fichiers.",
+                ),
+                self.private(&settings.private, window, cx),
+            ),
+            SettingRow::new(
+                l.pick("It remembers", "Aloud se souvient"),
+                remembered(&lines, l),
+                small("see", l.pick("See", "Voir")).on_click(open(dialogs::Which::Remembers)),
+            ),
+        ];
+        rows_of(
+            Card::new().title(l.pick("What it may do", "Ce qu'Aloud peut faire")),
+            rows,
+        )
+    }
+
+    /// The agent and its model, and what is wrong with it.
+    fn agent(&self, cx: &Context<Self>) -> (String, Option<String>) {
+        let home = self.home.read(cx);
+        let l = home.language();
+        let name = home.settings.agent().name();
+        let model = home
+            .shown
+            .options
+            .iter()
+            .find(|option| option.category.as_deref() == Some("model"));
+        let model =
+            model.and_then(|model| model.choices.iter().find(|(id, _)| *id == model.current));
+        let about = model.map_or_else(|| name.to_string(), |(_, model)| format!("{name}, {model}"));
+        (about, agent_problem(&home.shown.agent, l).map(Into::into))
+    }
+
+    /// What it never looks at: two that are always there, and the user's own.
+    fn private(
+        &self,
+        private: &[String],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let l = self.home.read(cx).language();
+        let tags = private.iter().enumerate().map(|(at, words)| {
+            let name = l.pick(format!("Remove {words}"), format!("Retirer {words}"));
+            Tag::new(words.clone())
+                .removable(("private", at), name, {
+                    let (this, words) = (cx.entity().downgrade(), words.clone());
+                    move |_, _, cx| {
+                        let _ = this.update(cx, |this, cx| {
+                            this.change(cx, |settings| {
+                                settings.private.retain(|other| *other != words)
+                            });
+                        });
+                    }
+                })
+                .into_any_element()
+        });
+        let tags: Vec<AnyElement> = tags.collect();
+        let end = match &self.adds {
+            Some((field, _)) => div()
+                .id("adding")
+                .w(px(170.))
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                    let adds = match event.keystroke.key.as_str() {
+                        "enter" => true,
+                        "escape" => false,
+                        _ => return,
+                    };
+                    this.is_added(adds, window, cx);
+                    cx.stop_propagation();
+                }))
+                .child(boxed(
+                    "add-field",
+                    field,
+                    l.pick("What it never looks at", "Ce qu'Aloud ne regarde jamais"),
+                    field::Kind::Small,
+                    [None, None],
+                    window,
+                    cx,
+                ))
+                .into_any_element(),
+            None => Button::new("add")
+                .icon(IconName::Plus)
+                .variant(ButtonVariant::Ghost)
+                .size(ButtonSize::Sm)
+                .muted()
+                .tooltip(l.pick("Add", "Ajouter"), None::<SharedString>)
+                .on_click(cx.listener(|this, _, window, cx| this.begins_to_add(window, cx)))
+                .into_any_element(),
+        };
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_end()
+            .gap(px(6.))
+            .child(Tag::new(l.pick("Passwords", "Mots de passe")))
+            .child(Tag::new(l.pick("Private browsing", "Navigation privée")))
+            .children(tags)
+            .child(end)
+    }
+
+    fn begins_to_add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let l = self.home.read(cx).language();
+        let field = cx.new(|cx| {
+            TextField::new(window, cx).placeholder(l.pick("My bank, Signal…", "Ma banque, Signal…"))
+        });
+        let keys = field.focus_handle(cx);
+        window.focus(&keys, cx);
+        let left = cx.on_blur(&keys, window, |this, window, cx| {
+            this.is_added(true, window, cx)
+        });
+        self.adds = Some((field, left));
+        cx.notify();
+    }
+
+    fn is_added(&mut self, adds: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((field, _)) = self.adds.take() else {
+            return;
+        };
+        let words = field.read(cx).text().trim().to_string();
+        cx.notify();
+        if !adds || words.is_empty() {
+            return;
+        }
+        self.change(cx, |settings| {
+            if !settings
+                .private
+                .iter()
+                .any(|other| other.to_lowercase() == words.to_lowercase())
+            {
+                settings.private.push(words);
+            }
+        });
+        // Another may follow.
+        if field.focus_handle(cx).is_focused(window) {
+            self.begins_to_add(window, cx);
+        }
+    }
+
+    /// How it looks.
+    fn looks(&self, cx: &mut Context<Self>) -> AnyElement {
         let home = self.home.read(cx);
         let l = home.language();
         let settings = home.settings.clone();
+        let companion = l.pick("Companion", "Compagnon");
+        let which = self.select_of(
+            150.,
+            "orb",
+            companion::KINDS.map(|kind| companion::name(kind, l).into()),
+            companion::KINDS
+                .iter()
+                .position(|kind| *kind == settings.orb),
+            cx,
+            |settings, at| settings.orb = companion::KINDS[at],
+        );
+        let language = self.select_of(
+            120.,
+            "language",
+            ["English".into(), "Français".into()],
+            Some(settings.manner.language as usize),
+            cx,
+            |settings, at| settings.manner.language = Language::ALL[at],
+        );
+        let theme = self.select_of(
+            120.,
+            "theme",
+            [
+                l.pick("System", "Système"),
+                l.pick("Light", "Clair"),
+                l.pick("Dark", "Sombre"),
+            ]
+            .map(Into::into),
+            THEMES
+                .iter()
+                .position(|theme| *theme == settings.theme)
+                .or(Some(0)),
+            cx,
+            |settings, at| settings.theme = THEMES[at].into(),
+        );
+        let two = || {
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_end()
+                .gap(px(6.))
+        };
+        let rows = vec![
+            SettingRow::named(
+                companion,
+                two()
+                    .child(self.companion.clone())
+                    .child(which.named(companion)),
+            ),
+            SettingRow::named(
+                l.pick("Language and appearance", "Langue et apparence"),
+                two()
+                    .child(language.named(l.pick("Language", "Langue")))
+                    .child(theme.named(l.pick("Appearance", "Apparence"))),
+            ),
+        ];
+        rows_of(Card::new(), rows)
+    }
+
+    /// The rest, that few change.
+    fn more(&self, cx: &mut Context<Self>) -> AnyElement {
+        let l = self.home.read(cx).language();
+        let more = Collapsible::new("more", l.pick("More", "Plus"))
+            .inline()
+            .meta(l.pick(
+                "Microphone, speakers, pauses, speed, folder, place. Or say it: “speak slower”.",
+                "Micro, haut-parleurs, pauses, vitesse, dossier, place. Ou dites-le : « parlez moins vite ».",
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(tokens::SPACE_3))
+                    // The hairline of the cards is past what cuts them as they
+                    // come.
+                    .pt(px(tokens::SPACE_2))
+                    .px(px(1.))
+                    .pb(px(2.))
+                    .child(self.sound(cx))
+                    .child(self.acting(cx))
+                    .child(self.itself(cx)),
+            );
+        div().mx(px(-1.)).child(more).into_any_element()
+    }
+
+    fn sound(&self, cx: &mut Context<Self>) -> AnyElement {
+        let home = self.home.read(cx);
+        let l = home.language();
+        let settings = home.settings.clone();
+        let manner = &settings.manner;
         let devices = |found: &[Device], chosen: &Option<String>| {
             let ids: Vec<Option<String>> = std::iter::once(None)
                 .chain(found.iter().map(|device| Some(device.id.clone())))
@@ -372,8 +729,17 @@ impl Preferences {
             settings.microphone.clone_from(&ids[at]);
         });
         let (ids, names, selected) = devices(&self.speakers, &settings.speakers);
-        let speakers = self.select("speakers", names, Some(selected), cx, move |settings, at| {
-            settings.speakers.clone_from(&ids[at]);
+        let speakers = self.select(
+            "speakers",
+            names,
+            Some(selected),
+            cx,
+            move |settings, at| {
+                settings.speakers.clone_from(&ids[at]);
+            },
+        );
+        let from_start = self.switch("from-start", !settings.starts_muted, cx, |settings, on| {
+            settings.starts_muted = !on
         });
         let patience = self.segments(
             "patience",
@@ -386,20 +752,37 @@ impl Preferences {
             cx,
             |settings, at| settings.patience = PATIENCE[at],
         );
-        let interrupts = self.switch(
-            "interrupts",
-            settings.interruptible,
+        let interrupts = self.switch("interrupts", settings.interruptible, cx, |settings, on| {
+            settings.interruptible = on
+        });
+        let reading = self.segments(
+            "reading",
+            &[l.pick("Short", "Courtes"), l.pick("Longer", "Plus longues")],
+            Some(settings.reading as usize),
             cx,
-            |settings, on| settings.interruptible = on,
+            |settings, at| settings.reading = [Reading::Short, Reading::Everything][at],
         );
-        let from_start = self.switch(
-            "from-start",
-            !settings.starts_muted,
-            cx,
-            |settings, on| settings.starts_muted = !on,
-        );
-        let rows = vec![
+        // Those of France have the pace of who recorded them.
+        let has_pace = match settings.who() {
+            Voice::Computer => manner.from_france().is_none(),
+            Voice::Natural => false,
+            Voice::ElevenLabs => true,
+        };
+        let speed = has_pace.then(|| {
+            self.select(
+                "speed",
+                SPEEDS.map(|speed| match speed {
+                    1.05 => l.pick("Normal", "Normal").into(),
+                    _ => format!("{speed}×").into(),
+                }),
+                nearest(&SPEEDS, manner.speed),
+                cx,
+                |settings, at| settings.manner.speed = SPEEDS[at],
+            )
+        });
+        let mut rows = vec![
             SettingRow::named(l.pick("Microphone", "Micro"), microphone),
+            SettingRow::named(l.pick("Speakers", "Haut-parleurs"), speakers),
             SettingRow::new(
                 l.pick("Listen from the start", "Écouter dès l'ouverture"),
                 l.pick(
@@ -408,7 +791,6 @@ impl Preferences {
                 ),
                 from_start,
             ),
-            SettingRow::named(l.pick("Speakers", "Haut-parleurs"), speakers),
             SettingRow::new(
                 l.pick("Your pauses", "Vos pauses"),
                 l.pick(
@@ -418,51 +800,31 @@ impl Preferences {
                 patience,
             ),
             SettingRow::new(
-                l.pick("Talk over the voice", "Couper la voix"),
+                l.pick("Talk over the voice", "L'interrompre en parlant"),
                 l.pick(
                     "It stops as soon as you speak.",
-                    "Elle s'arrête dès que vous parlez.",
+                    "La voix s'arrête dès que vous parlez.",
                 ),
                 interrupts,
             ),
         ];
-        card(l.pick("Listening", "Écoute"), rows)
+        rows.extend(speed.map(|speed| SettingRow::named(l.pick("Speed", "Vitesse"), speed)));
+        rows.push(SettingRow::new(
+            l.pick("Answers", "Réponses"),
+            l.pick(
+                "How much is said, aloud or in writing.",
+                "Ce qui est dit, à voix haute ou par écrit.",
+            ),
+            reading,
+        ));
+        rows_of(Card::new(), rows)
     }
 
-    fn screen(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn acting(&self, cx: &mut Context<Self>) -> AnyElement {
         let home = self.home.read(cx);
         let l = home.language();
-        let settings = home.settings.clone();
-        let folder = home.folder();
+        let (settings, folder, gone) = (home.settings.clone(), home.folder(), home.folder_gone);
         let acts = self.switch("acts", settings.acts, cx, |settings, on| settings.acts = on);
-        let asks = self.segments(
-            "asks",
-            &[
-                l.pick("Important", "Important"),
-                l.pick("Always", "Toujours"),
-                l.pick("Never", "Jamais"),
-            ],
-            Some(settings.asks as usize),
-            cx,
-            |settings, at| settings.asks = [Asks::Risky, Asks::Always, Asks::Never][at],
-        );
-        let about = match settings.asks {
-            Asks::Risky => l.pick(
-                "Before a command that changes, sends, installs or deletes something. Your yes holds for the rest of the task, for nothing riskier. Reading never asks.",
-                "Avant une commande qui change, envoie, installe ou supprime quelque chose. Votre oui vaut pour le reste de la tâche, pour rien de plus risqué. Lire ne demande jamais rien.",
-            ),
-            Asks::Always => l.pick(
-                "Before every command and every change to a file, too.",
-                "Avant chaque commande et chaque changement de fichier, aussi.",
-            ),
-            Asks::Never => l.pick("Nothing is asked.", "Rien n'est demandé."),
-        };
-        let warning = (settings.asks == Asks::Never).then(|| {
-            l.pick(
-                "It can send, buy and delete without your yes.",
-                "Il peut envoyer, acheter et supprimer sans votre accord.",
-            )
-        });
         let mut rows = vec![SettingRow::new(
             l.pick("See and act", "Voir et agir"),
             l.pick(
@@ -471,10 +833,6 @@ impl Preferences {
             ),
             acts,
         )];
-        rows.push(
-            SettingRow::new(l.pick("Ask me first", "Me demander avant"), about, asks)
-                .problem(warning),
-        );
         if settings.acts {
             let pace = self.segments(
                 "pace",
@@ -496,127 +854,8 @@ impl Preferences {
                 pace,
             ));
         }
-        if screen::access::ASKED {
-            rows.push(SettingRow::new(
-                l.pick("Permissions of macOS", "Autorisations de macOS"),
-                l.pick(
-                    "The microphone, the screen, and acting in the other applications.",
-                    "Le microphone, l'écran, et agir dans les autres applications.",
-                ),
-                Button::new("permissions")
-                    .label(l.pick("Look at them", "Les voir"))
-                    .size(ButtonSize::Md)
-                    .on_click(move |_, _, cx| permissions::open(folder.clone(), l, true, cx)),
-            ));
-        }
-        card(l.pick("On your screen", "Sur votre écran"), rows)
-    }
-
-    fn agent(&self, cx: &mut Context<Self>) -> AnyElement {
-        let home = self.home.read(cx);
-        let l = home.language();
-        let settings = home.settings.clone();
-        let shown = home.shown.clone();
-        let kind = settings.agent();
-        let agent = self.select(
-            "agent",
-            AgentKind::ALL.map(|kind| kind.name().into()),
-            AgentKind::ALL.iter().position(|other| *other == kind),
-            cx,
-            |settings, at| settings.agent = AgentKind::ALL[at].id().into(),
-        );
-        let state = match &shown.agent {
-            Agent::Ready => l.pick("Ready", "Prêt"),
-            Agent::Starting => l.pick("Starting", "Démarrage"),
-            Agent::Missing => l.pick(
-                "Not installed. The pill installs it.",
-                "Pas installé. La pastille l'installe.",
-            ),
-            Agent::Installing(_) => l.pick("Installing", "Installation"),
-            Agent::SignedOut | Agent::SigningIn => l.pick("Signed out", "Déconnecté"),
-            Agent::Failed(_) => l.pick("Can't be used", "Inutilisable"),
-        };
-        let mut rows = vec![SettingRow::new(l.pick("Agent", "Agent"), state, agent)];
-        // When the user is asked is chosen above, for whichever agent.
-        let asks = |option: &&agents::ConfigOption| {
-            !(option.category.as_deref() == Some("mode")
-                && option.choices.iter().any(|(id, _)| id == "default"))
-        };
-        for option in shown.options.iter().filter(asks) {
-            let (name, hint) = match (option.category.as_deref(), option.id.as_str()) {
-                (Some("model"), _) => (l.pick("Model", "Modèle").to_string(), None),
-                (Some("thought_level"), _) => (
-                    l.pick("Effort", "Effort").to_string(),
-                    Some(
-                        l.pick(
-                            "More takes longer to answer.",
-                            "Plus il est haut, plus la réponse est longue à venir.",
-                        )
-                        .to_string(),
-                    ),
-                ),
-                (Some("mode"), _) => (
-                    l.pick("Permissions", "Autorisations").to_string(),
-                    None,
-                ),
-                _ => (option.name.clone(), None),
-            };
-            let (id, agent) = (option.id.clone(), settings.agent.clone());
-            let values: Vec<String> = option.choices.iter().map(|(v, _)| v.clone()).collect();
-            let select = self.select(
-                SharedString::from(format!("option-{id}")),
-                option.choices.iter().map(|(_, name)| name.clone().into()),
-                values.iter().position(|value| *value == option.current),
-                cx,
-                move |settings, at| {
-                    settings
-                        .options
-                        .entry(agent.clone())
-                        .or_default()
-                        .insert(id.clone(), values[at].clone());
-                },
-            );
-            rows.push(match hint {
-                Some(hint) => SettingRow::new(name, hint, select),
-                None => SettingRow::named(name, select),
-            });
-        }
-        let folder = settings
-            .folder
-            .as_ref()
-            .map_or_else(
-                || l.pick("Your home folder", "Votre dossier personnel").to_string(),
-                |folder| folder.display().to_string(),
-            );
-        let this = cx.entity().downgrade();
-        rows.push(SettingRow::new(
-            l.pick("Folder it works in", "Dossier de travail"),
-            folder,
-            Button::new("folder")
-                .label(l.pick("Choose", "Choisir"))
-                .size(ButtonSize::Md)
-                .on_click(move |_, _, cx| {
-                    let chosen = cx.prompt_for_paths(PathPromptOptions {
-                        files: false,
-                        directories: true,
-                        multiple: false,
-                        prompt: None,
-                    });
-                    let this = this.clone();
-                    cx.spawn(async move |cx| {
-                        if let Ok(Ok(Some(mut paths))) = chosen.await
-                            && let Some(folder) = paths.pop()
-                        {
-                            let _ = this.update(cx, |this, cx| {
-                                this.change(cx, |settings| settings.folder = Some(folder));
-                            });
-                        }
-                    })
-                    .detach();
-                }),
-        ));
         let aloud = self.switch("aloud", settings.approves_aloud, cx, |settings, on| {
-            settings.approves_aloud = on;
+            settings.approves_aloud = on
         });
         rows.push(SettingRow::new(
             l.pick("Allow by voice", "Autoriser à la voix"),
@@ -626,48 +865,61 @@ impl Preferences {
             ),
             aloud,
         ));
-        card(l.pick("Agent", "Agent"), rows)
+        let works_in = settings.folder.as_ref().map_or_else(
+            || {
+                l.pick("Your home folder", "Votre dossier personnel")
+                    .to_string()
+            },
+            |folder| folder.display().to_string(),
+        );
+        rows.push(
+            SettingRow::new(
+                l.pick("Folder it works in", "Dossier de travail"),
+                works_in,
+                small("folder", l.pick("Choose", "Choisir"))
+                    .on_click(cx.listener(|this, _, _, cx| this.chooses_folder(cx))),
+            )
+            .problem(gone.then(|| words::elsewhere(settings.agent().name(), l))),
+        );
+        if screen::access::ASKED {
+            rows.push(SettingRow::new(
+                l.pick("Permissions of macOS", "Autorisations de macOS"),
+                l.pick(
+                    "The microphone, the screen, and acting in the other applications.",
+                    "Le microphone, l'écran, et agir dans les autres applications.",
+                ),
+                small("permissions", l.pick("Look at them", "Les voir"))
+                    .on_click(move |_, _, cx| permissions::open(folder.clone(), l, true, cx)),
+            ));
+        }
+        rows_of(Card::new(), rows)
     }
 
-    fn general(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn chooses_folder(&mut self, cx: &mut Context<Self>) {
+        let chosen = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: None,
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(mut paths))) = chosen.await
+                && let Some(folder) = paths.pop()
+            {
+                // Their own is followed wherever it is.
+                let folder = Some(folder).filter(|it| Some(it) != agents::process::home().as_ref());
+                let _ = this.update(cx, |this, cx| {
+                    this.change(cx, |settings| settings.folder = folder);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn itself(&self, cx: &mut Context<Self>) -> AnyElement {
         let home = self.home.read(cx);
         let l = home.language();
-        let settings = home.settings.clone();
-        let refused = home.refused;
-        let language = self.segments(
-            "language",
-            &["English", "Français"],
-            Some(settings.manner.language as usize),
-            cx,
-            |settings, at| settings.manner.language = Language::ALL[at],
-        );
-        let microphone = self.shortcut(Does::Microphone, &settings.shortcut, l);
-        let writing = self.shortcut(Does::Writing, &settings.writes_shortcut, l);
-        let problem = |does: Does| {
-            refused[does as usize].map(|refused| match refused {
-                Refused::Taken => l.pick(
-                    "Another program uses this shortcut. Choose another.",
-                    "Un autre programme utilise ce raccourci. Choisissez-en un autre.",
-                ),
-                Refused::Same => l.pick(
-                    "The other shortcut has these keys. Choose others.",
-                    "L'autre raccourci a déjà ces touches. Choisissez-en d'autres.",
-                ),
-            })
-        };
-        const THEMES: [&str; 3] = ["system", "light", "dark"];
-        let theme = self.segments(
-            "theme",
-            &[
-                l.pick("System", "Système"),
-                l.pick("Light", "Clair"),
-                l.pick("Dark", "Sombre"),
-            ],
-            THEMES.iter().position(|theme| *theme == settings.theme).or(Some(0)),
-            cx,
-            |settings, at| settings.theme = THEMES[at].into(),
-        );
-        let is = pill::place(&settings);
+        let is = pill::place(&home.settings);
         let place = self.select(
             "place",
             Place::ALL.map(|place| SharedString::from(words::place(place, l))),
@@ -677,42 +929,6 @@ impl Preferences {
         );
         let rows = vec![
             SettingRow::new(
-                l.pick("Language", "Langue"),
-                l.pick(
-                    "Of the application and of the voice.",
-                    "De l'application et de la voix.",
-                ),
-                language,
-            ),
-            SettingRow::new(
-                l.pick("Microphone shortcut", "Raccourci du micro"),
-                l.pick(
-                    "Turns it on and off from any program, and brings the pill back.",
-                    "L'active et le coupe depuis tout programme, et fait revenir la pastille.",
-                ),
-                microphone,
-            )
-            .problem(problem(Does::Microphone)),
-            SettingRow::new(
-                l.pick("Writing shortcut", "Raccourci de l'écrit"),
-                l.pick(
-                    "Changes between answers aloud and in writing, from any program.",
-                    "Passe des réponses à voix haute à l'écrit et inversement, depuis tout programme.",
-                ),
-                writing,
-            )
-            .problem(problem(Does::Writing)),
-            SettingRow::named(l.pick("Appearance", "Apparence"), theme),
-            SettingRow::new(
-                l.pick("Companion", "Compagnon"),
-                l.pick(
-                    "It lives in the pill, and shows what is going on.",
-                    "Il vit dans la pastille, et montre ce qui se passe.",
-                ),
-                self.companions.clone(),
-            )
-            .tall(),
-            SettingRow::new(
                 l.pick("Place of the pill", "Place de la pastille"),
                 l.pick(
                     "The edge or corner of its screen. You can also drag it there, on any screen.",
@@ -721,87 +937,134 @@ impl Preferences {
                 place,
             ),
             SettingRow::named(
-                l.pick("Conversation", "Conversation"),
-                Button::new("anew")
-                    .label(l.pick("Start a new one", "En commencer une autre"))
-                    .size(ButtonSize::Md)
-                    .on_click({
-                        let home = self.home.clone();
-                        move |_, _, cx| home.read(cx).tell(Command::Anew)
-                    }),
+                "Conversation",
+                small("anew", l.pick("Start a new one", "En commencer une autre")).on_click({
+                    let home = self.home.clone();
+                    move |_, _, cx| home.update(cx, |home, cx| home.begins(cx))
+                }),
             ),
             SettingRow::named(
                 words::NAME,
-                Button::new("quit")
-                    .label(l.pick("Quit", "Quitter"))
-                    .size(ButtonSize::Md)
-                    .on_click(|_, _, cx| cx.quit()),
+                small("quit", l.pick("Quit", "Quitter")).on_click(|_, _, cx| cx.quit()),
             ),
         ];
-        card(l.pick("General", "Général"), rows)
+        rows_of(Card::new(), rows)
     }
 }
 
-fn card(title: &'static str, rows: Vec<SettingRow>) -> AnyElement {
-    rows_of(Card::new().title(title), rows)
+/// Why the agent can't be talked to, in a few words.
+fn agent_problem(agent: &Agent, l: Language) -> Option<&'static str> {
+    Some(match agent {
+        Agent::Ready | Agent::Starting => return None,
+        Agent::Missing => l.pick(
+            "Not installed. The pill installs it.",
+            "Pas installé. La pastille l'installe.",
+        ),
+        Agent::Installing(_) => l.pick("Installing", "Installation"),
+        Agent::SignedOut | Agent::SigningIn => l.pick("Signed out", "Déconnecté"),
+        Agent::Failed(_) => l.pick("Can't be used", "Inutilisable"),
+    })
 }
 
-/// The same, its rows after another that isn't one of a setting.
-fn card_after(first: impl IntoElement, title: &'static str, rows: Vec<SettingRow>) -> AnyElement {
-    rows_of(Card::new().title(title).child(first), rows)
+fn small(id: &'static str, label: &'static str) -> Button {
+    Button::new(id).label(label).size(ButtonSize::Sm)
 }
 
 fn rows_of(card: Card, rows: Vec<SettingRow>) -> AnyElement {
     let last = rows.len().saturating_sub(1);
     rows.into_iter()
         .enumerate()
-        .fold(card, |card, (at, row)| {
-            card.child(row.divided(at < last))
-        })
+        .fold(card, |card, (at, row)| card.child(row.divided(at < last)))
         .into_any_element()
 }
 
 impl Render for Preferences {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let (colors, family) = (theme.colors(), theme.font_family());
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = cx.theme().colors();
         let problem = self.home.read(cx).shown.devices.clone();
         let page = div().id("page").size_full().overflow_y_scroll().child(
             div()
                 .flex()
                 .flex_col()
                 .w_full()
-                .max_w(px(WIDEST))
-                .mx_auto()
-                .gap(px(tokens::SPACE_4))
-                .p(px(tokens::SPACE_4))
+                .max_w(px(WIDEST + 2. * tokens::SPACE_5))
+                .gap(px(tokens::SPACE_3))
+                .p(px(tokens::SPACE_5))
                 .when_some(problem, |page, problem| {
                     page.child(Alert::new(AlertTone::Orange).title(problem))
                 })
-                .child(self.voice(cx))
-                .child(self.listening(cx))
-                .child(self.screen(cx))
-                .child(self.agent(cx))
-                .child(self.general(cx)),
+                .child(self.you_and_it(window, cx))
+                .child(self.what_it_may_do(window, cx))
+                .child(self.looks(cx))
+                .child(self.more(cx))
+                .child(focus::keep_in_view(&self.scroll)),
         );
-        let keys = self.keys.clone();
         div()
             .id("settings")
             .role(Role::Group)
             .aria_label(self.home.read(cx).language().pick("Settings", "Réglages"))
-            .track_focus(&self.keys)
-            // Tab goes from control to control.
-            .on_key_down(move |event, window, cx| {
-                if let Some(forward) = focus::tabbed(event) {
-                    focus::cycle(&keys, forward, window, cx);
-                    cx.stop_propagation();
-                }
-            })
             .size_full()
-            .bg(colors.canvas)
-            .font_family(family)
+            .bg(colors.inset)
+            .font_family(cx.theme().font_family())
             .text_size(px(tokens::TEXT_MD))
             .text_color(colors.ink)
-            .child(ScrollArea::element("page-area", page).fill())
+            .child(
+                ScrollArea::element("page-area", page)
+                    .tracking(&self.scroll)
+                    .fill(),
+            )
+            .child(self.dialogs.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_it_remembers_is_told_in_a_line() {
+        let lines = |count: usize| {
+            [
+                "I use Firefox.",
+                "Lina is my sister.",
+                "I live in Nîmes.",
+                "No meat.",
+            ][..count]
+                .iter()
+                .map(|line| (*line).to_string())
+                .collect::<Vec<_>>()
+        };
+        let said = |count| remembered(&lines(count), Language::English);
+        assert_eq!(said(1), "“I use Firefox.”");
+        assert_eq!(
+            said(3),
+            "“I use Firefox.” “Lina is my sister.” And one more."
+        );
+        assert_eq!(said(4), "“I use Firefox.” “Lina is my sister.” And 2 more.");
+        assert_eq!(
+            remembered(&lines(3), Language::French),
+            "« I use Firefox. » « Lina is my sister. » Et une autre."
+        );
+        assert!(said(0).starts_with("Nothing yet."));
+    }
+
+    #[test]
+    fn every_key_offered_has_a_name_in_both_languages() {
+        for l in Language::ALL {
+            let keys = keys_on_offer(Listens::Always);
+            let mut names: Vec<_> = keys.iter().map(|key| key_name(key, l)).collect();
+            names.sort_unstable();
+            names.dedup();
+            assert_eq!(names.len(), keys.len());
+        }
+        let usual = Settings::default().key;
+        assert!(keys_on_offer(Listens::Held).contains(&usual.as_str()));
+    }
+
+    #[test]
+    fn the_key_can_be_done_without_unless_only_it_has_it_listen() {
+        assert!(keys_on_offer(Listens::Always).contains(&""));
+        assert!(keys_on_offer(Listens::Named).contains(&""));
+        assert!(!keys_on_offer(Listens::Held).contains(&""));
     }
 }

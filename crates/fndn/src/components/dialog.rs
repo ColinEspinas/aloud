@@ -24,8 +24,9 @@ use crate::{
 };
 use gpui::{
     AnyElement, App, ElementId, FocusHandle, FontWeight, InteractiveElement as _, IntoElement,
-    KeyDownEvent, MouseButton, ParentElement, RenderOnce, SharedString, Styled as _, Window,
-    anchored, div, point, prelude::FluentBuilder as _, px, relative,
+    KeyDownEvent, MouseButton, ParentElement, RenderOnce, Role, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Window, anchored, div, point,
+    prelude::FluentBuilder as _, px, relative,
 };
 use std::{rc::Rc, sync::Arc};
 
@@ -237,6 +238,7 @@ impl RenderOnce for Dialog {
         let dismiss = call(&self.on_dismiss.filter(|_| open));
         let submit = call(&self.on_submit.filter(|_| open));
 
+        let (title, description) = (self.title.clone(), self.description.clone());
         let header = div()
             .flex()
             .items_start()
@@ -329,6 +331,13 @@ impl RenderOnce for Dialog {
             anchored().position(point(px(0.), px(0.))).child(
                 div()
                     .id(part("backdrop"))
+                    // It has the keys as it opens: a screen reader says what
+                    // it asks.
+                    .role(Role::Dialog)
+                    .aria_label(title)
+                    .when_some(description, |dialog, description| {
+                        dialog.aria_description(description)
+                    })
                     .track_focus(&focus)
                     .occlude()
                     .flex()

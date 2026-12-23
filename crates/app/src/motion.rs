@@ -39,6 +39,10 @@ impl How {
     pub const SHRINK: Self = spring(0.32, 0.92);
     pub const CARD: Self = spring(0.46, 0.72);
     pub const FOLD: Self = spring(0.34, 0.9);
+    /// The one card as it opens, then what it holds as lines come and go: the
+    /// card and each of them by the same spring, so that they stay together.
+    pub const OPEN: Self = spring(0.39, 0.84);
+    pub const ROOM: Self = spring(0.34, 0.92);
     /// What the hand let go of, on its way to its place.
     pub const LAND: Self = spring(0.42, 0.82);
     /// What comes and goes.

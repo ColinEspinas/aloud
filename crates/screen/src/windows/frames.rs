@@ -1,23 +1,27 @@
 //! The windows of the other applications.
 
 use super::{capture::area, input};
-use crate::machine::{Area, Done, Frame, Handling, Trouble};
+use crate::machine::{Area, Done, Frame, Handling, Stacked, Trouble};
 use std::{path::Path, time::Duration};
 use windows::{
     Win32::{
         Foundation::{CloseHandle, HANDLE, HWND, LPARAM, RECT, WPARAM},
         Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
         Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation},
+        System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+            TH32CS_SNAPPROCESS,
+        },
         System::Threading::{
             GetCurrentProcessId, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
             PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
         },
         UI::WindowsAndMessaging::{
-            EnumWindows, GA_ROOT, GWL_EXSTYLE, GetAncestor, GetClassNameW, GetForegroundWindow,
+            EnumWindows, GA_ROOT, GA_ROOTOWNER, GWL_EXSTYLE, GetAncestor, GetClassNameW, GetForegroundWindow,
             GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
             IsWindow, IsWindowVisible, IsZoomed, PostMessageW, SW_MAXIMIZE, SW_MINIMIZE,
-            SW_RESTORE, SetForegroundWindow, ShowWindowAsync, WM_CLOSE, WS_EX_NOACTIVATE,
-            WS_EX_TOOLWINDOW,
+            SW_RESTORE, SetForegroundWindow, ShowWindowAsync, WM_CLOSE, WS_EX_LAYERED,
+            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
         },
     },
     core::{BOOL, PWSTR},
@@ -27,7 +31,7 @@ pub fn window(id: isize) -> HWND {
     HWND(id as *mut _)
 }
 
-fn process_of(window: HWND) -> u32 {
+pub fn process_of(window: HWND) -> u32 {
     let mut process = 0;
     // SAFETY: `process` is written to during the call only.
     unsafe { GetWindowThreadProcessId(window, Some(&mut process)) };
@@ -39,14 +43,14 @@ pub fn is_ours(window: HWND) -> bool {
     process_of(window) == unsafe { GetCurrentProcessId() }
 }
 
-fn class_of(window: HWND) -> String {
+pub fn class_of(window: HWND) -> String {
     let mut name = [0; 128];
     // SAFETY: the name is written within the buffer given.
     let length = unsafe { GetClassNameW(window, &mut name) };
     String::from_utf16_lossy(&name[..length.max(0) as usize])
 }
 
-fn title_of(window: HWND) -> String {
+pub fn title_of(window: HWND) -> String {
     let mut title = [0; 512];
     // SAFETY: the title is written within the buffer given.
     let length = unsafe { GetWindowTextW(window, &mut title) };
@@ -55,7 +59,7 @@ fn title_of(window: HWND) -> String {
         .to_string()
 }
 
-fn area_of(window: HWND) -> Area {
+pub fn area_of(window: HWND) -> Area {
     let mut rect = RECT::default();
     // SAFETY: both write a rectangle to `rect`, of the size given.
     unsafe {
@@ -91,7 +95,7 @@ fn shown(window: HWND) -> bool {
 }
 
 /// The program a window is of, and whether it is run as administrator.
-fn program_of(window: HWND) -> (String, bool) {
+pub fn program_of(window: HWND) -> (String, bool) {
     // SAFETY: what is opened is closed, and the name is written within the
     // buffer given.
     unsafe {
@@ -115,6 +119,28 @@ fn program_of(window: HWND) -> (String, bool) {
         let raised = elevated(process);
         let _ = CloseHandle(process);
         (name, raised)
+    }
+}
+
+/// Whether a process is of the program of this name.
+pub fn runs(program: &str) -> Option<bool> {
+    let wanted = program.trim().to_lowercase();
+    let wanted = wanted.strip_suffix(".exe").unwrap_or(&wanted);
+    let mut one = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+    // SAFETY: the list is closed, and `one` is written to, of the size it
+    // says, during the calls only.
+    unsafe {
+        let all = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+        let mut next = Process32FirstW(all, &mut one);
+        let mut found = false;
+        while next.is_ok() && !found {
+            let end = one.szExeFile.iter().position(|unit| *unit == 0).unwrap_or(one.szExeFile.len());
+            let name = String::from_utf16_lossy(&one.szExeFile[..end]).to_lowercase();
+            found = name.strip_suffix(".exe").unwrap_or(&name) == wanted;
+            next = Process32NextW(all, &mut one);
+        }
+        let _ = CloseHandle(all);
+        Some(found)
     }
 }
 
@@ -142,6 +168,12 @@ fn elevated(process: HANDLE) -> bool {
     }
 }
 
+/// Whether this application is run as administrator.
+pub fn raised() -> bool {
+    // SAFETY: this process's own handle needs no closing.
+    elevated(unsafe { windows::Win32::System::Threading::GetCurrentProcess() })
+}
+
 /// Says no when Windows would let nothing be done in `window`: it is run as
 /// administrator, and this isn't.
 pub fn reachable(target: HWND) -> Done {
@@ -150,8 +182,7 @@ pub fn reachable(target: HWND) -> Done {
     if root.is_invalid() || is_ours(root) || !program_of(root).1 {
         return Ok(());
     }
-    // SAFETY: this process's own handle needs no closing.
-    if elevated(unsafe { windows::Win32::System::Threading::GetCurrentProcess() }) {
+    if raised() {
         return Ok(());
     }
     Err(Trouble(format!(
@@ -161,7 +192,7 @@ pub fn reachable(target: HWND) -> Done {
 }
 
 /// The windows of the desktop, from the front to the back.
-fn every() -> Vec<HWND> {
+pub fn every() -> Vec<HWND> {
     unsafe extern "system" fn each(window: HWND, found: LPARAM) -> BOOL {
         // SAFETY: `found` is the list given below, for the time of the call.
         let found = unsafe { &mut *(found.0 as *mut Vec<HWND>) };
@@ -186,7 +217,7 @@ fn is_desktop(window: HWND) -> bool {
     matches!(class_of(window).as_str(), "Progman" | "WorkerW")
 }
 
-fn frame(window: HWND) -> Frame {
+pub fn frame(window: HWND) -> Frame {
     let title = if is_desktop(window) {
         "Desktop".into()
     } else {
@@ -224,6 +255,43 @@ pub fn all() -> Vec<Frame> {
         .collect()
 }
 
+/// What shows the others in small: those of the task bar, of Alt+Tab, and all
+/// of them at once.
+const PREVIEWS: [&str; 4] =
+    ["TaskListThumbnailWnd", "XamlExplorerHostIslandWindow", "MultitaskingViewFrame", "TaskSwitcherWnd"];
+
+/// All that is on the desktop, from the front to the back.
+pub fn stack() -> Vec<Stacked> {
+    let mut found = every();
+    // SAFETY: it only looks at the window.
+    found.retain(|&window| !unsafe { IsIconic(window) }.as_bool());
+    found
+        .into_iter()
+        .map(|window| {
+            let class = class_of(window);
+            let shell = is_desktop(window) || class.starts_with("Shell_") || class.starts_with("UAC");
+            // SAFETY: it only looks for the window's own.
+            let of = unsafe { GetAncestor(window, GA_ROOTOWNER) };
+            let frame = if title_of(window).is_empty() {
+                let (title, program) = (String::new(), String::new());
+                Frame { id: window.0 as isize, title, program, area: area_of(window), minimised: false }
+            } else {
+                frame(window)
+            };
+            Stacked {
+                of: if of.is_invalid() { window } else { of }.0 as isize,
+                // The bar and the desktop are of the same as the folders.
+                process: if shell { 0 } else { process_of(window) },
+                // A terminal may be see-through without saying so.
+                solid: style_of(window) & (WS_EX_LAYERED | WS_EX_TRANSPARENT).0 == 0
+                    && !crate::risk::is_terminal(&frame.program),
+                previews: PREVIEWS.contains(&class.as_str()),
+                frame,
+            }
+        })
+        .collect()
+}
+
 /// The window `id`, after what it opened over itself: menus and lists are
 /// windows of their own, without a title.
 pub fn with_popups(id: isize) -> Vec<isize> {
@@ -241,7 +309,7 @@ pub fn with_popups(id: isize) -> Vec<isize> {
 
 /// Brings `target` to the front, which Windows refuses to a program the
 /// user isn't in: a key that does nothing makes it the last one used.
-fn bring(target: HWND) -> bool {
+pub fn bring(target: HWND) -> bool {
     for tried in 0..3 {
         // SAFETY: the window may be gone: it is then refused.
         unsafe {
@@ -271,6 +339,7 @@ pub fn handle(id: isize, handling: Handling) -> Done {
         if !IsWindow(Some(target)).as_bool() {
             return Err(Trouble("That window is closed already.".into()));
         }
+        crate::behind::brings_up();
         match handling {
             Handling::Front => {
                 return if bring(target) {

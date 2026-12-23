@@ -216,7 +216,7 @@ mod trial {
                 println!("FAILED two places are needed");
                 return 1;
             };
-            let done = computer.drag(Point { x, y }, Point { x: to_x, y: to_y });
+            let done = computer.drag(Point { x, y }, Point { x: to_x, y: to_y }, &|| true);
             println!("dragged from {x}, {y} to {to_x}, {to_y}: {done:?}");
             return usize::from(done.is_err());
         }
@@ -329,6 +329,7 @@ mod trial {
         let dragged = computer.drag(
             Point { x: field.area.x + 4, y: word.y },
             Point { x: field.area.x + 120, y: word.y },
+            &|| true,
         );
         moment(300);
         trial.key(command('c'));
@@ -348,7 +349,7 @@ mod trial {
         let _ = computer.write(&lines);
         moment(700);
         let was = computer.pixels(frame.area).ok();
-        let scrolled = computer.scroll(frame.area.middle(), 0, -20);
+        let scrolled = computer.scroll(frame.area.middle(), 0, -20, &|| true);
         moment(700);
         let is = computer.pixels(frame.area).ok();
         trial.says("scroll", scrolled.is_ok() && was.is_some() && was != is, format!("{scrolled:?}"));
@@ -480,7 +481,7 @@ group.ondrop=(e)=>{e.preventDefault();say(held+" is in the group, held "+Math.ro
         );
         let (tab, group) = (find("button", "Tab 5"), find("button", "Group"));
         if let (Some(tab), Some(group)) = (&tab, &group) {
-            let dragged = computer.drag(tab.area.middle(), group.area.middle());
+            let dragged = computer.drag(tab.area.middle(), group.area.middle(), &|| true);
             moment(500);
             let said = read();
             trial.says("drag a tab in a group", said.contains("Tab 5 is in"), format!("{dragged:?}, {said:?}"));

@@ -107,11 +107,12 @@ pub fn does(command: &str, shell: Shell) -> Vec<Does> {
         return vec![Does::new(Kind::Grave, "")];
     }
     let mut all = Vec::new();
+    let told = if shell == Shell::Unknown { is_plainly_for(command) } else { None };
     for (of, read) in [
         (Shell::Posix, Judge::posix as fn(&mut Judge, &str) -> Read<()>),
         (Shell::PowerShell, Judge::powershell),
     ] {
-        if shell != Shell::Unknown && shell != of {
+        if shell != Shell::Unknown && shell != of || told.is_some_and(|told| told != of) {
             continue;
         }
         let mut judge = Judge::default();
@@ -125,6 +126,30 @@ pub fn does(command: &str, shell: Shell) -> Vec<Does> {
         }
     }
     all
+}
+
+/// The only shell that would run `command`, when the other would refuse it as
+/// it is written: it is read for that one alone.
+fn is_plainly_for(command: &str) -> Option<Shell> {
+    let line = command.trim();
+    let loops = ["for ", "while ", "until ", "if "].iter().any(|word| {
+        line.strip_prefix(word).is_some_and(|rest| !rest.trim_start().starts_with('('))
+    });
+    let ends = |word: &str| line.ends_with(word) && line[..line.len() - word.len()].ends_with([' ', ';', '\n']);
+    if loops && (ends("done") || ends("fi")) {
+        return Some(Shell::Posix);
+    }
+    // A value, or what is asked of one: nothing in the other. What stands
+    // between two of these marks would run there.
+    let verb = |rest: &str| {
+        let name = rest.split([' ', ')']).next().unwrap_or_default();
+        name.starts_with(char::is_uppercase) && name.contains('-')
+    };
+    let value = line.starts_with("$PS")
+        || line.starts_with("$env:")
+        || line.strip_prefix('[').is_some_and(|rest| rest.starts_with(char::is_alphabetic) && rest.contains("]::"))
+        || line.strip_prefix('(').is_some_and(verb);
+    (value && !line.contains(['`', '\n', ';', '&', '|'])).then_some(Shell::PowerShell)
 }
 
 /// Whether a folder called `name` is made again by who made it.
@@ -316,6 +341,11 @@ impl Judge {
         }
         if path.rsplit('/').next().is_some_and(|name| name.contains(OPAQUE)) {
             self.finds(Kind::Grave, format!("write {}", path.replace(OPAQUE, "$")));
+            return;
+        }
+        // What starts with the computer, or says how it does.
+        if path.starts_with("hk") && ["/run", "/runonce", "/winlogon", "/policies", "/services", "/shell/"].iter().any(|at| path.contains(at)) {
+            self.finds(Kind::Grave, path);
             return;
         }
         let rooted = path.starts_with(['/', '~', '$', OPAQUE]) || path.contains(':') || path.contains("..");

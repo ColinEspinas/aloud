@@ -7,14 +7,14 @@
 use super::{area, frames, is_ours};
 use crate::{
     access::{self, Need},
-    machine::{Area, Done, Element, Point, Trouble},
+    machine::{Area, BEFORE, Done, Element, Point, SELECTED, Selected, Trouble, same_words},
 };
 use objc2_app_kit::NSRunningApplication;
 use objc2_application_services::{
     AXCopyMultipleAttributeOptions, AXError, AXUIElement, AXValue, AXValueType,
 };
 use objc2_core_foundation::{
-    CFArray, CFBoolean, CFNumber, CFRetained, CFString, CFType, CGPoint, CGRect, CGSize,
+    CFArray, CFBoolean, CFNumber, CFRange, CFRetained, CFString, CFType, CGPoint, CGRect, CGSize,
 };
 use std::{
     ffi::c_void,
@@ -63,6 +63,17 @@ pub fn allowed() -> Done {
 /// A part of an application: a window, a button, or the application itself.
 #[derive(Clone)]
 pub struct Node(CFRetained<AXUIElement>);
+
+/// A `CFRange`, that starts as none.
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+struct Chosen(CFRange);
+
+impl Default for Chosen {
+    fn default() -> Self {
+        Self(CFRange { location: 0, length: 0 })
+    }
+}
 
 /// What is asked of each part at once.
 const ASKED: [&str; 13] = [
@@ -223,6 +234,40 @@ impl Node {
         self.put(name, CFBoolean::new(is))
     }
 
+    pub fn says(&self, name: &str, text: &str) -> bool {
+        self.put(name, &CFString::from_str(text))
+    }
+
+    pub fn measures(&self, name: &str, value: f64) -> bool {
+        self.put(name, &CFNumber::new_f64(value))
+    }
+
+    pub fn number(&self, name: &str) -> Option<f64> {
+        self.ask(name)?.downcast_ref::<CFNumber>()?.as_f64()
+    }
+
+    /// Whether it says anything of `name`.
+    pub fn knows(&self, name: &str) -> bool {
+        self.ask(name).is_some()
+    }
+
+    /// Chooses all the text it holds.
+    pub fn chooses_all(&self) -> bool {
+        let long = self.words("AXValue").encode_utf16().count() as isize;
+        let all = CFRange { location: 0, length: long };
+        // SAFETY: the value is read during the call, and is of that kind.
+        let value = unsafe { AXValue::new(AXValueType::CFRange, NonNull::from(&all).cast()) };
+        value.is_some_and(|value| self.put("AXSelectedTextRange", &value))
+    }
+
+    /// Presses it: whether it was. One that opens a question may not answer
+    /// before the user does.
+    pub fn presses(&self) -> bool {
+        // SAFETY: what it can't do is refused by the application.
+        let told = unsafe { self.0.perform_action(&CFString::from_str("AXPress")) };
+        matches!(told, AXError::Success | AXError::CannotComplete)
+    }
+
     pub fn act(&self, name: &str) -> bool {
         // SAFETY: what it can't do is refused by the application.
         let told = unsafe { self.0.perform_action(&CFString::from_str(name)) };
@@ -233,6 +278,41 @@ impl Node {
         // SAFETY: the value is read during the call, and is of that kind.
         let value = unsafe { AXValue::new(AXValueType::CGPoint, NonNull::from(&to).cast()) };
         value.is_some_and(|value| self.put("AXPosition", &value))
+    }
+
+    /// What it answers under `name` to `about`.
+    fn ask_about(&self, name: &str, about: &CFType) -> Option<CFRetained<CFType>> {
+        let mut value: *const CFType = std::ptr::null();
+        // SAFETY: what is written is this program's to give back.
+        unsafe {
+            let told = self.0.copy_parameterized_attribute_value(
+                &CFString::from_str(name),
+                about,
+                NonNull::from(&mut value),
+            );
+            let value = NonNull::new(value.cast_mut())?;
+            let value = CFRetained::from_raw(value);
+            (told == AXError::Success).then_some(value)
+        }
+    }
+
+    /// Whether the user can change what is told under `name`.
+    fn lets_change(&self, name: &str) -> bool {
+        let mut can = 0;
+        // SAFETY: the answer is written to during the call only.
+        let told = unsafe { self.0.is_attribute_settable(&CFString::from_str(name), NonNull::from(&mut can)) };
+        told == AXError::Success && can != 0
+    }
+
+    /// Which of its letters are selected, as it counts them.
+    fn chosen(&self) -> Option<Chosen> {
+        shape(&*self.ask("AXSelectedTextRange")?, AXValueType::CFRange)
+    }
+
+    fn choose(&self, chosen: Chosen) -> bool {
+        // SAFETY: the value is read during the call, and is of that kind.
+        let value = unsafe { AXValue::new(AXValueType::CFRange, NonNull::from(&chosen).cast()) };
+        value.is_some_and(|value| self.put("AXSelectedTextRange", &value))
     }
 
     pub fn sizes(&self, width: f64, height: f64) -> bool {
@@ -476,6 +556,37 @@ fn wake(process: i32) {
     }
 }
 
+/// What can be acted on in `window`, of the application `process`.
+pub fn of(process: i32, window: &Node, area: Area) -> Vec<Element> {
+    if !access::has(Need::Acting) {
+        return Vec::new();
+    }
+    wake(process);
+    let mut walk = Walk {
+        area,
+        until: Instant::now() + PATIENCE,
+        parts: 0,
+        found: Vec::new(),
+    };
+    walk.through(window, 0);
+    walk.found
+}
+
+/// What is at `at` in the application `process`, whatever other is over it.
+pub fn part(process: i32, at: Point) -> Option<(Node, Element)> {
+    whole(Node::app(process).there(at)?, 5)
+}
+
+/// What `node` is now.
+pub fn is(node: &Node) -> Option<Element> {
+    whole(node.clone(), 1).map(|(_, element)| element)
+}
+
+/// What has the keyboard among what is of the application `process`.
+pub fn holding(process: i32) -> Option<(Node, Element)> {
+    whole(Node::app(process).nodes("AXFocusedUIElement").into_iter().next()?, 1)
+}
+
 pub fn elements(id: isize, area: Area) -> Vec<Element> {
     if !access::has(Need::Acting) {
         return Vec::new();
@@ -547,11 +658,13 @@ pub fn text(id: isize) -> String {
     if !access::has(Need::Acting) {
         return String::new();
     }
-    let Some((_, window)) = frames::node(id) else {
-        return String::new();
-    };
+    frames::node(id).map(|(_, window)| written(id, &window)).unwrap_or_default()
+}
+
+/// What is written in `window`, whose number is `id`.
+pub fn written(id: isize, window: &Node) -> String {
     let (mut lines, mut long) = (Vec::new(), 0);
-    gather(&window, &mut lines, &mut long, Instant::now() + READING, 0);
+    gather(window, &mut lines, &mut long, Instant::now() + READING, 0);
     // What is run in a terminal last is at its end.
     let last = frames::known(id).is_some_and(|seen| crate::risk::is_terminal(&seen.program));
     cut(lines.join("\n"), last)
@@ -570,8 +683,8 @@ fn cut(mut text: String, last: bool) -> String {
     text
 }
 
-/// What `node` is, or what it is a part of.
-fn whole(mut node: Node, most: usize) -> Option<Element> {
+/// What `node` is, or what it is a part of, with that part.
+fn whole(mut node: Node, most: usize) -> Option<(Node, Element)> {
     for _ in 0..most {
         let told = node.told();
         let kind = role(&told.words("AXRole"), &told.words("AXSubrole"));
@@ -586,7 +699,7 @@ fn whole(mut node: Node, most: usize) -> Option<Element> {
                 };
                 element.name = walk.through(&node, 0).chars().take(NAME).collect();
             }
-            return Some(element);
+            return Some((node, element));
         }
         node = node.nodes("AXParent").into_iter().next()?;
     }
@@ -605,7 +718,7 @@ pub fn at(at: Point) -> Option<Element> {
         let process = frames::under(at).map(|seen| seen.process).or_else(frames::front_process)?;
         Node::app(process).there(at)
     })?;
-    whole(node, 5)
+    whole(node, 5).map(|(_, element)| element)
 }
 
 pub fn focused() -> Option<Element> {
@@ -617,12 +730,71 @@ pub fn focused() -> Option<Element> {
     if node.process().is_some_and(is_ours) {
         return None;
     }
-    whole(node, 1)
+    whole(node, 1).map(|(_, element)| element)
+}
+
+/// Where the user writes in the application of the window `id`, whichever
+/// has the keyboard now.
+fn written_in(id: isize) -> Option<Node> {
+    if !access::has(Need::Acting) {
+        return None;
+    }
+    let node = Node::app(frames::process_of(id)?).nodes("AXFocusedUIElement").into_iter().next()?;
+    (node.words("AXSubrole") != "AXSecureTextField").then_some(node)
+}
+
+pub fn selected(id: isize) -> Option<Selected> {
+    let node = written_in(id)?;
+    let writes = node.lets_change("AXValue");
+    let mut text = node.words("AXSelectedText");
+    if text.trim().is_empty() {
+        // A page tells it another way.
+        text = node
+            .ask("AXSelectedTextMarkerRange")
+            .and_then(|marks| node.ask_about("AXStringForTextMarkerRange", &marks))
+            .and_then(|text| said(&text))
+            .unwrap_or_default();
+    }
+    let text: String = seen(&text).replace('\r', "\n").chars().take(SELECTED).collect();
+    let before = node.chosen().filter(|_| writes && text.trim().is_empty()).map(|cursor| {
+        let all: Vec<u16> = node.words("AXValue").encode_utf16().collect();
+        let end = usize::try_from(cursor.0.location).unwrap_or_default().min(all.len());
+        String::from_utf16_lossy(&all[end.saturating_sub(BEFORE)..end])
+    });
+    Some(Selected { text, before: before.unwrap_or_default(), writes })
+}
+
+/// Selects `text` again where it was just written. Whether that is what is
+/// selected then.
+pub fn select(id: isize, text: &str) -> bool {
+    let Some(node) = written_in(id) else { return false };
+    let all = node.words("AXValue");
+    let cursor = node.chosen().map(|cursor| cursor.0.location + cursor.0.length);
+    let found = last_place(&all, text, cursor.and_then(|cursor| usize::try_from(cursor).ok()));
+    let Some((location, length)) = found else { return false };
+    node.choose(Chosen(CFRange { location: location as isize, length: length as isize }))
+        && same_words(&node.words("AXSelectedText"), text)
+}
+
+/// Where `text` is in `all`, the last time before `cursor` when there is one:
+/// both count the letters as macOS does.
+fn last_place(all: &str, text: &str, cursor: Option<usize>) -> Option<(usize, usize)> {
+    let long = |text: &str| text.encode_utf16().count();
+    let places = || all.rmatch_indices(text).map(|(at, _)| (long(&all[..at]), long(text)));
+    let before = |(at, length): &(usize, usize)| cursor.is_none_or(|cursor| at + length <= cursor);
+    places().find(before).or_else(|| places().next()).filter(|_| !text.is_empty())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_was_written_is_found_where_the_cursor_is() {
+        assert_eq!(last_place("é😀 one one one", "one", Some(8)), Some((4, 3)));
+        assert_eq!(last_place("one one", "one", None), Some((4, 3)));
+        assert_eq!(last_place("one", "two", None), None);
+    }
 
     #[test]
     fn what_can_be_acted_on_has_a_role() {

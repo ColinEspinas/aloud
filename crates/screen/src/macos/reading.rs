@@ -76,6 +76,13 @@ pub fn read(area: Area) -> Vec<Vec<Word>> {
     let Ok((pixels, part)) = capture::sharp(area, SHARP) else {
         return Vec::new();
     };
+    log::debug!("screen: seen closer to be read in {:?}", start.elapsed());
+    of(pixels, part)
+}
+
+/// Reads what is written in `pixels`, the picture of `part`.
+pub fn of(pixels: Pixels, part: Area) -> Vec<Vec<Word>> {
+    let start = Instant::now();
     let pixels = Arc::new(pixels);
     let pace = Pace::now();
     let careful = (!pace.is_slow(start) && !BUSY.swap(true, Ordering::AcqRel)).then(|| {

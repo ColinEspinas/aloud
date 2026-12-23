@@ -86,17 +86,21 @@ fn lines(engine: &OcrEngine, pixels: &Pixels, area: Area, larger: f32) -> Result
         height as i32,
     )?;
     let found = engine.RecognizeAsync(&bitmap)?.join()?;
+    // No angle is told of a text that is straight.
+    let angle = found.TextAngle().and_then(|angle| angle.Value()).unwrap_or_default() as f32;
+    let middle = (width as f32 / 2., height as f32 / 2.);
     let mut lines = Vec::new();
     for line in found.Lines()? {
         let mut words = Vec::new();
         for word in line.Words()? {
             let place = word.BoundingRect()?;
             let at = |place: f32| (place / larger).round() as i32;
+            let (x, y) = straight((place.X, place.Y), (place.Width, place.Height), middle, angle);
             words.push(Word {
                 text: word.Text()?.to_string(),
                 area: Area {
-                    x: area.x + at(place.X),
-                    y: area.y + at(place.Y),
+                    x: area.x + at(x),
+                    y: area.y + at(y),
                     width: at(place.Width).max(1),
                     height: at(place.Height).max(1),
                 },
@@ -105,6 +109,18 @@ fn lines(engine: &OcrEngine, pixels: &Pixels, area: Area, larger: f32) -> Result
         lines.push(words);
     }
     Ok(lines)
+}
+
+/// Where a word of this `size` is in the picture. Columns that aren't level with
+/// each other are taken for a text that leans, by `angle` degrees, and the
+/// places told are those once it is turned back around the `middle`.
+fn straight(at: (f32, f32), size: (f32, f32), middle: (f32, f32), angle: f32) -> (f32, f32) {
+    let (sin, cos) = angle.to_radians().sin_cos();
+    let (x, y) = (at.0 + size.0 / 2. - middle.0, at.1 + size.1 / 2. - middle.1);
+    (
+        middle.0 + x * cos - y * sin - size.0 / 2.,
+        middle.1 + x * sin + y * cos - size.1 / 2.,
+    )
 }
 
 fn enlarged(pixels: &Pixels, width: u32, height: u32) -> Option<Vec<u8>> {
@@ -122,4 +138,17 @@ fn enlarged(pixels: &Pixels, width: u32, height: u32) -> Option<Vec<u8>> {
         .use_alpha(false);
     Resizer::new().resize(&from, &mut to, &options).ok()?;
     Some(to.into_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_word_is_where_it_is_when_the_text_is_thought_to_lean() {
+        // What was told of a word at 153,157 in a picture of 1920x1080.
+        let (x, y) = straight((162., 138.), (42., 11.), (960., 540.), -1.36);
+        assert!((x - 153.).abs() < 2. && (y - 157.).abs() < 2., "{x}, {y}");
+        assert_eq!(straight((20., 30.), (42., 11.), (960., 540.), 0.), (20., 30.));
+    }
 }

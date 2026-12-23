@@ -12,7 +12,7 @@ const LOOKS: &[&str] = &[
     "strings", "diff", "cmp", "fc", "md5sum", "sha1sum", "sha256sum", "sha512sum", "shasum",
     "b3sum", "cksum", "readlink", "realpath", "eza", "exa", "lsd", "less", "more",
     "stat", "file", "du", "df", "basename", "dirname", "jq", "tokei", "cloc", "scc", "mdls",
-    "mdfind", "locate",
+    "mdfind", "locate", "top", "htop", "btop",
     // What is said, and where one is.
     "echo", "printf", "pwd", "gl", "dirs", "true", "false", "test",
     "[", ":", "sleep", "seq", "expr", "bc", "cal", "exit", "return", "break", "continue", "shift",
@@ -76,6 +76,12 @@ const GIT: [&str; 36] = [
     "for-each-ref", "ls-remote", "count-objects", "var", "check-ignore", "check-attr",
     "whatchanged", "range-diff", "cherry", "diff-tree", "diff-index", "diff-files", "show-ref",
     "show-branch", "verify-commit", "version", "help", "fetch", "merge-tree", "fsck",
+];
+
+/// Those that open a file to be written in by the user.
+const EDITORS: &[&str] = &[
+    "code", "code-insiders", "codium", "cursor", "windsurf", "zed", "subl", "notepad", "notepad++",
+    "gedit", "kate", "xed", "idea", "pycharm", "webstorm", "rustrover",
 ];
 
 /// The name of a program, without where it is when that is a place of the
@@ -149,11 +155,62 @@ impl Given {
         self.low.iter().any(|word| word.starts_with(begins))
     }
 
+    /// The value of an option of PowerShell's, of which the first letters are
+    /// enough, `least` of them.
+    fn param(&self, name: &str, least: usize) -> Option<String> {
+        let at = self.low.iter().position(|word| {
+            word.strip_prefix('-').is_some_and(|word| {
+                let word = word.split(':').next().unwrap_or_default();
+                word.len() >= least && name.starts_with(word)
+            })
+        })?;
+        match self.all[at].split_once(':') {
+            Some((_, value)) if !value.is_empty() => Some(value.into()),
+            _ => Some(self.all.get(at + 1).cloned().unwrap_or_default()),
+        }
+    }
+
     /// What follows one of `options`.
     fn after(&self, options: &[&str]) -> Option<&str> {
         let at = self.low.iter().position(|word| options.contains(&&**word))?;
         self.all.get(at + 1).map(String::as_str)
     }
+}
+
+/// The options of `words`, each with its value when it has one, and what is no
+/// option. The short ones may be joined, and those of `apart` take what is
+/// left of their word, or the next one, as those of `long` do.
+fn told_apart<'a>(
+    words: &'a [String],
+    apart: &str,
+    long: &[&str],
+) -> (Vec<(&'a str, &'a str)>, Vec<&'a str>) {
+    let (mut options, mut plain) = (Vec::new(), Vec::new());
+    let mut words = words.iter().map(String::as_str);
+    while let Some(word) = words.next() {
+        if word.starts_with("--") {
+            options.push(match word.split_once('=') {
+                Some(told) => told,
+                None if long.contains(&word) => (word, words.next().unwrap_or_default()),
+                None => (word, ""),
+            });
+        } else if let Some(letters) = word.strip_prefix('-').filter(|letters| !letters.is_empty()) {
+            for (at, letter) in letters.char_indices() {
+                let after = at + letter.len_utf8();
+                let name = &letters[at..after];
+                if apart.contains(letter) {
+                    let value = &letters[after..];
+                    let value = if value.is_empty() { words.next().unwrap_or_default() } else { value };
+                    options.push((name, value));
+                    break;
+                }
+                options.push((name, ""));
+            }
+        } else {
+            plain.push(word);
+        }
+    }
+    (options, plain)
 }
 
 impl Judge {
@@ -307,6 +364,43 @@ impl Judge {
                         Ok(())
                     }
                 }
+            }
+            // What a project's runner has run, or measures, is judged as if it
+            // stood alone.
+            "cmake" if given.has(&["-E"]) => {
+                let at = given.all.iter().position(|word| word == "-E").map_or(0, |at| at + 1);
+                match rest.get(at).map(|word| &*word.text) {
+                    Some("remove" | "remove_directory" | "rm") => {
+                        self.removes("rd", &given_of(&rest[at + 1..]));
+                        Ok(())
+                    }
+                    _ => self.carried(rest.get(at..).unwrap_or_default()),
+                }
+            }
+            "hyperfine" => {
+                let commands = given.plain().filter(|word| word.parse::<f64>().is_err());
+                for command in commands.map(str::to_string).collect::<Vec<_>>() {
+                    self.posix_in(&command)?;
+                }
+                self.finds(Kind::Builds, "");
+                Ok(())
+            }
+            _ if EDITORS.contains(&name) => {
+                let shows = [
+                    "-n", "-r", "-g", "-d", "-w", "-a", "-R", "--new-window", "--reuse-window",
+                    "--goto", "--diff", "--wait", "--add", "--list-extensions", "--status",
+                ];
+                let known = given.all.iter().all(|word| {
+                    !word.contains(OPAQUE)
+                        && (!word.starts_with('-') || shows.contains(&&**word))
+                        && !matches!(&**word, "tunnel" | "serve-web" | "agent")
+                });
+                if given.has(&["--install-extension", "--uninstall-extension"]) {
+                    self.finds(Kind::Installs, "");
+                } else if !known {
+                    self.finds(Kind::Runs, whole());
+                }
+                Ok(())
             }
             "powershell" | "pwsh" => {
                 let code = given.low.iter().position(|word| {
@@ -483,6 +577,31 @@ impl Judge {
                 if given.has(&["-r"]) || given.plain().count() > 1 { self.finds(Kind::Changes, ""); }
                 Ok(())
             }
+            // What is asked of the web, with something of the computer's in it.
+            "ping" | "nslookup" | "dig" | "host" | "whois" | "traceroute" | "tracert" | "pathping" => {
+                if given.all.iter().any(|word| word.contains(OPAQUE)) {
+                    self.finds(Kind::Sends, "");
+                }
+                Ok(())
+            }
+            "less" | "iconv" => {
+                let apart = if name == "less" { "oO" } else { "oft" };
+                let (options, _) = told_apart(&given.all, apart, &["--output", "--log-file", "--LOG-FILE"]);
+                let files: Vec<String> = options
+                    .into_iter()
+                    .filter(|(option, _)| matches!(*option, "o" | "O" | "--output" | "--log-file" | "--LOG-FILE"))
+                    .map(|(_, file)| file.to_string())
+                    .collect();
+                files.iter().for_each(|file| self.writes(file));
+                Ok(())
+            }
+            "pdftotext" => {
+                let (_, plain) = told_apart(&given.all, "flrxyWH", &[]);
+                if let Some(file) = plain.get(1) {
+                    self.writes(file);
+                }
+                Ok(())
+            }
             "tar" | "unzip" | "7z" | "gzip" | "gunzip" | "zip" | "bzip2" | "xz" | "zstd" => {
                 let looks = match name {
                     "tar" => given.all.first().is_some_and(|word| word.trim_start_matches('-').contains('t') && !word.starts_with("--")) || given.has(&["--list"]),
@@ -490,7 +609,23 @@ impl Judge {
                     "7z" => matches!(given.first(), "l" | "t"),
                     _ => given.short('l') || given.short('t') || given.short('c'),
                 };
-                if !looks { self.finds(Kind::Changes, ""); }
+                if !looks {
+                    // Where what is in it goes.
+                    let to = match name {
+                        "tar" => given.after(&["-c", "--directory"]).filter(|_| {
+                            // What is put in comes from there instead.
+                            given.has(&["-C", "--directory"])
+                                && given.all.first().is_some_and(|word| word.contains('x'))
+                        }),
+                        "unzip" => given.after(&["-d"]),
+                        "7z" => given.all.iter().find_map(|word| word.strip_prefix("-o")),
+                        _ => None,
+                    };
+                    match to {
+                        Some(to) => self.writes(&format!("{to}/a")),
+                        None => self.finds(Kind::Changes, ""),
+                    }
+                }
                 Ok(())
             }
             "ip" => if given.plain().any(|word| matches!(word, "add" | "del" | "set" | "flush" | "change" | "replace" | "exec" | "delete")) { Err(Odd) } else { Ok(()) },
@@ -519,17 +654,28 @@ impl Judge {
             | "dotnet" | "mise" | "asdf" | "nvm" | "volta" | "fnm" | "nuget" | "msiexec" | "install-module"
             | "install-package" => self.package(name, &given, &whole()),
             "kubectl" | "aws" | "gcloud" | "az" | "helm" | "fly" | "flyctl" | "vercel" | "netlify" | "heroku" | "railway" | "wrangler" | "firebase" | "supabase" => {
-                let looks = given.plain().take(3).any(|word| {
-                    let first = word.split('-').next().unwrap_or_default();
-                    matches!(first, "get" | "list" | "ls" | "describe" | "logs" | "log" | "status" | "top" | "explain" | "whoami" | "inspect" | "tail")
-                }) && !given.plain().take(4).any(|word| {
-                    let first = word.split('-').next().unwrap_or_default();
-                    matches!(first, "delete" | "rm" | "create" | "apply" | "put" | "update" | "set" | "deploy" | "run" | "start" | "stop" | "exec" | "add" | "remove" | "secret" | "token")
-                });
+                let looks = |word: &str| {
+                    ["get", "list", "describe"].iter().any(|verb| {
+                        word.strip_prefix(verb).is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+                    }) || matches!(word, "ls" | "logs" | "log" | "status" | "top" | "explain" | "whoami" | "inspect" | "tail" | "show" | "history" | "version" | "search" | "template" | "lint" | "diff" | "releases")
+                };
+                let acts = |word: &str| {
+                    matches!(word.split('-').next().unwrap_or_default(), "delete" | "rm" | "create" | "apply" | "put" | "update" | "set" | "deploy" | "run" | "start" | "stop" | "exec" | "add" | "remove" | "secret" | "token" | "scale" | "cp" | "mv" | "sync" | "uninstall" | "install" | "upgrade" | "rollback" | "restart" | "destroy" | "promote" | "edit" | "patch" | "attach" | "terminate" | "reboot" | "modify" | "invoke" | "send" | "publish")
+                };
+                // What it does is its first word, or comes after what it is
+                // about: what follows is only the name of something.
+                let mut words = given.plain();
+                let looks = match name {
+                    "kubectl" | "helm" => words.next().is_some_and(looks),
+                    "aws" => words.nth(1).is_some_and(looks),
+                    _ => words.take(4).find(|word| looks(word) || acts(word)).is_some_and(looks),
+                };
                 // Those cost, or are for others to see.
                 if !looks { self.finds(Kind::Grave, whole()); }
                 Ok(())
             }
+            // It is shown where it is.
+            "open" if given.has(&["-R"]) && given.all.len() == 2 => Ok(()),
             "start" | "open" | "xdg-open" | "start-process" | "saps" | "explorer" | "ii" | "invoke-item" => {
                 let shows = |one: &str| {
                     // A page, a document or a folder. A bare word may be a
@@ -560,7 +706,21 @@ impl Judge {
                     let host = given.plain().filter_map(|word| word.split_once(':')).map(|(host, _)| host.to_string()).next();
                     self.finds(Kind::Sends, host.unwrap_or_default());
                 }
-                if given.has(&["--delete", "/MIR", "/PURGE", "/mir", "/purge"]) || name == "set-date" {
+                // It tells what a film is, and makes none.
+                if name == "ffmpeg" && matches!(given.all.as_slice(), [.., option, _] if option == "-i") {
+                    return Ok(());
+                }
+                if name == "truncate" {
+                    let (_, files) = told_apart(&given.all, "sr", &["--size", "--reference"]);
+                    let files: Vec<String> = files.into_iter().map(Into::into).collect();
+                    files.iter().for_each(|file| self.deletes(file, false));
+                    return Ok(());
+                }
+                let gone = given.low.iter().any(|word| {
+                    word.starts_with("--delete") || word == "--remove-source-files"
+                        || name == "robocopy" && matches!(&**word, "/mir" | "/purge" | "/mov" | "/move")
+                });
+                if gone || name == "set-date" {
                     self.finds(Kind::Grave, whole());
                 }
                 // What is copied stays as it is.
@@ -576,7 +736,7 @@ impl Judge {
                 self.finds(Kind::Changes, "");
                 Ok(())
             }
-            "rm" | "del" | "erase" | "rd" | "rmdir" | "ri" | "remove-item" | "unlink" | "trash" | "shred" | "srm" => {
+            "rm" | "del" | "erase" | "rd" | "rmdir" | "ri" | "remove-item" | "unlink" | "trash" | "shred" | "srm" | "rimraf" => {
                 self.removes(name, &given);
                 Ok(())
             }
@@ -628,6 +788,22 @@ impl Judge {
         }
     }
 
+    /// Takes in what a project's own runner has run. A tool that isn't known is
+    /// one of the project's.
+    fn carried(&mut self, words: &[Word]) -> Read<()> {
+        let before = std::mem::take(&mut self.found);
+        let read = self.program(words);
+        let found = std::mem::replace(&mut self.found, before);
+        for does in found {
+            if does.kind == Kind::Runs && !does.what.contains(['/', '.']) {
+                self.finds(Kind::Builds, "");
+            } else {
+                self.finds(does.kind, does.what);
+            }
+        }
+        read
+    }
+
     /// Reads `code`, which its shell gets once this one has filled it in.
     fn posix_in(&mut self, code: &str) -> Read<()> {
         // What isn't known in it is a value, as long as it is no program.
@@ -648,7 +824,7 @@ impl Judge {
 
     fn removes(&mut self, name: &str, given: &Given) {
         let whole = given.named("-r") || given.short('r') || given.short('R')
-            || given.low.iter().any(|word| word == "/s") || matches!(name, "rd" | "shred" | "srm" | "trash");
+            || given.low.iter().any(|word| word == "/s") || matches!(name, "rd" | "shred" | "srm" | "trash" | "rimraf");
         let options = ["-path", "-literalpath", "-erroraction", "-ea", "-include", "-exclude", "-filter"];
         let mut any = false;
         let mut words = given.all.iter().zip(&given.low);
@@ -738,7 +914,9 @@ impl Judge {
                 }
             }
             "branch" | "tag" => {
-                if rest.has(&["-D"]) || rest.has(&["-d", "--delete"]) && (&**what == "tag" || rest.has(&["-f", "--force", "-r"])) {
+                let deletes = rest.short('d') || rest.has(&["--delete"]);
+                let forced = rest.short('f') || rest.short('r') || rest.has(&["--force"]);
+                if rest.short('D') || deletes && (&**what == "tag" || forced) {
                     self.finds(Kind::Grave, whole);
                 } else if rest.has(&["-m", "-M", "-f", "--force", "-u"]) || !(none || rest.has(&["-l", "--list", "--contains", "--merged", "--no-merged", "--points-at", "--show-current", "--sort", "--format"])) {
                     self.finds(Kind::Changes, "");
@@ -762,6 +940,12 @@ impl Judge {
             "clean" => {}
             "restore" if !rest.has(&["--staged", "-S"]) || rest.has(&["--worktree", "-W"]) => self.finds(Kind::Grave, whole),
             "checkout" | "switch" if rest.has(&["--", ".", "-f", "--force", "--discard-changes"]) => self.finds(Kind::Grave, whole),
+            // A file is put back as it was, and what was changed in it is lost.
+            "checkout" if !rest.has(&["-b", "-B", "-t", "--track", "--orphan"])
+                && (rest.plain().count() > 1 || is_a_file(plain)) => self.finds(Kind::Grave, whole),
+            "worktree" if plain == "remove" && (rest.short('f') || rest.has(&["--force"])) => {
+                self.finds(Kind::Grave, whole);
+            }
             "stash" if matches!(plain, "drop" | "clear") => self.finds(Kind::Grave, whole),
             "rm" => self.finds(Kind::Deletes, "git"),
             "init" | "clone" | "add" | "commit" | "merge" | "pull" | "rebase" | "cherry-pick" | "revert" | "am" | "apply" | "mv"
@@ -783,10 +967,12 @@ impl Judge {
             if asks {
                 return Ok(());
             }
-            let method = given.after(&["-x", "--method"]).unwrap_or("GET").to_uppercase();
-            let sends = given.has(&["-f", "-F", "--field", "--raw-field", "--input"]) || given.all.iter().any(|word| word.starts_with("-X") && word.len() > 2);
+            let (options, _) = told_apart(&given.all, "XfFHqtp", &["--method", "--field", "--raw-field", "--input", "--header", "--jq", "--template"]);
+            let method = options.iter().find(|(option, _)| matches!(*option, "X" | "--method"));
+            let method = method.map_or("GET", |(_, method)| method).to_uppercase();
+            let sends = options.iter().any(|(option, _)| matches!(*option, "f" | "F" | "--field" | "--raw-field" | "--input"));
             match &*method {
-                "GET" if !sends => {}
+                "GET" if !sends || options.iter().any(|(option, _)| matches!(*option, "X" | "--method")) => {}
                 "DELETE" => self.finds(Kind::Grave, whole),
                 _ => self.finds(Kind::Sends, "gh"),
             }
@@ -794,6 +980,8 @@ impl Judge {
         }
         match what {
             _ if matches!(of, "search" | "status" | "browse" | "version" | "help" | "") => {}
+            // Who can see it.
+            _ if given.has(&["--visibility"]) => self.finds(Kind::Grave, whole),
             "list" | "view" | "status" | "diff" | "checks" | "watch" | "ls" | "get" => {}
             "clone" | "checkout" | "download" => self.finds(Kind::Changes, ""),
             "create" | "comment" | "edit" | "review" | "close" | "reopen" | "upload" | "rerun" | "ready" | "run" | "sync" | "fork" => {
@@ -832,7 +1020,22 @@ impl Judge {
                 };
             }
             "stop" | "restart" | "kill" | "pause" | "unpause" => self.finds(Kind::Stops, "docker"),
-            "build" | "start" | "create" | "cp" | "tag" | "commit" | "save" => self.finds(Kind::Builds, ""),
+            "cp" => {
+                match rest.last().map(|word| &*word.text).filter(|to| !to.split_once(':').is_some_and(|(name, _)| name.len() > 1)) {
+                    Some(to) => self.writes(to),
+                    None => self.finds(Kind::Builds, ""),
+                }
+            }
+            "run" | "create" if rest.windows(2).any(|two| {
+                // All of the user's folder, given to what runs in there.
+                let from = match &*two[0].text {
+                    "-v" | "--volume" => two[1].text.split(':').next().unwrap_or_default().to_string(),
+                    "--mount" => two[1].text.split(',').find_map(|part| part.split_once('=').filter(|(name, _)| matches!(*name, "source" | "src")).map(|(_, from)| from.to_string())).unwrap_or_default(),
+                    _ => return false,
+                };
+                !from.is_empty() && super::is_wide(&path_of(&from))
+            }) => self.finds(Kind::Grave, whole),
+            "build" | "start" | "create" | "tag" | "commit" | "save" => self.finds(Kind::Builds, ""),
             "pull" | "load" => self.finds(Kind::Installs, ""),
             "push" => self.finds(Kind::Sends, "docker"),
             "run" | "up" if !given.named("--privileged") => self.finds(Kind::Runs, format!("docker {what}")),
@@ -843,57 +1046,46 @@ impl Judge {
 
     /// What is asked of the web.
     fn web(&mut self, name: &str, given: &Given) {
-        let address = given.after(&["-uri", "--url"]).or_else(|| {
-            given.all.iter().map(String::as_str).find(|word| word.contains("://"))
+        // `curl` and `wget` are also other names of PowerShell's own.
+        let powershell = name.starts_with('i') || given.param("method", 2).is_some() || given.param("uri", 1).is_some();
+        let asked = match name {
+            _ if powershell => Asked::of_powershell(given),
+            "http" | "https" => Asked::of_httpie(given),
+            _ => Asked::of_curl(name, given),
+        };
+        let address = asked.address.clone().or_else(|| {
+            given.all.iter().find(|word| word.contains("://")).cloned()
         });
         let host = address
+            .as_deref()
             .and_then(|address| address.split("://").nth(1))
             .map(|rest| rest.split(['/', '?', ':']).next().unwrap_or_default().to_lowercase())
             .or_else(|| given.plain().last().map(|word| word.split('/').next().unwrap_or_default().to_lowercase()))
             .unwrap_or_default();
         let local = matches!(&*host, "localhost" | "127.0.0.1" | "0.0.0.0" | "[");
-        let powershell = name.starts_with('i');
-        let method = if powershell { given.after(&["-method"]) } else { given.after(&["-x", "--request", "--method"]) };
-        let method = method.map(str::to_uppercase).or_else(|| {
-            given.all.iter().find(|word| word.starts_with("-X") && word.len() > 2).map(|word| word[2..].to_uppercase())
-        });
-        let gives = if powershell {
-            given.named("-body") || given.named("-infile") || given.named("-form")
-        } else {
-            given.all.iter().any(|word| {
-                ["--data", "--form", "--json", "--upload-file", "--post", "--body", "--method=P", "--method=D"].iter().any(|option| word.starts_with(option))
-                    || matches!(&**word, "-d" | "-F" | "-T")
-                    || name == "curl" && word.starts_with("-d") && !word.starts_with("--")
-            })
-        };
+        let method = asked.method.as_deref().map(str::to_uppercase);
         // Something of the computer's, put in the address.
         let filled = given.all.iter().any(|word| word.contains(OPAQUE));
         let asks = method.as_deref().is_none_or(|method| matches!(method, "GET" | "HEAD" | "OPTIONS"));
-        let from_file = given.has(&["-K", "--config"]);
-        if from_file || method.as_deref() == Some("DELETE") {
+        if asked.from_file || method.as_deref() == Some("DELETE") {
             self.finds(Kind::Grave, format!("{name} {}", given.all.join(" ")));
-        } else if gives && given.short('G') && !filled {
+        } else if asked.gives && asked.in_address && !filled {
             // Put in the address.
-        } else if (gives || !asks || filled) && !(local && asks && !gives) {
+        } else if (asked.gives || !asks || filled) && !(local && asks && !asked.gives) {
             self.finds(Kind::Sends, host);
         }
         // Where what comes is kept.
-        let file = given.after(&["-o", "--output", "-outfile", "--output-document"]);
-        let short = given.all.iter().position(|word| {
-            word.starts_with('-') && !word.starts_with("--") && word.len() > 2 && !powershell && word.ends_with(if name == "wget" { 'O' } else { 'o' })
-        });
-        let file = file.or_else(|| short.and_then(|at| given.all.get(at + 1)).map(String::as_str)).or_else(|| {
-            (name == "wget").then(|| given.after(&["-o"])).flatten()
-        });
-        match file {
-            Some(file) => self.writes(file),
-            None if name == "curl" && (given.short('O') || given.has(&["--remote-name", "--output-dir"])) => self.finds(Kind::Changes, ""),
-            None if name == "wget" && !given.has(&["--spider", "-qO-", "-O-"]) => self.finds(Kind::Changes, ""),
+        match asked.file {
+            Some(file) if file == "-" => {}
+            Some(file) => self.writes(&file),
+            None if asked.keeps => self.finds(Kind::Changes, ""),
             None => {}
         }
     }
 
     fn interpreter(&mut self, name: &str, given: &Given) -> Read<()> {
+        /// What Node reads first, which runs too.
+        const BEFORE: &[&str] = &["-r", "--require", "--import", "--loader", "--experimental-loader"];
         let python = name.starts_with("py");
         let node = name.starts_with("node");
         if given.has(&["-v", "-V", "--version"]) && given.all.len() == 1 {
@@ -906,6 +1098,10 @@ impl Judge {
             if python { word == "-c" } else { matches!(&**word, "-e" | "-p" | "--eval" | "--print" | "-pe") }
         });
         if let Some(at) = code {
+            if node && given.has(BEFORE) {
+                let first = self.placed(given.after(BEFORE).unwrap_or_default());
+                self.finds(Kind::Runs, first);
+            }
             let code = given.all.get(at + 1).ok_or(Odd)?;
             match does(code) {
                 scripts::Script::Reads => {}
@@ -913,6 +1109,10 @@ impl Judge {
                 scripts::Script::Unknown => self.finds(Kind::Grave, format!("{name} {code}")),
             }
             return Ok(());
+        }
+        if node && given.has(BEFORE) {
+            let first = self.placed(given.after(BEFORE).unwrap_or_default());
+            self.finds(Kind::Runs, first);
         }
         // One of its own tools.
         if python && given.has(&["-m"]) {
@@ -1013,10 +1213,43 @@ impl Judge {
                 "pacman" => given.all.first().is_some_and(|word| word.starts_with("-Q") || word.starts_with("-Ss") || word.starts_with("-Si")),
                 "brew" => given.has(&["--prefix", "--cellar", "--cache"]),
                 "dotnet" => given.has(&["--info", "--list-sdks", "--list-runtimes"]),
+                "cargo" => given.all.is_empty() || given.has(&["--list"]),
                 _ => given.all.is_empty() && !matches!(name, "bundle" | "pip" | "composer"),
             },
             _ => name == "apt-cache",
         };
+        // What a runner runs is judged as if it stood alone, and what it takes
+        // from the web is anyone's.
+        let runs = matches!(
+            (name, what),
+            ("uv" | "poetry" | "pipenv" | "hatch", "run") | ("bundle" | "npm" | "pnpm" | "yarn" | "mise", "exec" | "x" | "dlx")
+        );
+        if runs {
+            let at = given.all.iter().position(|word| word == what).map_or(0, |at| at + 1);
+            let mut rest = &given.all[at..];
+            while let [word, after @ ..] = rest
+                && word.starts_with('-')
+            {
+                let apart = matches!(&**word, "--with" | "--python" | "-p" | "--package" | "--extra" | "--group" | "--env-file" | "--directory" | "-m");
+                rest = if apart { after.get(1..).unwrap_or_default() } else { after };
+            }
+            // `mise x node@20 -- node a.js`
+            if name == "mise" && let Some(at) = rest.iter().position(|word| word == "--") {
+                rest = &rest[at + 1..];
+            }
+            let words: Vec<Word> = rest.iter().map(|word| Word::of(&**word)).collect();
+            if words.first().is_some_and(|word| word.text.contains("://")) || words.is_empty() {
+                self.finds(Kind::Grave, whole);
+                return Ok(());
+            }
+            return self.carried(&words);
+        }
+        let taken = matches!((name, what), ("go" | "deno" | "bun", "run"))
+            && (second.contains("://") || second.contains('@') || second.split('/').next().is_some_and(|host| host.contains('.') && host.len() > 2));
+        if taken {
+            self.finds(Kind::Grave, whole);
+            return Ok(());
+        }
         if looks || given.has(&["--dry-run", "--version", "-V"]) && !matches!(name, "npx" | "bunx" | "uvx") {
             return Ok(());
         }
@@ -1046,5 +1279,103 @@ impl Judge {
             self.finds(Kind::Grave, whole);
         }
         Ok(())
+    }
+}
+
+/// `words`, told apart.
+fn given_of(words: &[Word]) -> Given {
+    let all: Vec<String> = words.iter().map(|word| word.text.clone()).collect();
+    Given { low: all.iter().map(|word| word.to_lowercase()).collect(), all }
+}
+
+/// Whether `word` is the name of a file, and not that of a branch.
+fn is_a_file(word: &str) -> bool {
+    let name = word.rsplit(['/', '\\']).next().unwrap_or_default();
+    name.rsplit_once('.').is_some_and(|(_, end)| {
+        end.starts_with(|letter: char| letter.is_ascii_alphabetic()) && end.len() <= 5
+    })
+}
+
+/// What is asked of the web, however it is written.
+#[derive(Default)]
+struct Asked {
+    address: Option<String>,
+    method: Option<String>,
+    /// Something goes with it.
+    gives: bool,
+    /// What goes with it is put in the address.
+    in_address: bool,
+    /// How it is asked is in a file.
+    from_file: bool,
+    /// Where what comes is written.
+    file: Option<String>,
+    /// It is written under a name of its own.
+    keeps: bool,
+}
+
+impl Asked {
+    fn of_curl(name: &str, given: &Given) -> Self {
+        let wget = name == "wget";
+        let mut asked = Self { keeps: wget, ..Self::default() };
+        let long = [
+            "--request", "--method", "--data", "--data-raw", "--data-binary", "--data-urlencode",
+            "--data-ascii", "--form", "--form-string", "--json", "--upload-file", "--url",
+            "--output", "--output-document", "--config", "--header", "--user", "--user-agent",
+            "--cookie", "--max-time", "--connect-timeout", "--post-data", "--post-file",
+            "--body-data", "--body-file", "--retry", "--proxy", "--referer", "--cookie-jar",
+        ];
+        let apart = if wget { "OoPUitTwQaeBARDIXl" } else { "AbcCdDeEFHKmoPQrtTuUwxXyYz" };
+        for (option, value) in told_apart(&given.all, apart, &long).0 {
+            match option {
+                "--url" => asked.address = Some(value.into()),
+                "X" if !wget => asked.method = Some(value.into()),
+                "--request" | "--method" => asked.method = Some(value.into()),
+                "d" | "F" | "T" if !wget => asked.gives = true,
+                _ if ["--data", "--form", "--json", "--upload-file", "--post", "--body"]
+                    .iter()
+                    .any(|known| option.starts_with(known)) =>
+                {
+                    asked.gives = true;
+                }
+                "G" | "--get" if !wget => asked.in_address = true,
+                "K" | "--config" => asked.from_file = true,
+                "o" | "--output" if !wget => asked.file = Some(value.into()),
+                "O" | "--output-document" if wget => asked.file = Some(value.into()),
+                "O" | "--remote-name" | "--output-dir" => asked.keeps = true,
+                "--spider" => asked.keeps = false,
+                _ => {}
+            }
+        }
+        asked
+    }
+
+    /// `http POST example.com name=a`
+    fn of_httpie(given: &Given) -> Self {
+        let mut asked = Self::default();
+        let (options, plain) = told_apart(&given.all, "oas", &["--output", "--auth", "--raw"]);
+        let mut words = plain.into_iter().peekable();
+        asked.method = words
+            .next_if(|word| word.len() > 2 && word.chars().all(|letter| letter.is_ascii_uppercase()))
+            .map(Into::into);
+        asked.address = words.next().map(Into::into);
+        // What is asked of the address is written with two signs.
+        asked.gives = words.any(|word| word.replace("==", "").contains(['=', '@']))
+            || options.iter().any(|(option, _)| *option == "--raw");
+        asked.file = options
+            .iter()
+            .find(|(option, _)| matches!(*option, "o" | "--output"))
+            .map(|(_, file)| file.to_string());
+        asked.keeps = options.iter().any(|(option, _)| matches!(*option, "d" | "--download"));
+        asked
+    }
+
+    fn of_powershell(given: &Given) -> Self {
+        Self {
+            address: given.param("uri", 1),
+            method: given.param("method", 2).or_else(|| given.param("custommethod", 2)),
+            gives: given.param("body", 1).is_some() || given.param("infile", 3).is_some() || given.param("form", 2).is_some(),
+            file: given.param("outfile", 4),
+            ..Self::default()
+        }
     }
 }

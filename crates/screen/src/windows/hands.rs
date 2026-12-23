@@ -3,7 +3,11 @@
 //! Only when, never what: the keys are looked at for Escape, and nothing of
 //! them is kept.
 
-use crate::machine::Hands;
+use super::frames::is_ours;
+use crate::{
+    is_watched, key,
+    machine::{Hands, Point},
+};
 use std::sync::{
     Mutex,
     atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering},
@@ -16,11 +20,15 @@ use windows::Win32::{
         Threading::GetCurrentThreadId,
     },
     UI::{
-        Input::KeyboardAndMouse::VK_ESCAPE,
+        Input::KeyboardAndMouse::{
+            VIRTUAL_KEY, VK_CONTROL, VK_ESCAPE, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_MENU,
+            VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_SHIFT,
+        },
         WindowsAndMessaging::{
-            CallNextHookEx, GetMessageW, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, PostThreadMessageW,
+            CallNextHookEx, GA_ROOT, GetAncestor, GetMessageW, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, PostThreadMessageW,
             SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN,
-            WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_QUIT, WM_RBUTTONUP, WM_SYSKEYDOWN,
+            WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_QUIT, WM_RBUTTONDOWN,
+            WM_RBUTTONUP, WM_SYSKEYDOWN, WindowFromPoint,
         },
     },
 };
@@ -35,6 +43,8 @@ const TWICE: u64 = 1000;
 
 static LAST: AtomicU64 = AtomicU64::new(0);
 static PRESSES: AtomicU64 = AtomicU64::new(0);
+/// How often a button of the pointer was, and where the last time.
+static CLICKED: Mutex<(u64, Point)> = Mutex::new((0, Point { x: 0, y: 0 }));
 static ESCAPED: AtomicU64 = AtomicU64::new(0);
 static STOPPED: AtomicBool = AtomicBool::new(false);
 static X: AtomicI32 = AtomicI32::new(i32::MIN);
@@ -56,6 +66,15 @@ fn pressed() {
     PRESSES.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Whether `key` is only held for another: alone, it does nothing.
+fn is_held(key: VIRTUAL_KEY) -> bool {
+    matches!(
+        key,
+        VK_CONTROL | VK_LCONTROL | VK_RCONTROL | VK_SHIFT | VK_LSHIFT | VK_RSHIFT | VK_MENU
+            | VK_LMENU | VK_RMENU
+    )
+}
+
 unsafe extern "system" fn mouse(code: i32, what: WPARAM, about: LPARAM) -> LRESULT {
     if code >= 0 {
         // SAFETY: the system gives this structure with that hook.
@@ -74,7 +93,20 @@ unsafe extern "system" fn mouse(code: i32, what: WPARAM, about: LPARAM) -> LRESU
                     }
                 }
             } else if !matches!(what.0 as u32, WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP) {
-                pressed();
+                // One on the application's own windows, a yes above all, changes
+                // nothing of what the agent sees.
+                // SAFETY: each only looks for a window.
+                let on = unsafe { GetAncestor(WindowFromPoint(about.pt), GA_ROOT) };
+                if is_ours(on) {
+                    moved();
+                } else {
+                    // The wheel presses nothing.
+                    if matches!(what.0 as u32, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) {
+                        let mut clicked = CLICKED.lock().unwrap_or_else(|error| error.into_inner());
+                        *clicked = (clicked.0 + 1, Point { x: about.pt.x, y: about.pt.y });
+                    }
+                    pressed();
+                }
             }
         }
     }
@@ -94,7 +126,14 @@ unsafe extern "system" fn keyboard(code: i32, what: WPARAM, about: LPARAM) -> LR
                     STOPPED.store(true, Ordering::Relaxed);
                 }
             } else {
-                pressed();
+                let key = VIRTUAL_KEY(about.vkCode as u16);
+                // The application's own changes nothing of what the agent does.
+                if key::is_the_one(i64::from(key.0)) {
+                } else if is_held(key) {
+                    moved();
+                } else {
+                    pressed();
+                }
             }
         }
     }
@@ -104,6 +143,7 @@ unsafe extern "system" fn keyboard(code: i32, what: WPARAM, about: LPARAM) -> LR
 
 pub fn watch(watching: bool) {
     let mut thread = WATCHING.lock().unwrap_or_else(|error| error.into_inner());
+    let watching = is_watched(watching);
     if watching == thread.is_some() {
         return;
     }
@@ -161,6 +201,10 @@ pub fn hands() -> Hands {
         since: (last != 0).then(|| now().saturating_sub(last)),
         presses: PRESSES.load(Ordering::Relaxed),
     }
+}
+
+pub fn clicked() -> (u64, Point) {
+    *CLICKED.lock().unwrap_or_else(|error| error.into_inner())
 }
 
 pub fn stopped() -> bool {

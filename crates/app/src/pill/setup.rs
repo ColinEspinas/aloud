@@ -2,17 +2,18 @@
 
 use super::{Pill, card::Pops};
 use crate::words;
-use agents::install::Progress as Installing;
+use agents::{AgentKind, install::Progress as Installing};
 use conversation::{
     Command, Settings,
     engine::{Agent, Shown},
+    french,
 };
 use fndn::{ActiveTheme as _, Button, ButtonSize, ButtonVariant, Progress, ProgressSize, tokens};
 use gpui::{
     AnyElement, Context, FontWeight, IntoElement as _, ParentElement as _, Styled as _, div,
     prelude::FluentBuilder as _, px,
 };
-use speech::models::Model;
+use speech::{Language, models::Model};
 
 /// What a button of a step does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,7 +29,7 @@ impl Does {
         match self {
             Self::InstallAgent => Command::InstallAgent,
             Self::SignIn => Command::SignIn,
-            Self::TryAgain => Command::Anew,
+            Self::TryAgain => Command::TryAgain,
             Self::DownloadModels => Command::DownloadModels,
         }
     }
@@ -49,6 +50,19 @@ pub struct Step {
     pub wrong: bool,
 }
 
+impl Step {
+    /// The same, when it was asked for and didn't come.
+    pub fn failed(self, why: &str, language: Language) -> Self {
+        let again = language.pick("Try again", "Réessayer");
+        Self {
+            why: why.into(),
+            action: self.action.map(|(_, does)| (again, does)),
+            wrong: true,
+            ..self
+        }
+    }
+}
+
 /// The terms of the voice: they bind who uses it, so they are to be told.
 const VOICE_TERMS: &str = "https://huggingface.co/Supertone/supertonic-3/blob/main/LICENSE";
 
@@ -57,6 +71,28 @@ pub fn hears(shown: &Shown) -> bool {
     ![Model::Recogniser, Model::Activity]
         .iter()
         .any(|model| shown.missing.contains(model))
+}
+
+/// What is asked of the user first, and whether they did it and it is under
+/// way.
+pub fn wanted(shown: &Shown) -> Option<(Does, bool)> {
+    match shown.agent {
+        Agent::Missing => Some((Does::InstallAgent, false)),
+        Agent::Installing(_) => Some((Does::InstallAgent, true)),
+        Agent::SignedOut => Some((Does::SignIn, false)),
+        Agent::SigningIn => Some((Does::SignIn, true)),
+        // It says why itself.
+        Agent::Failed(_) => None,
+        Agent::Starting | Agent::Ready => (!shown.missing.is_empty()).then(|| {
+            let comes = shown.missing.iter().all(|model| shown.coming.contains(model));
+            (Does::DownloadModels, comes)
+        }),
+    }
+}
+
+/// Why the user is still asked to sign in, when nothing more is known.
+pub fn not_signed_in(language: Language) -> &'static str {
+    language.pick("You aren't signed in yet.", "Vous n'êtes pas encore connecté.")
 }
 
 /// Why the microphone or the speakers aren't used.
@@ -78,10 +114,22 @@ pub fn step(shown: &Shown, settings: &Settings) -> Option<Step> {
     agent(shown, settings).or_else(|| models(shown, settings))
 }
 
+/// What there is to download for it, when that is known before it is asked
+/// for: it is worth a thought on a slow connection.
+fn weighs(kind: AgentKind) -> Option<u32> {
+    match kind {
+        AgentKind::ClaudeCode if cfg!(target_os = "macos") => Some(230),
+        AgentKind::ClaudeCode if cfg!(windows) => Some(180),
+        _ => None,
+    }
+}
+
 fn agent(shown: &Shown, settings: &Settings) -> Option<Step> {
     let language = settings.manner.language;
     let kind = settings.agent();
     let name = kind.name();
+    // The others sign in in a terminal of their own.
+    let in_browser = kind == AgentKind::ClaudeCode;
     let try_again = Some((language.pick("Try again", "Réessayer"), Does::TryAgain));
     Some(match &shown.agent {
         Agent::Missing => Step {
@@ -96,7 +144,13 @@ fn agent(shown: &Shown, settings: &Settings) -> Option<Step> {
                     "L'agent à qui vous parlez. Il lui faut Node.js.",
                 ),
             }
-            .into(),
+            .to_string()
+                + &weighs(kind).map_or(String::new(), |size| {
+                    language.pick(
+                        format!(" About {size} MB to download."),
+                        format!(" Environ {size}\u{a0}Mo à télécharger."),
+                    )
+                }),
             action: Some((language.pick("Install", "Installer"), Does::InstallAgent)),
             ..Step::default()
         },
@@ -111,25 +165,44 @@ fn agent(shown: &Shown, settings: &Settings) -> Option<Step> {
             }),
             ..Step::default()
         },
+        // Only the user can, with a command of their own.
+        Agent::SignedOut if !kind.signs_in() => Step {
+            title: language.pick(format!("Sign in to {name}"), format!("Se connecter à {name}")),
+            why: french::told_in(language, &kind.signed_out()),
+            action: try_again,
+            ..Step::default()
+        },
         Agent::SignedOut => Step {
             title: language.pick(format!("Sign in to {name}"), format!("Se connecter à {name}")),
-            why: language
-                .pick(
+            why: if in_browser {
+                language.pick(
                     "The page to sign in opens in your browser.",
                     "La page de connexion s'ouvre dans votre navigateur.",
                 )
-                .into(),
+            } else {
+                language.pick(
+                    "A terminal opens, where you sign in.",
+                    "Un terminal s'ouvre, où vous vous connectez.",
+                )
+            }
+            .into(),
             action: Some((language.pick("Sign in", "Se connecter"), Does::SignIn)),
             ..Step::default()
         },
         Agent::SigningIn => Step {
             title: language.pick(format!("Signing in to {name}"), format!("Connexion à {name}")),
-            why: language
-                .pick(
+            why: if in_browser {
+                language.pick(
                     "Finish in your browser. If you signed in there already, try again.",
                     "Terminez dans votre navigateur. Si c'est déjà fait, réessayez.",
                 )
-                .into(),
+            } else {
+                language.pick(
+                    "Finish in the terminal, then try again.",
+                    "Terminez dans le terminal, puis réessayez.",
+                )
+            }
+            .into(),
             action: try_again,
             ..Step::default()
         },
@@ -215,10 +288,13 @@ impl Pill {
             .flex_col()
             .gap(px(tokens::SPACE_1))
             .p(px(tokens::SPACE_3))
+            .pt(px(8.))
             .child(pops.part(0, self.title(step.title.clone(), cx)))
             .child(pops.part(1, body(step.why.clone())))
             .when_some(step.progress, |all, progress| {
-                let bar = Progress::new("setup", progress).size(ProgressSize::Sm);
+                let bar = Progress::new("setup", progress)
+                    .named(step.title.clone())
+                    .size(ProgressSize::Sm);
                 all.child(pops.part(2, div().w_full().pt(px(tokens::SPACE_2)).child(bar)))
             })
             .when_some(terms, |all, (terms, _)| {

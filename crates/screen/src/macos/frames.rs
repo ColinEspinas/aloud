@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
     access::{self, Need},
-    machine::{Area, Done, Frame, Handling, Point, Trouble},
+    machine::{Area, Done, Frame, Handling, Point, Stacked, Trouble},
 };
 use objc2_app_kit::{
     NSApplicationActivationOptions, NSApplicationActivationPolicy, NSRunningApplication, NSScreen,
@@ -43,6 +43,7 @@ pub struct Seen {
     title: String,
     pub area: Area,
     clear: bool,
+    solid: bool,
 }
 
 fn told(of: &CFDictionary<CFString, CFType>, key: &CFString) -> Option<CFRetained<CFType>> {
@@ -84,6 +85,7 @@ fn list(which: CGWindowListOption, about: u32) -> Vec<Seen> {
                     title: words(&one, kCGWindowName).trim().to_string(),
                     area: area(rect),
                     clear: number(&one, kCGWindowAlpha).is_some_and(|alpha| alpha < 0.05),
+                    solid: number(&one, kCGWindowAlpha).is_some_and(|alpha| alpha > 0.99),
                 })
             }
         })
@@ -105,6 +107,32 @@ fn every() -> Vec<Seen> {
     all
 }
 
+/// All that is on the desktop, from the front to the back.
+pub fn stack() -> Vec<Stacked> {
+    let screens = super::capture::displays();
+    let whole = |area: Area| {
+        screens.iter().any(|screen| area.width >= screen.area.width && area.height >= screen.area.height)
+    };
+    every()
+        .into_iter()
+        .map(|seen| Stacked {
+            of: seen.id as isize,
+            process: seen.process.cast_unsigned(),
+            // Menus and bars are clear at places.
+            solid: seen.layer == 0 && seen.solid,
+            // All the windows at once are shown by the Dock.
+            previews: seen.program == "Dock" && seen.layer > 0 && whole(seen.area),
+            frame: Frame {
+                id: seen.id as isize,
+                title: seen.title,
+                program: seen.program,
+                area: seen.area,
+                minimised: false,
+            },
+        })
+        .collect()
+}
+
 /// Where the application's own windows are.
 pub fn ours() -> Vec<Area> {
     let mut all = shown();
@@ -121,6 +149,26 @@ pub fn known(id: isize) -> Option<Seen> {
         .into_iter()
         .find(|seen| seen.id == id)
         .or_else(|| list(CGWindowListOption::OptionAll, 0).into_iter().find(|seen| seen.id == id))
+}
+
+/// The window of this number, as the agent is told of it.
+pub fn one(id: isize) -> Option<Frame> {
+    let seen = known(id)?;
+    Some(Frame {
+        id,
+        title: if seen.title.is_empty() { seen.program.clone() } else { seen.title },
+        program: seen.program,
+        area: seen.area,
+        minimised: false,
+    })
+}
+
+/// The window of the application `process` that is over its others.
+pub fn first_of(process: i32) -> Option<isize> {
+    every()
+        .into_iter()
+        .find(|seen| seen.layer == 0 && seen.process == process)
+        .map(|seen| seen.id as isize)
 }
 
 /// The one a press at `at` would reach. The Dock and the like have windows
@@ -312,6 +360,7 @@ pub fn bring(process: i32, id: Option<isize>) -> bool {
 
 pub fn handle(id: isize, handling: Handling) -> Done {
     elements::allowed()?;
+    crate::behind::brings_up();
     if id < 0 {
         return if handling == Handling::Front && process_of(id).is_some_and(|app| bring(app, None)) {
             Ok(())

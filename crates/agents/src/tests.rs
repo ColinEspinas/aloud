@@ -4,7 +4,7 @@
 
 use super::*;
 use serde_json::json;
-use std::{cell::RefCell, ffi::OsString, rc::Rc};
+use std::{cell::RefCell, ffi::OsString, rc::Rc, time::Duration};
 
 /// What Cursor's agent 2026.09.08 answered `initialize` with, run as
 /// `cursor-agent acp`.
@@ -47,6 +47,8 @@ struct FakeRunner {
     wire: Rc<RefCell<Wire>>,
     answers: Rc<RefCell<Answers>>,
     launched: RefCell<Vec<Launch>>,
+    /// What Claude is to have kept.
+    memory: Option<PathBuf>,
 }
 
 impl FakeRunner {
@@ -55,6 +57,7 @@ impl FakeRunner {
             wire: Rc::default(),
             answers: Rc::new(RefCell::new(Box::new(answers))),
             launched: RefCell::default(),
+            memory: None,
         }
     }
 
@@ -79,6 +82,10 @@ impl Runner for FakeRunner {
             hearing,
         ))
     }
+
+    fn memory(&self) -> Option<PathBuf> {
+        self.memory.clone()
+    }
 }
 
 /// Hears what the agent said until it has said all it had to.
@@ -100,6 +107,8 @@ fn setup(folder: &Path) -> Setup {
         servers: vec![json!({ "name": "screen", "command": "/apps/screen", "args": [], "env": [] })],
         options: Vec::new(),
         resumes: None,
+        bare: false,
+        before: String::new(),
     }
 }
 
@@ -985,11 +994,67 @@ fn what_the_program_says_is_not_the_agent_s_words() {
 
 /// What keeps a session out of the lists of Claude's own applications.
 const APART: &str = "/_meta/claudeCode/options/settings/remoteControlAtStartup";
+/// What keeps it from remembering what the user never asked it to.
+const NOTES: &str = "/_meta/claudeCode/options/settings/autoMemoryEnabled";
+
+#[test]
+fn claude_is_told_of_what_it_noted_before_and_adds_nothing_to_it() {
+    let all = tempfile::tempdir().expect("a folder");
+    let work = all.path().join("house");
+    std::fs::create_dir(&work).expect("made");
+    let able = json!({ "protocolVersion": 1, "agentCapabilities": {
+        "sessionCapabilities": { "resume": {}, "fork": {}, "systemPrompt": {} }
+    } });
+    let started = |kind: AgentKind, resumes: Option<&str>, bare: bool| {
+        let able = able.clone();
+        let mut runner = FakeRunner::new(move |line| {
+            if line["method"] == "initialize" { vec![answer(&line["id"], able.clone())] } else { Vec::new() }
+        });
+        runner.memory = Some(all.path().into());
+        let setup = Setup {
+            instructions: "Be brief.".into(),
+            resumes: resumes.map(|session| String::from(session).into()),
+            bare,
+            ..setup(&work)
+        };
+        let (mut session, mut heard) = Session::start(&runner, kind, Path::new("claude"), &setup).expect("started");
+        let Ok(Heard::Line(line)) = heard.try_recv() else { panic!("an answer") };
+        session.heard(&line);
+        runner.written().last().expect("a line")["params"].clone()
+    };
+    let told = |params: &Value| params["systemPrompt"]["content"][0]["text"].as_str().expect("words").to_string();
+    let rules = "/_meta/claudeCode/options/settings/permissions";
+    // There is nothing yet.
+    let params = started(AgentKind::ClaudeCode, None, false);
+    assert_eq!((told(&params).as_str(), params.pointer(rules)), ("Be brief.", None));
+    // The folder is named here as the system names it.
+    let real = work.canonicalize().expect("there").display().to_string();
+    let name: String =
+        real.trim_start_matches(r"\\?\").chars().map(|letter| if letter.is_ascii_alphanumeric() { letter } else { '-' }).collect();
+    let memory = all.path().join("projects").join(name).join("memory");
+    std::fs::create_dir_all(&memory).expect("made");
+    std::fs::write(memory.join("MEMORY.md"), "- [Door](door.md) — how it opens\n").expect("written");
+    // A new conversation, and one taken up again.
+    for resumes in [None, Some("s7")] {
+        let params = started(AgentKind::ClaudeCode, resumes, false);
+        let words = told(&params);
+        assert!(words.starts_with("Be brief.\n\n") && words.contains("how it opens") && words.contains("/remember"), "{words}");
+        assert_eq!(params.pointer(NOTES), Some(&json!(false)));
+        let rules = params.pointer(rules).expect("rules");
+        assert!(rules["deny"][0].as_str().is_some_and(|rule| rule.starts_with("Edit(//")), "{rules}");
+    }
+    // One that only writes couldn't read them.
+    let params = started(AgentKind::ClaudeCode, None, true);
+    assert_eq!((told(&params).as_str(), params.pointer(rules)), ("Be brief.", None));
+    // They are Claude's: another agent isn't told.
+    let params = started(AgentKind::Codex, None, false);
+    assert_eq!((told(&params).as_str(), params.get("_meta")), ("Be brief.", None));
+}
 
 #[test]
 fn a_conversation_is_taken_up_again() {
     let folder = tempfile::tempdir().expect("a folder");
-    let resumes = Setup { resumes: Some("s7".into()), ..setup(folder.path()) };
+    let resumes = Setup { resumes: Some(String::from("s7").into()), ..setup(folder.path()) };
     let able = json!({ "protocolVersion": 1, "agentCapabilities": {
         "sessionCapabilities": { "resume": {}, "systemPrompt": {} }
     } });
@@ -1001,6 +1066,7 @@ fn a_conversation_is_taken_up_again() {
     assert_eq!(line["params"]["sessionId"], "s7");
     assert_eq!(line["params"]["systemPrompt"]["mode"], "append");
     assert_eq!(line["params"].pointer(APART), Some(&json!(false)));
+    assert_eq!(line["params"].pointer(NOTES), Some(&json!(false)));
     assert!(acp.read(&answer(&json!(1), json!({})).to_string()).events.contains(&Event::Ready));
     let given: Value = serde_json::from_str(&acp.prompt("Go on".into())[0]).expect("JSON");
     assert_eq!(given["params"]["sessionId"], "s7");
@@ -1017,12 +1083,137 @@ fn a_conversation_is_taken_up_again() {
     assert_eq!(line["params"].get("sessionId"), None);
     assert_eq!(line["params"]["systemPrompt"]["mode"], "append");
     assert_eq!(line["params"].pointer(APART), Some(&json!(false)));
+    // Once it is there, the user is told.
+    let events = acp.read(&answer(&json!(2), json!({ "sessionId": "s8" })).to_string()).events;
+    assert_eq!(events, [Event::Forgot, Event::Ready]);
 
     // One that can't take any up isn't asked to.
     let mut acp = acp::Acp::new(AgentKind::ClaudeCode, &resumes);
     acp.open();
     let asked = acp.read(r#"{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1}}"#).replies;
     assert!(asked[0].contains("session/new"));
+    let events = acp.read(&answer(&json!(1), json!({ "sessionId": "s8" })).to_string()).events;
+    assert_eq!(events, [Event::Forgot, Event::Ready]);
+}
+
+#[test]
+fn one_that_only_writes_is_given_its_instructions_and_nothing_else() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let able = json!({ "protocolVersion": 1, "agentCapabilities": { "sessionCapabilities": { "systemPrompt": {} } } });
+    let asked = |kind, bare| {
+        let mut acp = acp::Acp::new(kind, &Setup { bare, ..setup(folder.path()) });
+        acp.open();
+        let asked = acp.read(&answer(&json!(0), able.clone()).to_string()).replies;
+        serde_json::from_str::<Value>(&asked[0]).expect("JSON")["params"].clone()
+    };
+    let bare = asked(AgentKind::ClaudeCode, true);
+    let options = &bare["_meta"]["claudeCode"]["options"];
+    assert_eq!((&options["tools"], &options["strictMcpConfig"]), (&json!([]), &json!(true)));
+    assert_eq!(options["env"]["CLAUDE_CODE_DISABLE_CLAUDE_MDS"], "1");
+    assert_eq!(bare.pointer(APART), Some(&json!(false)));
+    assert_eq!(bare["systemPrompt"]["mode"], "override");
+    // The one the user talks to keeps all it has.
+    let usual = asked(AgentKind::ClaudeCode, false);
+    let options = usual["_meta"]["claudeCode"]["options"].as_object().expect("options");
+    assert_eq!(options.keys().collect::<Vec<_>>(), ["settings"]);
+    // The others know nothing of it.
+    assert_eq!(asked(AgentKind::Codex, true).get("_meta"), None);
+}
+
+#[test]
+fn a_conversation_the_agent_doesn_t_have_is_told_to_it() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let sessions = |can: Value| json!({ "protocolVersion": 1, "agentCapabilities": { "sessionCapabilities": can } });
+    let able = json!({ "resume": {}, "systemPrompt": {} });
+    // It never had it, has it no more, or can't take one up.
+    for (resumes, can) in [(None, &able), (Some("s7"), &able), (Some("s7"), &json!({ "systemPrompt": {} }))] {
+        let setup = Setup {
+            resumes: resumes.map(|session| String::from(session).into()),
+            before: "They asked for a house.".into(),
+            ..setup(folder.path())
+        };
+        let mut acp = acp::Acp::new(AgentKind::ClaudeCode, &setup);
+        acp.open();
+        let mut asked = only(&acp.read(&answer(&json!(0), sessions(can.clone())).to_string()).replies);
+        if asked.1 == "session/resume" {
+            let refused = json!({ "jsonrpc": "2.0", "id": asked.0, "error": { "code": -32002, "message": "gone" } });
+            asked = only(&acp.read(&refused.to_string()).replies);
+        }
+        assert_eq!(asked.1, "session/new");
+        // For the user, it goes on.
+        let events = acp.read(&answer(&asked.0, json!({ "sessionId": "s8" })).to_string()).events;
+        assert_eq!(events, [Event::Ready]);
+        let given = only(&acp.prompt("With a garden".into())).2;
+        assert_eq!(given["prompt"][0]["text"], "They asked for a house.");
+        assert_eq!(given["prompt"][1]["text"], "With a garden");
+        let given = only(&acp.prompt("And a pool".into())).2;
+        assert_eq!(given["prompt"].as_array().map(Vec::len), Some(1));
+    }
+    // One that has it isn't told.
+    let setup = Setup { resumes: Some(String::from("s7").into()), before: "They asked for a house.".into(), ..setup(folder.path()) };
+    let mut acp = acp::Acp::new(AgentKind::ClaudeCode, &setup);
+    acp.open();
+    let (id, ..) = only(&acp.read(&answer(&json!(0), sessions(able)).to_string()).replies);
+    acp.read(&answer(&id, json!({})).to_string());
+    assert!(!only(&acp.prompt("With a garden".into())).2.to_string().contains("asked for a house"));
+}
+
+#[test]
+fn a_conversation_is_deleted_by_an_agent_that_can() {
+    let mut acp = long_one();
+    assert!(acp.forget("s0".into()).is_empty());
+    let mut acp = acp::Acp::new(AgentKind::ClaudeCode, &Setup::default());
+    acp.open();
+    let sessions = json!({ "close": {}, "delete": {}, "fork": {}, "resume": {} });
+    acp.read(&answer(&json!(0), json!({ "protocolVersion": 1, "agentCapabilities": { "sessionCapabilities": sessions } })).to_string());
+    acp.read(&answer(&json!(1), json!({ "sessionId": "s1" })).to_string());
+    let (id, method, asked) = only(&acp.forget("s0".into()));
+    assert_eq!((method.as_str(), asked), ("session/delete", json!({ "sessionId": "s0" })));
+    // It may have none of it: that is as good.
+    let refused = json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32002, "message": "Session not found: s0" } });
+    assert_eq!(acp.read(&refused.to_string()), Reading::default());
+    // Never the one going on.
+    assert!(acp.forget("s1".into()).is_empty());
+    assert_eq!(acp.sessions(), ["s1"]);
+    // A copy that comes to nothing leaves nothing.
+    said_of(&mut acp, "s1", json!({ "sessionUpdate": "available_commands_update", "availableCommands": [{ "name": "compact", "description": "" }] }));
+    remembers(&mut acp, "s1", 200_000);
+    let (id, ..) = only(&acp.tidy(false).1);
+    let (id, ..) = only(&acp.read(&answer(&id, json!({ "sessionId": "s2" })).to_string()).replies);
+    assert_eq!(acp.sessions(), ["s1", "s2"]);
+    let (_, method, asked) = only(&acp.read(&answer(&id, json!({ "stopReason": "end_turn" })).to_string()).replies);
+    assert_eq!((method.as_str(), asked), ("session/delete", json!({ "sessionId": "s2" })));
+}
+
+/// As Claude's adapter 0.119.2 tells it, a few seconds after the first message.
+#[test]
+fn the_title_the_agent_gives_is_told() {
+    let mut acp = long_one();
+    let titled = |title: Value| json!({ "sessionUpdate": "session_info_update", "title": title, "updatedAt": "2026-12-23T10:00:00Z" });
+    assert_eq!(said_of(&mut acp, "s1", titled(json!("Une maison pour août"))).events, [Event::Titled("Une maison pour août".into())]);
+    assert_eq!(said_of(&mut acp, "s1", titled(Value::Null)).events, []);
+    // That of a copy is of nobody's.
+    assert_eq!(said_of(&mut acp, "s2", titled(json!("Another"))).events, []);
+}
+
+/// As Claude's adapter 0.119.2 answers once Claude's own program died.
+#[test]
+fn a_conversation_the_agent_lost_is_told_from_an_answer_that_failed() {
+    let mut acp = long_one();
+    let refused = |acp: &mut acp::Acp, code: i64, why: &str| {
+        let (id, ..) = only(&acp.prompt("Hello".into()));
+        let error = json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": why } });
+        acp.read(&error.to_string()).events
+    };
+    for (code, why) in [
+        (-32603, "The Claude Agent process exited unexpectedly. Please start a new session."),
+        (-32603, "The Claude Agent session has ended. Please start a new session."),
+        (-32002, "Session not found: s1"),
+    ] {
+        assert_eq!(refused(&mut acp, code, why), [Event::Lost], "{why}");
+    }
+    let failed = refused(&mut acp, -32603, "Internal error");
+    assert!(matches!(failed[..], [Event::Said(Said::Ended { failed: true, .. })]), "{failed:?}");
 }
 
 /// A long conversation with Claude's adapter 0.119.2, as it answers a copy
@@ -1072,9 +1263,9 @@ fn only(lines: &[String]) -> (Value, String, Value) {
 #[test]
 fn a_long_conversation_goes_on_in_a_copy_made_shorter_meanwhile() {
     let mut acp = long_one();
-    remembers(&mut acp, "s1", 179_000);
+    remembers(&mut acp, "s1", 99_000);
     assert_eq!(acp.tidy(false), (false, vec![]));
-    remembers(&mut acp, "s1", 181_000);
+    remembers(&mut acp, "s1", 101_000);
     // Not while the user is about to ask something, or the agent answers.
     assert_eq!(acp.tidy(true), (false, vec![]));
     let (first, ..) = only(&acp.prompt("Hello".into()));
@@ -1117,7 +1308,7 @@ fn a_long_conversation_goes_on_in_a_copy_made_shorter_meanwhile() {
     assert_eq!(asked["sessionId"], json!("s1"));
     assert_eq!(writes(&mut acp, "s1", "It's noon.").events.len(), 1);
     assert_eq!(writes(&mut acp, "s2", "Compacted."), Reading::default());
-    remembers(&mut acp, "s1", 184_000);
+    remembers(&mut acp, "s1", 104_000);
     remembers(&mut acp, "s2", 9_000);
     said_of(&mut acp, "s2", compacts("completed"));
     assert_eq!(acp.read(&answer(&shortens, json!({ "stopReason": "end_turn" })).to_string()), Reading::default());
@@ -1182,6 +1373,78 @@ fn a_copy_that_comes_to_nothing_changes_nothing() {
     assert_eq!(only(&reading.replies).2, json!({ "sessionId": "s2" }));
 }
 
+/// Gives `acp`, that remembers `used` tokens, a message, and its answer.
+fn asks(acp: &mut acp::Acp, said: &str, used: u64) {
+    let session = acp.past().map_or("s1".into(), |past| past.session);
+    let (id, ..) = only(&acp.prompt(said.into()));
+    remembers(acp, &session, used);
+    writes(acp, &session, "All right.");
+    acp.read(&answer(&id, json!({ "stopReason": "end_turn" })).to_string());
+}
+
+fn minutes(count: u64) -> Duration {
+    Duration::from_secs(60 * count)
+}
+
+#[test]
+fn one_the_user_left_is_made_shorter_before_it_must_be_read_again() {
+    let mut acp = long_one();
+    asks(&mut acp, "Hello", 35_000);
+    // Its instructions are most of it: there is nothing to make shorter.
+    assert!(!acp.awaits());
+    asks(&mut acp, "Read my mail", 60_000);
+    assert!(acp.awaits());
+    let left = SystemTime::now();
+    assert_eq!(acp.tidy(false), (false, vec![]));
+    assert_eq!(acp.tidy_at(false, left + minutes(49)), (false, vec![]));
+    // They came back just then: it is for the next pause.
+    assert_eq!(acp.tidy_at(true, left + minutes(51)), (false, vec![]));
+    let (_, method, asked) = only(&acp.tidy_at(false, left + minutes(51)).1);
+    assert_eq!((method.as_str(), &asked["sessionId"]), ("session/fork", &json!("s1")));
+    assert!(!acp.awaits());
+}
+
+#[test]
+fn one_taken_up_again_is_known_to_be_long() {
+    let mut acp = long_one();
+    assert_eq!(acp.past(), None);
+    asks(&mut acp, "Hello", 35_000);
+    asks(&mut acp, "Read my mail", 90_000);
+    let kept = serde_json::to_string(&acp.past().expect("a conversation")).expect("written");
+    // Nothing that was said is written with it.
+    assert!(!kept.contains("mail") && !kept.contains("All right"), "{kept}");
+    // Started again by another program, which says nothing of its size.
+    let taken_up = |past: Past, behaves: &str| {
+        let mut acp = acp::Acp::new(
+            AgentKind::ClaudeCode,
+            &Setup { instructions: behaves.into(), resumes: Some(past), ..Setup::default() },
+        );
+        acp.open();
+        let sessions = json!({ "close": {}, "fork": {}, "resume": {}, "systemPrompt": {} });
+        acp.read(&answer(&json!(0), json!({ "protocolVersion": 1, "agentCapabilities": { "sessionCapabilities": sessions } })).to_string());
+        acp.read(&answer(&json!(1), json!({ "configOptions": [effort("low")] })).to_string());
+        said_of(&mut acp, "s1", json!({ "sessionUpdate": "available_commands_update", "availableCommands": [{ "name": "compact", "description": "" }] }));
+        acp
+    };
+    let past: Past = serde_json::from_str(&kept).expect("read");
+    let mut again = taken_up(past.clone(), "Your words are spoken aloud.");
+    // The user was gone for a moment, then for the night.
+    assert_eq!(again.tidy(false), (false, vec![]));
+    let (_, method, _) = only(&again.tidy_at(false, SystemTime::now() + minutes(480)).1);
+    assert_eq!(method, "session/fork");
+    // It is told how to behave only if that changed: it keeps what it was
+    // started with.
+    let first = |acp: &mut acp::Acp| only(&acp.prompt("Go on".into())).2["prompt"][0]["text"].clone();
+    assert_eq!(first(&mut taken_up(past.clone(), "Your words are spoken aloud.")), "Go on");
+    let mut changed = taken_up(past, "Your words are read.");
+    let told = first(&mut changed);
+    assert!(told.as_str().is_some_and(|told| told.ends_with("before:\nYour words are read.")), "{told}");
+    // And again each time: what it was started with stays.
+    writes(&mut changed, "s1", "All right.");
+    let past = changed.past().expect("a conversation");
+    assert!(first(&mut taken_up(past, "Your words are read.")).as_str().is_some_and(|told| told != "Go on"));
+}
+
 #[test]
 fn an_agent_that_can_t_copy_is_let_be() {
     let mut acp = acp::Acp::new(AgentKind::Gemini, &Setup::default());
@@ -1190,4 +1453,44 @@ fn an_agent_that_can_t_copy_is_let_be() {
     acp.read(&answer(&json!(1), json!({ "sessionId": "s1" })).to_string());
     remembers(&mut acp, "s1", 900_000);
     assert_eq!(acp.tidy(false), (false, vec![]));
+}
+
+#[test]
+fn a_question_that_crosses_a_stop_is_answered() {
+    let mut acp = long_one();
+    let asks = |acp: &mut acp::Acp, id: u64| {
+        acp.read(&json!({ "jsonrpc": "2.0", "id": id, "method": "session/request_permission", "params": {
+            "sessionId": "s1",
+            "toolCall": { "toolCallId": "c1", "title": "Write", "rawInput": {} },
+            "options": [{ "optionId": "once", "name": "Allow", "kind": "allow_once" }],
+        } }).to_string())
+    };
+    acp.prompt("Write it.".into());
+    acp.interrupt();
+    let reading = asks(&mut acp, 7);
+    assert_eq!(reading.events, []);
+    let line: Value = serde_json::from_str(&reading.replies[0]).expect("JSON");
+    assert_eq!((&line["id"], &line["result"]["outcome"]["outcome"]), (&json!(7), &json!("cancelled")));
+    // The next turn's are the user's to answer.
+    acp.prompt("Write it after all.".into());
+    assert!(matches!(asks(&mut acp, 8).events[..], [Event::Asked(..)]));
+}
+
+/// As Claude's adapter 0.119.2 answers a message then.
+#[test]
+fn a_limit_that_is_reached_is_told_as_one() {
+    let mut acp = long_one();
+    let mut why = |code: i64, message: &str| {
+        let (id, ..) = only(&acp.prompt("Hello".into()));
+        let error = json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } });
+        match acp.read(&error.to_string()).events.as_slice() {
+            [Event::Said(Said::Ended { failed: true, text, .. })] => text.clone(),
+            events => panic!("{events:?}"),
+        }
+    };
+    let hit = "You've hit your session limit · resets 3pm";
+    assert_eq!(why(-32003, hit), format!("Claude reached your usage limit: {hit}"));
+    assert_eq!(why(-32603, &format!("Internal error: {hit}")), format!("Claude reached your usage limit: {hit}"));
+    assert_eq!(why(-32003, "Quota exceeded"), "Claude reached your usage limit.");
+    assert_eq!(why(-32603, "Internal error: fetch failed"), "Claude couldn't answer: fetch failed");
 }

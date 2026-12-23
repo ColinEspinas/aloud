@@ -41,12 +41,15 @@ const FRAME: u64 = 8;
 /// What goes on from some instant on, in milliseconds.
 #[derive(Clone)]
 pub struct Step {
-    from: u64,
-    shown: Shown,
+    pub from: u64,
+    pub shown: Shown,
     pub over: bool,
-    writing: Option<&'static str>,
-    hidden: bool,
-    writes: Option<bool>,
+    /// What is in the field of the one card, which is open then, and what is
+    /// looked at there.
+    pub writing: Option<&'static str>,
+    pub opened: Option<u64>,
+    pub hidden: bool,
+    pub writes: Option<bool>,
     /// In the user's hand.
     pub held: bool,
 }
@@ -57,6 +60,7 @@ pub fn step(from: u64, shown: Shown) -> Step {
         shown,
         over: false,
         writing: None,
+        opened: None,
         hidden: false,
         writes: None,
         held: false,
@@ -67,9 +71,26 @@ pub struct Scene {
     pub name: &'static str,
     writes: bool,
     pub place: Place,
+    /// How large the screen draws, when it isn't as this one does.
+    pub scale: Option<f32>,
     steps: Vec<Step>,
     /// When it is looked at.
     looks: Vec<u64>,
+    /// From when to when it is looked at sixty times a second instead.
+    video: Option<(u64, u64)>,
+}
+
+impl Scene {
+    /// When it is worked out, and whether it is looked at then.
+    fn instants(&self) -> Vec<(Duration, bool)> {
+        if let Some((from, to)) = self.video {
+            let frame = |at: u64| Duration::from_nanos(at * 1_000_000_000 / 60);
+            return (0..to * 60 / 1000).map(|at| (frame(at), frame(at) >= Duration::from_millis(from))).collect();
+        }
+        let last = self.looks.iter().max().copied().unwrap_or(0);
+        let looks = |time: u64| self.looks.iter().any(|look| look / FRAME == time / FRAME);
+        (0..=last).step_by(FRAME as usize).map(|time| (Duration::from_millis(time), looks(time))).collect()
+    }
 }
 
 pub fn scene(name: &'static str, steps: Vec<Step>, looks: Vec<u64>) -> Scene {
@@ -77,20 +98,51 @@ pub fn scene(name: &'static str, steps: Vec<Step>, looks: Vec<u64>) -> Scene {
         name,
         writes: false,
         place: Place::Top,
+        scale: None,
         steps,
         looks,
+        video: None,
     }
+}
+
+/// The same for a video, that begins and ends there.
+pub fn video(name: &'static str, steps: Vec<Step>, from: u64, to: u64) -> Scene {
+    Scene { video: Some((from, to)), ..scene(name, steps, Vec::new()) }
 }
 
 /// What is looked at of the window: from its left, its top, how wide, how
 /// high.
 pub type Part = (f32, f32, f32, f32);
 
+/// What could be a screen.
+fn desk(mode: Mode) -> [u8; 3] {
+    match mode {
+        Mode::Light => [240, 241, 243],
+        Mode::Dark => [24, 25, 27],
+    }
+}
+
+/// What is seen of a window there.
+pub fn on_desk(picture: &mut RgbaImage, mode: Mode) {
+    let desk = desk(mode);
+    for pixel in picture.pixels_mut() {
+        *pixel = laid(*pixel, desk);
+    }
+}
+
+fn laid(Rgba([red, green, blue, alpha]): Rgba<u8>, desk: [u8; 3]) -> Rgba<u8> {
+    let under = 255 - u32::from(alpha);
+    // What a transparent window hands out has its share taken.
+    let on = |color: u8, desk: u8| (u32::from(color) + u32::from(desk) * under / 255).min(255) as u8;
+    Rgba([on(red, desk[0]), on(green, desk[1]), on(blue, desk[2]), 255])
+}
+
 /// Pictures side by side, on what could be a screen.
 pub fn sheet(pictures: &[RgbaImage], columns: usize, mode: Mode) -> RgbaImage {
-    let (desk, page) = match mode {
-        Mode::Light => ([240, 241, 243], [251, 251, 252]),
-        Mode::Dark => ([24, 25, 27], [12, 12, 14]),
+    let desk = desk(mode);
+    let page = match mode {
+        Mode::Light => [251, 251, 252],
+        Mode::Dark => [12, 12, 14],
     };
     const APART: u32 = 10;
     let mut rows = Vec::new();
@@ -111,19 +163,8 @@ pub fn sheet(pictures: &[RgbaImage], columns: usize, mode: Mode) -> RgbaImage {
                 .iter()
                 .map(|row| row + APART)
                 .sum::<u32>();
-        for (x, y, Rgba([red, green, blue, alpha])) in picture.enumerate_pixels() {
-            let under = 255 - u32::from(*alpha);
-            // What a transparent window hands out has its share taken.
-            let on = |color: u8, desk: u8| {
-                (u32::from(color) + u32::from(desk) * under / 255).min(255) as u8
-            };
-            let color = [
-                on(*red, desk[0]),
-                on(*green, desk[1]),
-                on(*blue, desk[2]),
-                255,
-            ];
-            all.put_pixel(left + x, top + y, Rgba(color));
+        for (x, y, pixel) in picture.enumerate_pixels() {
+            all.put_pixel(left + x, top + y, laid(*pixel, desk));
         }
     }
     all
@@ -139,7 +180,7 @@ fn over(under: &mut RgbaImage, picture: &RgbaImage) {
 }
 
 /// The screen that is seen.
-fn whole(scale: f32) -> Screen {
+pub fn whole(scale: f32) -> Screen {
     let long = |points: f32| (points * scale) as i32;
     let whole = Area {
         x: 0,
@@ -164,6 +205,25 @@ pub async fn play(
     part: Part,
     cx: &mut AsyncApp,
 ) -> anyhow::Result<Vec<RgbaImage>> {
+    let mut pictures = Vec::new();
+    let keeps = |picture| {
+        pictures.push(picture);
+        Ok(())
+    };
+    plays(scene, language, mode, part, keeps, cx).await?;
+    Ok(pictures)
+}
+
+/// The same, each picture handed out as it comes: a video has too many to hold
+/// them all.
+pub async fn plays(
+    scene: &Scene,
+    language: Language,
+    mode: Mode,
+    part: Part,
+    mut each: impl FnMut(RgbaImage) -> anyhow::Result<()>,
+    cx: &mut AsyncApp,
+) -> anyhow::Result<()> {
     let mut settings = Settings {
         theme: super::theme(mode),
         writes: scene.writes,
@@ -200,24 +260,19 @@ pub async fn play(
             (Native::of(window), window.scale_factor())
         })?;
         if let Some(native) = native {
-            let long = |points: f32| (points * scale) as i32;
-            native.place(Area {
-                x: 0,
-                y: 0,
-                width: long(WIDE),
-                height: long(HIGH),
-            });
+            #[cfg(windows)]
+            let scale = scene.scale.inspect(|scale| native.is_drawn_for(*scale, whole(*scale).whole)).unwrap_or(scale);
+            native.place(whole(scale).whole);
         }
     }
     cx.background_executor().timer(SETTLE / 10).await;
     let (mut took, mut longest) = (Duration::ZERO, Duration::ZERO);
-    let mut pictures = Vec::new();
     let mut steps = scene.steps.iter().peekable();
     let mut is: Option<&Step> = None;
-    let last = scene.looks.iter().max().copied().unwrap_or(0);
-    for time in (0..=last).step_by(FRAME as usize) {
-        let now = start + Duration::from_millis(time);
-        while let Some(next) = steps.next_if(|step| step.from <= time) {
+    let instants = scene.instants();
+    for (time, looks) in &instants {
+        let now = start + *time;
+        while let Some(next) = steps.next_if(|step| Duration::from_millis(step.from) <= *time) {
             is = Some(next);
             home.update(cx, |home, _| {
                 home.shown = next.shown.clone();
@@ -229,7 +284,7 @@ pub async fn play(
         let (over_it, writing) = (step.over, step.writing);
         bar.update(cx, |pill, window, cx| {
             let screen = whole(window.scale_factor());
-            pill.stands(now, over_it, writing, screen, cx);
+            pill.stands(now, over_it, writing, step.opened, screen, cx);
             pill.lifts(step.held, now);
             window.refresh();
         })?;
@@ -242,7 +297,6 @@ pub async fn play(
             sheet.lives(&told, now, window, cx);
             window.refresh();
         })?;
-        let looks = scene.looks.iter().any(|look| look / FRAME == time / FRAME);
         let mut drawn = Vec::new();
         for window in [sheet.into(), bar.into()] {
             let window: gpui::AnyWindowHandle = window;
@@ -262,23 +316,23 @@ pub async fn play(
             let long = |points: f32| (points * *scale) as u32;
             let (x, y, wide, high) = part;
             let part = image::imageops::crop_imm(sheet, long(x), long(y), long(wide), long(high));
-            pictures.push(part.to_image());
+            each(part.to_image())?;
         }
     }
     log::info!(
         "{}: {:.2} ms for both windows, {:.1} ms at most for one",
         scene.name,
-        took.as_secs_f32() * 1000. / (last / FRAME + 1) as f32,
+        took.as_secs_f32() * 1000. / instants.len() as f32,
         longest.as_secs_f32() * 1000.,
     );
     bar.update(cx, |_, window, _| window.remove_window())?;
     sheet.update(cx, |_, window, _| window.remove_window())?;
-    Ok(pictures)
+    Ok(())
 }
 
 /// Checks that what is drawn is pressed where it is seen: the bar draws by
 /// itself what it holds.
-async fn presses(cx: &mut AsyncApp) -> anyhow::Result<()> {
+async fn presses(folder: &Path, cx: &mut AsyncApp) -> anyhow::Result<()> {
     let mut told = Tells::is(Status::Listening);
     told.view.lines = vec![Line::new(By::Notice, "No network.")];
     let home = cx.new(|_| Home::still(Settings::default(), Tells::is(Status::Listening)));
@@ -302,7 +356,7 @@ async fn presses(cx: &mut AsyncApp) -> anyhow::Result<()> {
     let draws = |over: bool, writing: Option<&'static str>, cx: &mut AsyncApp| {
         bar.update(cx, |pill, window, cx| {
             if writing.is_none() || pill.state(cx).2.is_empty() {
-                pill.stands(Instant::now(), over, writing, screen, cx);
+                pill.stands(Instant::now(), over, writing, None, screen, cx);
             }
             window.refresh();
         })?;
@@ -346,24 +400,49 @@ async fn presses(cx: &mut AsyncApp) -> anyhow::Result<()> {
             })?;
             held |= bar.update(cx, |pill, _, cx| pill.state(cx).0)?;
         }
+        bar.update(cx, |pill, _, cx| pill.lets_go(cx))?;
         Ok(held)
     };
-    let held = press(497., 42., cx)?;
-    anyhow::ensure!(!held, "a button pressed takes the bar with it");
-    let writes = cx.read_entity(&home, |home, _| home.settings.writes);
-    anyhow::ensure!(writes, "the switch isn't where it is seen");
-    for _ in 0..200 {
-        draws(true, None, cx)?;
+    // The ball, alone, opens the one card, and closes it.
+    let opens = |cx: &mut AsyncApp| bar.update(cx, |pill, _, cx| pill.state(cx).1);
+    let held = press(520., 42., cx)?;
+    anyhow::ensure!(held && opens(cx)?, "the ball doesn't open the card");
+    for _ in 0..60 {
+        draws(false, Some(""), cx)?;
         cx.background_executor()
             .timer(Duration::from_millis(16))
             .await;
     }
-    let held = press(596., 42., cx)?;
+    // At its foot: how it answers, and the way out of sight. The card is 372
+    // wide, and has the field and its foot.
+    let left = 520. - 372. / 2.;
+    let held = press(left + 4. + 4. + 28. + 2. + 14., 24. + 36. + 4. + 1. + 4. + 14., cx)?;
+    anyhow::ensure!(!held, "a button pressed takes the bar with it");
+    let writes = cx.read_entity(&home, |home, _| home.settings.writes);
+    anyhow::ensure!(writes, "how it answers isn't chosen where that is seen");
+    anyhow::ensure!(opens(cx)?, "the card closes on it");
+    press(left + 18., 42., cx)?;
+    anyhow::ensure!(!opens(cx)?, "the ball doesn't close the card");
+    for _ in 0..60 {
+        draws(false, None, cx)?;
+        cx.background_executor()
+            .timer(Duration::from_millis(16))
+            .await;
+    }
+    press(520., 42., cx)?;
+    for _ in 0..60 {
+        draws(false, Some(""), cx)?;
+        cx.background_executor()
+            .timer(Duration::from_millis(16))
+            .await;
+    }
+    let held = press(left + 4. + 4. + 60. + 14., 24. + 36. + 4. + 1. + 4. + 14., cx)?;
     anyhow::ensure!(!held, "hiding it holds it");
-    let hidden = cx.read_entity(&home, |home, _| home.hidden);
+    // It has no key here: how it comes back is told before it goes.
+    let hidden = cx.read_entity(&home, |home, _| home.hidden || !home.news.is_empty());
     anyhow::ensure!(hidden, "the button that hides it isn't where it is seen");
     home.update(cx, |home, cx| {
-        home.hidden = false;
+        home.come_back(cx);
         home.shown = told;
         cx.notify();
     });
@@ -403,8 +482,9 @@ async fn presses(cx: &mut AsyncApp) -> anyhow::Result<()> {
     );
     let held = press(420., 42., cx)?;
     anyhow::ensure!(!held, "the text is held, and not the bar");
-    let held = press(520. - 178. + 18., 42., cx)?;
-    anyhow::ensure!(held, "the bar can't be held");
+    // At the foot of the card, between its buttons.
+    let held = press(540., 24. + 36. + 4. + 1. + 4. + 14., cx)?;
+    anyhow::ensure!(held && opens(cx)?, "the bar can't be held");
     types("enter", cx)?;
     let (_, card, written) = bar.update(cx, |pill, _, cx| pill.state(cx))?;
     anyhow::ensure!(!card && written.is_empty(), "what is written isn't sent");
@@ -412,6 +492,28 @@ async fn presses(cx: &mut AsyncApp) -> anyhow::Result<()> {
     types("escape", cx)?;
     let card = bar.update(cx, |pill, _, cx| pill.state(cx).1)?;
     anyhow::ensure!(!card, "the field doesn't close");
+    // Called, it is used with the keys: Enter opens the card, and Tab goes
+    // around what is in it, from the field to the way to the window.
+    bar.update(cx, |pill, _, cx| pill.takes_keys(cx))?;
+    any.update(cx, |_, window, cx| window.blur(cx))?;
+    draws(false, None, cx)?;
+    types("enter", cx)?;
+    let card = bar.update(cx, |pill, _, cx| pill.state(cx).1)?;
+    anyhow::ensure!(card, "Enter doesn't open the card");
+    for _ in 0..60 {
+        draws(false, Some(""), cx)?;
+        cx.background_executor().timer(Duration::from_millis(16)).await;
+    }
+    let mut reached = Vec::new();
+    for at in 0..7 {
+        types(if at < 6 { "tab" } else { "down" }, cx)?;
+        draws(false, Some(""), cx)?;
+        reached.push(any.update(cx, |_, window, cx| window.focused(cx))?);
+        let picture = any.update(cx, |_, window, _| window.render_to_image())??;
+        picture.save(folder.join(format!("keys-{at}.png")))?;
+    }
+    let each = (0..6).all(|at| reached[at].is_some() && !reached[..at].contains(&reached[at]));
+    anyhow::ensure!(each && reached[6] == reached[0], "the keys don't go around what is in the card");
     bar.update(cx, |_, window, _| window.remove_window())?;
     Ok(())
 }
@@ -424,7 +526,7 @@ impl Tells {
         self.0.pick(english, french)
     }
 
-    fn is(status: Status) -> Shown {
+    pub fn is(status: Status) -> Shown {
         Shown {
             view: View {
                 status,
@@ -781,7 +883,7 @@ impl Tells {
 }
 
 pub async fn all(folder: &Path, cx: &mut AsyncApp) -> anyhow::Result<()> {
-    presses(cx).await?;
+    presses(folder, cx).await?;
     for (name, language, mode) in [
         ("states-en-light.png", Language::English, Mode::Light),
         ("states-en-dark.png", Language::English, Mode::Dark),

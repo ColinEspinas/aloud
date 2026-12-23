@@ -9,22 +9,29 @@
 //! the window, and looks for the tools it runs there, and gives that
 //! `PATH` to them. A shell that fails or takes too long leaves the
 //! application's own `PATH` with the folders tools are most often installed
-//! in. On Windows, programs get the user's `PATH` whatever starts them:
-//! the application's own is the one.
+//! in. On Windows, programs get the user's `PATH` whatever starts them, as it
+//! was then: what was installed since the application started is in the
+//! registry's, which is read each time.
 
 use std::{
-    borrow::Cow,
     ffi::{OsStr, OsString},
-    sync::OnceLock,
+    path::PathBuf,
+    sync::{Mutex, PoisonError, RwLock},
 };
 
 /// The `PATH` of the user's shell, once read.
-static PATH: OnceLock<OsString> = OnceLock::new();
+static PATH: RwLock<Option<OsString>> = RwLock::new(None);
+/// Held while the shell is asked for it: once is enough.
+static READING: Mutex<()> = Mutex::new(());
+
+fn known() -> Option<OsString> {
+    PATH.read().unwrap_or_else(PoisonError::into_inner).clone()
+}
 
 /// Starts reading the shell's `PATH` on a thread of its own, for it to be
 /// read when a tool is first looked for.
 pub fn start_reading() {
-    if cfg!(windows) || PATH.get().is_some() {
+    if cfg!(windows) || known().is_some() {
         return;
     }
     let started = std::thread::Builder::new()
@@ -40,32 +47,86 @@ pub fn start_reading() {
 /// The `PATH` tools are looked for on and run with. Waits for the shell's
 /// answer, a few seconds at most: not to be called from the window's
 /// thread.
-pub fn path() -> &'static OsStr {
-    PATH.get_or_init(read)
+pub fn path() -> OsString {
+    if cfg!(windows) {
+        return read();
+    }
+    let _reading = READING.lock().unwrap_or_else(PoisonError::into_inner);
+    known().unwrap_or_else(|| {
+        let path = read();
+        *PATH.write().unwrap_or_else(PoisonError::into_inner) = Some(path.clone());
+        path
+    })
+}
+
+/// The same, with what was installed since it was read.
+pub fn path_again() -> OsString {
+    let path = read();
+    if !cfg!(windows) {
+        *PATH.write().unwrap_or_else(PoisonError::into_inner) = Some(path.clone());
+    }
+    path
 }
 
 /// The `PATH` as it is known now, without waiting for the shell: its
 /// answer once it came, the application's own `PATH` with the usual folders
 /// before.
-pub fn path_now() -> Cow<'static, OsStr> {
-    match PATH.get() {
-        Some(path) => Cow::Borrowed(path),
-        None => Cow::Owned(fallback()),
-    }
+pub fn path_now() -> OsString {
+    known().unwrap_or_else(fallback)
 }
 
 /// Gives `path` to `command`, for the programs it starts to be found as
 /// the user's shell finds them: `node`, for a tool that is a script run by
-/// it. On Windows the command keeps the application's own.
+/// it.
 pub fn give(command: &mut std::process::Command, path: &OsStr) {
-    if !cfg!(windows) {
-        command.env("PATH", path);
-    }
+    command.env("PATH", path);
 }
 
 #[cfg(windows)]
 fn read() -> OsString {
-    std::env::var_os("PATH").unwrap_or_default()
+    use windows_registry::{CURRENT_USER, LOCAL_MACHINE};
+    let everyone = LOCAL_MACHINE.open(r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment");
+    let kept = [everyone, CURRENT_USER.open("Environment")]
+        .into_iter()
+        // A user may have none of their own.
+        .filter_map(|key| key.ok()?.get_string("Path").ok())
+        .map(|path| expanded(&path, |name| std::env::var(name).ok()))
+        .collect::<Vec<_>>();
+    let own = std::env::var_os("PATH").unwrap_or_default();
+    // Where npm is looked for too: what it installs is run by the `node` there.
+    let node = std::env::var_os("ProgramFiles").map(|files| PathBuf::from(files).join("nodejs"));
+    each_once(
+        std::iter::once(own.as_os_str())
+            .chain(kept.iter().map(OsStr::new))
+            .flat_map(std::env::split_paths)
+            .chain(node.filter(|node| node.is_dir())),
+    )
+}
+
+/// `path` as it is kept in the registry, with each `%NAME%` what `value` says.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn expanded(path: &str, value: impl Fn(&str) -> Option<String>) -> String {
+    let mut parts = path.split('%');
+    let mut whole = parts.next().unwrap_or_default().to_string();
+    let mut open = true;
+    let mut parts = parts.peekable();
+    while let Some(part) = parts.next() {
+        // The last one has no end.
+        match value(part).filter(|_| open && parts.peek().is_some()) {
+            Some(value) => {
+                whole.push_str(&value);
+                open = false;
+            }
+            None => {
+                if open {
+                    whole.push('%');
+                }
+                whole.push_str(part);
+                open = true;
+            }
+        }
+    }
+    whole
 }
 
 #[cfg(windows)]
@@ -110,19 +171,23 @@ const USUAL_FOLDERS: [&str; 6] = [
 /// the usual folders, each once and in that order.
 #[cfg_attr(windows, allow(dead_code))]
 fn merged(shell: Option<&OsStr>, own: Option<&OsStr>, home: Option<&std::path::Path>) -> OsString {
-    use std::path::PathBuf;
     let usual = USUAL_FOLDERS
         .iter()
         .filter_map(|folder| match folder.strip_prefix("~/") {
             Some(under) => home.map(|home| home.join(under)),
             None => Some(PathBuf::from(folder)),
         });
-    let mut folders: Vec<PathBuf> = Vec::new();
     let given = [shell, own]
         .into_iter()
         .flatten()
         .flat_map(std::env::split_paths);
-    for folder in given.chain(usual) {
+    each_once(given.chain(usual))
+}
+
+/// The `PATH` made of `all` the folders, each once and in that order.
+fn each_once(all: impl Iterator<Item = PathBuf>) -> OsString {
+    let mut folders: Vec<PathBuf> = Vec::new();
+    for folder in all {
         // An empty folder in a PATH means the current one: not where a
         // tool is to be found from an application. One with the separator in
         // its name, under an odd home, cannot be in a PATH at all.
@@ -231,7 +296,7 @@ fn between_markers<'a>(printed: &'a str, before: &str, after: &str) -> Option<&'
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
 
     #[test]
     fn the_path_is_what_is_between_the_markers() {
@@ -308,9 +373,39 @@ mod tests {
         assert_eq!(folders(&path), expected);
     }
 
+    #[test]
+    fn what_the_registry_names_is_put_in_its_place() {
+        let value = |name: &str| (name == "ProgramFiles").then(|| r"C:\Program Files".to_string());
+        let is = |path: &str, expected: &str| assert_eq!(expanded(path, value), expected);
+        is(r"%ProgramFiles%\nodejs\;C:\Windows", r"C:\Program Files\nodejs\;C:\Windows");
+        is(r"D:\a;%ProgramFiles%\b;%ProgramFiles%\c", r"D:\a;C:\Program Files\b;C:\Program Files\c");
+        // What names nothing stays as it is.
+        is(r"%GONE%\a;%ProgramFiles%\b", r"%GONE%\a;C:\Program Files\b");
+        is(r"C:\100%;%ProgramFiles%", r"C:\100%;C:\Program Files");
+        is("", "");
+    }
+
     #[cfg(windows)]
     #[test]
-    fn on_windows_the_browsers_own_path_is_the_one() {
-        assert_eq!(path(), std::env::var_os("PATH").unwrap_or_default());
+    fn on_windows_what_was_installed_since_is_found_after_the_applications_own() {
+        let path = folders(&path());
+        let own = folders(&each_once(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())));
+        assert_eq!(path[..own.len()], own);
+        // Every Windows has this one there, which is written with a name.
+        let system = std::env::var("SystemRoot").expect("a system");
+        let there = |folder: &PathBuf| folder.to_string_lossy().eq_ignore_ascii_case(&format!(r"{system}\system32"));
+        assert!(path.iter().any(there), "{path:?}");
+        assert_eq!(path_now(), super::path());
+    }
+
+    /// Node.js installed while the application runs: a program started then
+    /// finds it, whatever the `PATH` it was started with.
+    #[cfg(windows)]
+    #[test]
+    fn a_program_is_given_the_path_it_is_looked_for_on() {
+        let mut command = std::process::Command::new("cmd");
+        give(&mut command, OsStr::new(r"C:\nodejs"));
+        let given = command.get_envs().find(|(name, _)| *name == "PATH");
+        assert_eq!(given, Some((OsStr::new("PATH"), Some(OsStr::new(r"C:\nodejs")))));
     }
 }

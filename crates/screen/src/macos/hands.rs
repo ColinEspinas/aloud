@@ -3,8 +3,11 @@
 //! Only when, never what: the keys are looked at for Escape, and nothing of
 //! them is kept.
 
-use super::{place, point};
-use crate::machine::{Hands, Point};
+use super::{frames, is_ours, place, point};
+use crate::{
+    is_watched, key,
+    machine::{Hands, Point},
+};
 use objc2_core_foundation::{
     CFMachPort, CFRunLoop, kCFRunLoopCommonModes, kCFRunLoopDefaultMode,
 };
@@ -40,6 +43,8 @@ static STOPPED: AtomicBool = AtomicBool::new(false);
 /// macOS stopped telling: it does when it was kept waiting.
 static SILENCED: AtomicBool = AtomicBool::new(false);
 static AT: Mutex<Option<Point>> = Mutex::new(None);
+/// How often a button of the pointer was pressed, and where the last time.
+static CLICKED: Mutex<(u64, Point)> = Mutex::new((0, Point { x: 0, y: 0 }));
 /// Which watch is on: a thread that isn't of this one ends.
 static WATCH: AtomicU64 = AtomicU64::new(0);
 static WATCHING: Mutex<bool> = Mutex::new(false);
@@ -64,6 +69,16 @@ fn escaped() {
         ESCAPED.store(0, Ordering::Relaxed);
         STOPPED.store(true, Ordering::Relaxed);
     }
+}
+
+/// Whether `told` is for one of the application's own windows. macOS says which
+/// takes it: some of them let the presses through.
+fn is_on_ours(told: Option<&CGEvent>) -> bool {
+    let window = CGEvent::integer_value_field(
+        told,
+        CGEventField::MouseEventWindowUnderMousePointerThatCanHandleThisEvent,
+    );
+    window != 0 && frames::known(window as isize).is_some_and(|seen| is_ours(seen.process))
 }
 
 unsafe extern "C-unwind" fn each(
@@ -101,7 +116,7 @@ unsafe extern "C-unwind" fn each(
                 let key = CGEvent::integer_value_field(told, CGEventField::KeyboardEventKeycode);
                 if key == ESCAPE {
                     escaped();
-                } else {
+                } else if !key::is_the_one(key) {
                     pressed();
                 }
             }
@@ -111,7 +126,16 @@ unsafe extern "C-unwind" fn each(
                     told,
                     CGEventField::ScrollWheelEventMomentumPhase,
                 ) != 0 => {}
-            _ => pressed(),
+            // One on the application's own windows, a yes above all, changes
+            // nothing of what the agent sees.
+            _ if is_on_ours(told) => moved(),
+            CGEventType::ScrollWheel => pressed(),
+            _ => {
+                let at = point(CGEvent::location(told));
+                let mut clicked = CLICKED.lock().unwrap_or_else(PoisonError::into_inner);
+                *clicked = (clicked.0 + 1, at);
+                pressed();
+            }
         }
     }
     event.as_ptr()
@@ -119,6 +143,7 @@ unsafe extern "C-unwind" fn each(
 
 pub fn watch(watching: bool) {
     let mut on = WATCHING.lock().unwrap_or_else(PoisonError::into_inner);
+    let watching = is_watched(watching);
     if watching == *on {
         return;
     }
@@ -201,6 +226,10 @@ pub fn hands() -> Hands {
         since: (last != 0).then(|| now().saturating_sub(last)),
         presses: PRESSES.load(Ordering::Relaxed),
     }
+}
+
+pub fn clicked() -> (u64, Point) {
+    *CLICKED.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 pub fn stopped() -> bool {

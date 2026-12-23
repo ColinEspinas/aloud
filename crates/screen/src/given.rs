@@ -20,31 +20,29 @@ const PART: i64 = 4;
 /// together from many.
 const MOST_PARTS: usize = 5;
 
-/// The screen at a time, a number for each of its squares: another when any
-/// of its pixels is.
+/// The screen at a time, numbers for each of its squares, one for each of the
+/// columns of pixels in it: another when any of its pixels is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Print {
     area: Area,
     across: usize,
-    squares: Vec<u64>,
+    squares: Vec<[u32; SQUARE]>,
 }
 
 impl Print {
     pub fn of(area: Area, pixels: &Pixels) -> Self {
-        let line = pixels.width as usize * 4;
+        let line = (pixels.width as usize * 4).max(1);
         let across = (pixels.width as usize).div_ceil(SQUARE).max(1);
         let mut squares = Vec::with_capacity(across * (pixels.height as usize).div_ceil(SQUARE));
-        for rows in pixels.bytes.chunks(line.max(1) * SQUARE) {
+        for rows in pixels.bytes.chunks(line * SQUARE) {
             let from = squares.len();
-            squares.resize(from + across, 0u64);
-            for row in rows.chunks(line.max(1)) {
+            squares.resize(from + across, [0_u32; SQUARE]);
+            for row in rows.chunks(line) {
                 for (square, part) in squares[from..].iter_mut().zip(row.chunks(SQUARE * 4)) {
-                    for eight in part.chunks(8) {
-                        let mut bytes = [0; 8];
-                        bytes[..eight.len()].copy_from_slice(eight);
+                    for (column, pixel) in square.iter_mut().zip(part.as_chunks::<4>().0) {
                         // The fourth byte of a pixel says nothing.
-                        let eight = u64::from_le_bytes(bytes) & 0x00ff_ffff_00ff_ffff;
-                        *square = (square.rotate_left(5) ^ eight).wrapping_mul(0x517c_c1b7_2722_0a95);
+                        let pixel = u32::from_le_bytes(*pixel) & 0x00ff_ffff;
+                        *column = (column.rotate_left(5) ^ pixel).wrapping_mul(0x9e37_79b1);
                     }
                 }
             }
@@ -54,6 +52,83 @@ impl Print {
             across,
             squares,
         }
+    }
+
+    pub fn area(&self) -> Area {
+        self.area
+    }
+
+    /// How many squares it has.
+    pub fn squares(&self) -> usize {
+        self.squares.len()
+    }
+
+    /// Where the square `at` is.
+    pub fn square(&self, at: usize) -> Area {
+        let side = SQUARE as i32;
+        Area {
+            x: self.area.x + (at % self.across) as i32 * side,
+            y: self.area.y + (at / self.across) as i32 * side,
+            width: side,
+            height: side,
+        }
+    }
+
+    /// Whether each square isn't as in `before`: none is when they can't be
+    /// compared.
+    pub fn others(&self, before: &Self) -> Vec<bool> {
+        let same = self.area == before.area && self.squares.len() == before.squares.len();
+        let was = |at: usize| same.then(|| &before.squares[at]);
+        self.squares.iter().enumerate().map(|(at, now)| Some(now) != was(at)).collect()
+    }
+
+    /// The part of `within` that isn't as in `before`, looking only at the
+    /// squares `counts` keeps: `None` when it is no wider than `caret`.
+    pub fn change(
+        &self,
+        before: &Self,
+        within: Area,
+        caret: i32,
+        counts: impl Fn(usize) -> bool,
+    ) -> Option<Area> {
+        if self.area != before.area || self.squares.len() != before.squares.len() {
+            return Some(within);
+        }
+        let (mut left, mut right, mut top, mut bottom) = (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
+        for (at, (now, was)) in self.squares.iter().zip(&before.squares).enumerate() {
+            if now == was || !counts(at) {
+                continue;
+            }
+            let square = self.square(at);
+            if square.within(within).is_none() {
+                continue;
+            }
+            let columns = now.iter().zip(was).enumerate().filter(|(_, (now, was))| now != was);
+            for (column, _) in columns {
+                left = left.min(square.x + column as i32);
+                right = right.max(square.x + column as i32 + 1);
+            }
+            top = top.min(square.y);
+            bottom = bottom.max(square.y + square.height);
+        }
+        (left < right && right - left > caret).then(|| Area {
+            x: left,
+            y: top,
+            width: right - left,
+            height: bottom - top,
+        })
+    }
+
+    /// The share of `within` that isn't of a single color.
+    pub fn filled(&self, within: Area) -> f32 {
+        let (mut all, mut filled) = (0, 0);
+        for (at, columns) in self.squares.iter().enumerate() {
+            if self.square(at).within(within).is_some() {
+                all += 1;
+                filled += usize::from(columns.iter().any(|column| *column != columns[0]));
+            }
+        }
+        filled as f32 / all.max(1) as f32
     }
 
     /// The part of the screen that isn't as in `before`: `None` when it is
@@ -128,10 +203,10 @@ impl Given {
     /// What it remembers once it is given `view`. Its `print` is `None` when
     /// the picture is of what the agent asked to see closer: the rest may
     /// have changed, and it isn't shown that.
-    pub fn with(&self, view: &View, print: Option<Print>) -> Self {
+    pub fn with(&self, view: &View, print: Option<Arc<Print>>) -> Self {
         let (print, parts) = match (print, view.news) {
-            (Some(print), News::All) => (Some(Arc::new(print)), 0),
-            (Some(print), News::Part(_)) => (Some(Arc::new(print)), self.parts + 1),
+            (Some(print), News::All) => (Some(print), 0),
+            (Some(print), News::Part(_)) => (Some(print), self.parts + 1),
             (Some(_), News::None) | (None, _) => (self.print.clone(), self.parts),
         };
         Self {

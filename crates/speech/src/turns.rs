@@ -75,6 +75,12 @@ impl Turns {
         self.silent
     }
 
+    /// The user has the floor, whether they are heard yet or not.
+    pub fn begins(&mut self) {
+        self.speaking = true;
+        self.more = None;
+    }
+
     /// Forgets the turn under way.
     pub fn reset(&mut self) {
         *self = Self::default();

@@ -1,19 +1,24 @@
 //! Pictures of the application in the states that matter, for its look to
 //! be checked with no microphone, voice or agent.
 
+mod card;
 #[cfg(windows)]
 mod drag;
 mod edges;
 mod film;
+mod through;
+mod whole;
 #[cfg(target_os = "macos")]
 mod held;
 mod voices;
+mod window;
 mod writing;
 
 #[cfg(windows)]
 pub use drag::tried as dragged;
 
 pub use voices::tried as chosen;
+pub use whole::tried as whole;
 pub use writing::tried as written;
 
 use crate::{
@@ -28,7 +33,7 @@ use agents::Ask;
 use conversation::{
     Settings, Status,
     engine::{Agent, Pointer, Shown},
-    settings::{Orb as Kind, Voice},
+    settings::Orb as Kind,
     writing::Written,
 };
 use fndn::{ActiveTheme as _, Mode};
@@ -65,6 +70,8 @@ pub fn take(folder: PathBuf) {
                 let only = std::env::args().skip_while(|argument| argument != "--pictures").nth(2);
                 let taken = match only.as_deref() {
                     Some("voices") => voices::all(&folder, cx).await,
+                    Some("list") => list(&folder, cx).await,
+                    Some("window") => window::all(&folder, cx).await,
                     _ => all(&folder, cx).await,
                 };
                 if let Err(error) = taken {
@@ -89,9 +96,10 @@ async fn list(folder: &Path, cx: &mut AsyncApp) -> anyhow::Result<()> {
             })
         })
         .await?;
+    window.update(cx, |_, window, _| window.resize(size(px(640.), px(900.))))?;
     cx.background_executor().timer(SETTLE).await;
     let wide = window.update(cx, |_, window, _| window.viewport_size().width)?;
-    let trigger = point(wide / 2. + px(140.), px(175.));
+    let trigger = point(wide / 2. + px(200.), px(633.));
     let any: gpui::AnyWindowHandle = window.into();
     let send = |event: PlatformInput, cx: &mut AsyncApp| {
         any.update(cx, |_, window, cx| {
@@ -131,9 +139,9 @@ async fn list(folder: &Path, cx: &mut AsyncApp) -> anyhow::Result<()> {
         cx,
     )?;
     cx.background_executor().timer(SETTLE).await;
-    // From the first row to the eighth.
-    for row in [0, 1, 2, 3, 4, 5, 6, 7, 7, 7, 7] {
-        let below = 22. + 4. + 30. * (row as f32 + 0.5);
+    // From the first row to the last.
+    for row in [0, 1, 2, 3, 3, 3, 3] {
+        let below = 18. + 4. + 26. * (row as f32 + 0.5);
         send(moved(point(trigger.x, trigger.y + px(below))), cx)?;
         cx.background_executor().timer(Duration::from_millis(60)).await;
     }
@@ -232,6 +240,18 @@ async fn all(folder: &Path, cx: &mut AsyncApp) -> anyhow::Result<()> {
     if only("--edges") {
         return edges::all(folder, cx).await;
     }
+    if only("--film") {
+        return film::all(folder, cx).await;
+    }
+    if only("--card") {
+        return card::all(folder, cx).await;
+    }
+    if only("--through") {
+        return through::all(folder, cx).await;
+    }
+    if only("--video") {
+        return card::videos(folder, cx).await;
+    }
     if only("--voices") {
         return voices::all(folder, cx).await;
     }
@@ -253,69 +273,9 @@ async fn all(folder: &Path, cx: &mut AsyncApp) -> anyhow::Result<()> {
     costs(folder, cx).await?;
 
     film::all(folder, cx).await?;
+    card::all(folder, cx).await?;
     edges::all(folder, cx).await?;
-    for (name, language, mode, voice) in [
-        ("settings-en.png", Language::English, Mode::Light, Voice::Computer),
-        ("settings-fr.png", Language::French, Mode::Dark, Voice::Computer),
-    ] {
-        let mut settings = Settings {
-            voice,
-            theme: theme(mode),
-            ..Settings::default()
-        };
-        settings.manner.language = language;
-        cx.update(|cx| fndn::Theme::set_mode(mode, cx));
-        let home = cx.new(|_| {
-            Home::still(
-                settings,
-                Shown {
-                    agent: Agent::Ready,
-                    options: vec![agents::ConfigOption {
-                        id: "model".into(),
-                        name: "Model".into(),
-                        category: Some("model".into()),
-                        current: "opus".into(),
-                        choices: vec![("opus".into(), "Opus".into())],
-                    }],
-                    ..Shown::default()
-                },
-            )
-        });
-        let window = cx
-            .update(|cx| {
-                cx.open_window(options(640., 1500.), |window, cx| {
-                    cx.new(|cx| Preferences::new(home, window, cx))
-                })
-            })
-            .await?;
-        // Its cards further down, a window's height after the other.
-        for page in 1..=3 {
-            let any: gpui::AnyWindowHandle = window.into();
-            // The companions come in as it is drawn.
-            for _ in 0..60 {
-                cx.background_executor().timer(Duration::from_millis(30)).await;
-                any.update(cx, |_, window, cx| {
-                    window.refresh();
-                    window.draw(cx).clear(cx);
-                })?;
-            }
-            let picture = any.update(cx, |_, window, cx| {
-                window.refresh();
-                window.draw(cx).clear(cx);
-                let picture = window.render_to_image();
-                window.dispatch_event(
-                    gpui::PlatformInput::Scroll(gpui::ScrollEvent {
-                        position: point(px(100.), px(100.)),
-                        delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-760.))),
-                        ..Default::default()
-                    }),
-                    cx,
-                );
-                picture
-            })??;
-            picture.save(folder.join(format!("{page}-{name}")))?;
-        }
-    }
+    window::all(folder, cx).await?;
     Ok(())
 }
 

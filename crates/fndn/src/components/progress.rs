@@ -11,8 +11,9 @@ use crate::{
     tokens,
 };
 use gpui::{
-    App, ElementId, InteractiveElement as _, IntoElement, ParentElement as _, RenderOnce, Rgba,
-    Styled as _, Window, div, px, relative,
+    App, ElementId, InteractiveElement as _, IntoElement, ParentElement as _, RenderOnce, Rgba, Role,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
+    prelude::FluentBuilder as _, px, relative,
 };
 use std::{sync::Arc, time::Instant};
 
@@ -34,6 +35,7 @@ pub enum ProgressSize {
 pub struct Progress {
     id: ElementId,
     value: Option<f32>,
+    name: Option<SharedString>,
     size: ProgressSize,
     color: Option<Rgba>,
 }
@@ -45,9 +47,16 @@ impl Progress {
         Self {
             id: id.into(),
             value: value.map(|value| value.clamp(0., 1.)),
+            name: None,
             size: ProgressSize::default(),
             color: None,
         }
+    }
+
+    /// What a screen reader calls it: what it is of.
+    pub fn named(mut self, name: impl Into<SharedString>) -> Self {
+        self.name = Some(name.into());
+        self
     }
 
     /// The colour of the bar, the accent's unless told: the recipe's tones
@@ -83,6 +92,14 @@ impl RenderOnce for Progress {
         };
         let track = div()
             .id(self.id.clone())
+            .role(Role::ProgressIndicator)
+            .when_some(self.name, |track, name| track.aria_label(name))
+            .when_some(self.value, |track, value| {
+                track
+                    .aria_min_numeric_value(0.)
+                    .aria_max_numeric_value(100.)
+                    .aria_numeric_value(f64::from((value * 100.).round()))
+            })
             .relative()
             .w_full()
             .h(px(height))

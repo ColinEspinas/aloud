@@ -12,6 +12,7 @@
 //! together: it is never missing, nor seen twice.
 
 use crate::{
+    dot::{Dot, Dotted},
     motion::{How, Value},
     orb::Orb,
 };
@@ -176,6 +177,8 @@ impl Flight {
 
 pub struct Ball {
     pub orb: Orb,
+    /// What it has at its side, whoever draws it.
+    pub dot: Dotted,
     /// What it says while it is out, for the sheet that draws it.
     pub says: Says,
     /// Its place in the bar at any instant, and how wide it is there.
@@ -213,6 +216,7 @@ impl Ball {
     pub fn new(kind: Kind) -> Self {
         Self {
             orb: Orb::new(kind),
+            dot: Dotted::default(),
             says: Says::default(),
             bar: Box::new(|_| ((0., 0.), 28.)),
             covers: None,
@@ -273,6 +277,11 @@ impl Ball {
     /// The screen it is wanted on: what is left free of it, and its scale.
     pub fn is_on(&mut self, room: Area, scale: f32) {
         (self.room, self.scale) = (Some(room), scale);
+    }
+
+    /// Something goes on beside the conversation, or nothing does.
+    pub fn has(&mut self, dot: Option<Dot>, now: Instant) {
+        self.dot.is(dot, self.still, now);
     }
 
     /// Under reduced motion, it is at once where it goes.

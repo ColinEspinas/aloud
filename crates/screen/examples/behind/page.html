@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="google" content="notranslate">
+<title>Trial page</title>
+<style>
+  body { font: 15px sans-serif; margin: 16px; width: 700px; }
+  .row { margin: 10px 0; display: flex; gap: 12px; align-items: center; }
+  #lines { height: 160px; width: 300px; overflow: auto; border: 1px solid #999; }
+  #letter { min-height: 40px; width: 300px; border: 1px solid #999; }
+  #menu { border: 1px solid #999; padding: 4px; }
+  canvas { background: #f09030; }
+</style>
+<form id="form" class="row">
+  <button id="save" type="submit">Save</button>
+  <button id="ask" type="button">Ask</button>
+  <button id="off" type="button" disabled>Off</button>
+  <button id="open" type="button">New window</button>
+  <button id="file" type="button" aria-haspopup="menu" aria-expanded="false">File</button>
+  <div id="menu" role="menu" hidden>
+    <div role="menuitem" tabindex="-1" id="export">Export</div>
+    <div role="menuitem" tabindex="-1" id="grid">Grid</div>
+  </div>
+</form>
+<div class="row">
+  <label><input type="checkbox" id="corners"> Round corners</label>
+  <label><input type="radio" name="colour" id="red"> Red</label>
+  <label><input type="radio" name="colour" id="blue"> Blue</label>
+  <select id="size" aria-label="Size"><option>Small<option>Medium<option>Large</select>
+</div>
+<div class="row"><input id="name" form="form" aria-label="Name"><input id="city" aria-label="City"><input id="secret" type="password" aria-label="Secret"></div>
+<div class="row"><textarea id="notes" aria-label="Notes"></textarea>
+<div id="letter" contenteditable role="textbox" aria-multiline="true" aria-label="Letter"></div></div>
+<div class="row"><div id="lines" role="listbox" tabindex="0" aria-label="Lines"></div>
+<canvas id="paper" width="260" height="160"></canvas></div>
+<dialog id="dialog" aria-label="Keep the changes?"><p>Keep the changes?</p><button id="keep">Keep</button></dialog>
+<script>
+  const at = id => document.getElementById(id);
+  let last = Promise.resolve();
+  // One after the other, in the order they happened.
+  const note = location.search === '?second' ? () => {} : said => { last = last.then(() => fetch('/note', { method: 'POST', body: said })).catch(() => {}); };
+  // Whether the page takes it for the user's own hand, and lets it open things.
+  const how = event => (event.isTrusted ? '' : ' (made up)') + (navigator.userActivation?.isActive ? '' : ' (no gesture)');
+  at('form').onsubmit = event => { event.preventDefault(); note('save'); };
+  at('save').onclick = event => note('pressed' + how(event));
+  at('ask').onclick = () => { at('dialog').showModal(); note('dialog open'); };
+  at('keep').onclick = () => { at('dialog').close(); note('keep'); };
+  at('open').onclick = event => { const made = window.open('/?second', '', 'width=300,height=200'); note('window ' + (made ? 'opened' : 'refused') + how(event)); };
+  at('file').onclick = () => { const open = at('menu').hidden; at('menu').hidden = !open; at('file').setAttribute('aria-expanded', open); if (open) note('menu open'); };
+  at('export').onclick = () => { at('menu').hidden = true; note('export'); };
+  at('grid').onclick = () => { at('menu').hidden = true; note('grid'); };
+  at('corners').onchange = event => note(event.target.checked ? 'corners on' : 'corners off');
+  at('red').onchange = () => note('colour red');
+  at('blue').onchange = () => note('colour blue');
+  at('size').onchange = event => note('size=' + event.target.value);
+  for (const id of ['name', 'notes', 'secret']) at(id).oninput = event => note(id + '=' + event.target.value);
+  at('name').onchange = event => note('changed name=' + event.target.value);
+  at('letter').oninput = event => note('letter=' + event.target.innerText.trim());
+  at('letter').onbeforeinput = event => note('letter told before: ' + event.inputType);
+  // As React does: what was set by its own hand isn't a change.
+  { const city = at('city'), own = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value'); let known = '';
+    Object.defineProperty(city, 'value', { get() { return own.get.call(this); }, set(value) { known = value; own.set.call(this, value); } });
+    city.addEventListener('input', () => { if (own.get.call(city) !== known) { known = own.get.call(city); note('city=' + known); } }); }
+  for (let one = 1; one <= 200; one++) { const line = document.createElement('div'); line.role = 'option'; line.textContent = 'Line ' + one; line.setAttribute('aria-selected', 'false');
+    line.onclick = () => { note('line=' + one); }; at('lines').append(line); }
+  at('lines').onscroll = () => note('scrolled ' + Math.round(at('lines').scrollTop));
+  at('paper').onpointerdown = event => note(`paper down ${Math.round(event.offsetX)},${Math.round(event.offsetY)}` + how(event));
+  at('paper').onpointerup = event => note(`paper up ${Math.round(event.offsetX)},${Math.round(event.offsetY)}`);
+  at('paper').oncontextmenu = event => { event.preventDefault(); note('paper right'); };
+  at('paper').onwheel = event => note('paper wheel ' + event.deltaY);
+  addEventListener('keydown', event => {
+    if (event.key === 'F5') { event.preventDefault(); note('grid'); }
+    else if (event.ctrlKey && event.key === 's') { event.preventDefault(); note('shortcut save'); }
+    else if (!event.isComposing && event.key.length > 1) note('key ' + event.key); });
+  addEventListener('focus', () => note('activated'));
+  addEventListener('blur', () => note('deactivated'));
+  addEventListener('focusin', event => note('focus ' + event.target.id));
+  document.addEventListener('visibilitychange', () => note('page ' + document.visibilityState));
+  // Whether it is still drawn, and how often its clock ticks.
+  let frames = 0, ticks = 0;
+  const frame = () => { frames++; requestAnimationFrame(frame); }; frame();
+  setInterval(() => ticks++, 50);
+  window.count = () => { const told = `${frames} drawn, ${ticks} ticks, ${document.visibilityState}`; frames = 0; ticks = 0; return told; };
+  setInterval(() => note('each second: ' + count()), 1000);
+  // The second one isn't the one that is tried.
+  if (location.search === '?second') { document.title = 'Another'; setTimeout(close, 300); } else note('ready');
+</script>

@@ -85,6 +85,7 @@ fn main() -> anyhow::Result<()> {
                         rate = r;
                         sound.extend(samples);
                     }
+                    (_, Spoken::Works(_)) => {}
                     (_, Spoken::Done { .. }) => break,
                     (_, Spoken::Failed { why, .. }) => anyhow::bail!("{why:?}"),
                 }

@@ -10,17 +10,19 @@ use std::time::{Duration, Instant};
 pub const HIGH: f32 = 36.;
 pub const BALL: f32 = 28.;
 const IN: f32 = 4.;
-/// The ball in a card.
-const IN_CARD: (f32, f32) = (10., 8.);
 /// How far the words are from the ball, and the most room they take.
 pub const TO_WORDS: f32 = 42.;
 pub const MOST: f32 = 380.;
-/// The mark beside the ball, with the room after it.
+/// How wide the mark beside the ball is, an icon or the red dot of what is
+/// written down, with the room after it.
 pub const MARK: f32 = 16.;
+pub const RED: f32 = 8.;
 const AFTER_MARK: f32 = 8.;
 /// A card, and its corners.
 pub const CARD: f32 = 356.;
 pub const CORNER: f32 = 14.;
+/// The one card, whose corners are those of the bar: it is the bar, opened.
+pub const ONE: f32 = 372.;
 /// The room it leaves beside what a question is about, and over or under it.
 const BESIDE: f32 = 24.;
 const CLEAR: f32 = 16.;
@@ -39,13 +41,13 @@ pub struct Holds {
     /// The words come one by one.
     pub leads: bool,
     pub since: f32,
-    pub mark: bool,
-    /// The buttons, and whether the first has a surface of its own.
+    /// How wide the mark is, or nothing.
+    pub mark: f32,
+    /// The buttons.
     pub ends: f32,
-    pub apart: bool,
     pub card: Option<f32>,
-    /// The field to write in, as high as it says: the ball stays where it is.
-    pub field: Option<f32>,
+    /// The one card, as high as it says.
+    pub one: Option<f32>,
     /// Where what a question is about is, in the window: its left, its top,
     /// its right and its bottom.
     pub about: Option<[f32; 4]>,
@@ -105,11 +107,13 @@ pub struct Bar {
     zoom: Value,
     shown: Value,
     line: Value,
-    ball: [Value; 2],
     gone: Value,
     marked: Value,
     mark: Value,
     mark_at: Value,
+    mark_wide: f32,
+    /// It is the one card: what it holds comes and goes in it.
+    one: bool,
     here: bool,
     still: bool,
 }
@@ -127,11 +131,12 @@ impl Default for Bar {
             zoom: Value::new(1.),
             shown: Value::new(0.),
             line: Value::new(1.),
-            ball: [Value::new(IN); 2],
             gone: Value::new(0.),
             marked: Value::new(0.),
             mark: Value::new(0.6),
             mark_at: Value::new(0.),
+            mark_wide: MARK,
+            one: false,
             here: false,
             still: false,
         }
@@ -143,10 +148,10 @@ fn around(holds: &Holds) -> f32 {
     let words = holds.words.min(MOST);
     let ends = holds.ends > 0.;
     let mut wide = if holds.ball { HIGH } else { 2. * IN };
-    if holds.mark {
+    if holds.mark > 0. {
         wide += match (holds.ball, words > 0.) {
-            (true, true) => TO_WORDS - HIGH + MARK,
-            (true, false) => TO_WORDS - HIGH + MARK + AFTER_MARK,
+            (true, true) => TO_WORDS - HIGH + holds.mark,
+            (true, false) => TO_WORDS - HIGH + holds.mark + AFTER_MARK,
             _ => BALL,
         };
     }
@@ -158,10 +163,9 @@ fn around(holds: &Holds) -> f32 {
     }
     if ends {
         wide += holds.ends
-            + match (words > 0., holds.ball, holds.apart) {
-                (true, _, true) => 16.,
-                (true, ..) => 8.,
-                (false, true, _) => 2.,
+            + match (words > 0., holds.ball) {
+                (true, _) => 8.,
+                (false, true) => 2.,
                 _ => 0.,
             };
     }
@@ -307,18 +311,20 @@ impl Bar {
                 value.go_after(Duration::from_millis(wait), to, how, now);
             }
         };
-        let (wide, high, radius) = match (holds.card, holds.field) {
+        let (wide, high, radius) = match (holds.card, holds.one) {
             (Some(high), _) => (CARD, high.max(HIGH), CORNER),
-            (_, Some(high)) => (CARD, high.max(HIGH), HIGH / 2.),
+            (_, Some(high)) => (ONE, high.max(HIGH), HIGH / 2.),
             _ => (around(holds), HIGH, HIGH / 2.),
         };
+        let was_one = std::mem::replace(&mut self.one, holds.one.is_some());
+        let opening = if self.one { How::OPEN } else { How::CARD };
         let opens = high > self.high.target() + 0.5;
         let folds = high < self.high.target() - 0.5;
         let is_card = holds.card.is_some();
         // It gathers itself before it opens: a push the other way.
         let gathers = opens && is_card && !still && self.high.target() <= HIGH;
         let widens = match wide > self.wide.target() {
-            _ if opens => How::CARD,
+            _ if opens => opening,
             _ if folds => How::FOLD,
             true if holds.leads => How::LEAD,
             true => How::GROW,
@@ -335,7 +341,11 @@ impl Bar {
             &mut self.high,
             if gathers { 30 } else { empties },
             high,
-            if opens { How::CARD } else { How::FOLD },
+            match (was_one && self.one, opens) {
+                (true, _) => How::ROOM,
+                (_, true) => opening,
+                _ => How::FOLD,
+            },
         );
         if gathers {
             self.wide.push(-260., How::CARD, now);
@@ -346,10 +356,7 @@ impl Bar {
             let aside = if is_card { room.aside(wide, high, holds.about) } else { 0. };
             go(&mut self.aside, 0, aside, card);
         }
-        let (x, y) = if is_card { IN_CARD } else { (IN, IN) };
-        go(&mut self.ball[0], 0, x, card);
-        go(&mut self.ball[1], 0, y, card);
-        let (line, wait, how) = if is_card || holds.field.is_some() {
+        let (line, wait, how) = if is_card || self.one {
             (0., 0, How::HIDE)
         } else {
             (1., 90, How::SHOW)
@@ -363,13 +370,15 @@ impl Bar {
             How::WORD_MOVE,
         );
 
-        let marked = if holds.mark { 1. } else { 0. };
+        let has_mark = holds.mark > 0.;
+        let marked = if has_mark { 1. } else { 0. };
         // It comes where it is to be, and goes from where it is.
-        if holds.mark {
+        if has_mark {
+            self.mark_wide = holds.mark;
             let at = if holds.ball {
                 TO_WORDS
             } else {
-                (HIGH - MARK) / 2.
+                (HIGH - holds.mark) / 2.
             };
             if self.marked.value(now) < 0.05 {
                 self.mark_at.set(at);
@@ -378,19 +387,14 @@ impl Bar {
             }
         }
         self.marked
-            .go(marked, if holds.mark { How::SHOW } else { How::HIDE }, now);
+            .go(marked, if has_mark { How::SHOW } else { How::HIDE }, now);
         if still {
             self.mark.set(1.);
-        } else if holds.mark {
+        } else if has_mark {
             self.mark.go(1., How::POP, now);
         } else {
             self.mark.go(0.6, How::HIDE, now);
         }
-    }
-
-    /// How high it is now.
-    pub fn high(&mut self, now: Instant) -> f32 {
-        self.high.value(now)
     }
 
     /// How much of its line is there.
@@ -410,8 +414,6 @@ impl Bar {
             &self.zoom,
             &self.shown,
             &self.line,
-            &self.ball[0],
-            &self.ball[1],
             &self.gone,
             &self.marked,
             &self.mark,
@@ -432,7 +434,6 @@ impl Bar {
         let top = room.top(high) + room.out.1 * away;
         let middle = (left + wide / 2., top + high / 2.);
         let within = |at: f32, long: f32| (at + BALL / 2. - long / 2.) * grown;
-        let (x, y) = (self.ball[0].value(now), self.ball[1].value(now));
         let marked = self.marked.value(now);
         let mark_at = self.mark_at.value(now);
         let shape = Shape {
@@ -446,22 +447,22 @@ impl Bar {
             line: self.line.value(now),
             words: TO_WORDS
                 + if mark_at > HIGH {
-                    (MARK + 6.) * marked
+                    (self.mark_wide + 6.) * marked
                 } else {
                     0.
                 },
             gone: self.gone.value(now),
             mark: (
                 (
-                    middle.0 + (mark_at + (MARK - wide) / 2.) * grown,
+                    middle.0 + (mark_at + (self.mark_wide - wide) / 2.) * grown,
                     middle.1 + (HIGH - high) / 2. * grown,
                 ),
                 self.mark.value(now) * grown,
                 marked,
             ),
             ball: (
-                middle.0 + within(x, wide),
-                middle.1 + within(y, high),
+                middle.0 + within(IN, wide),
+                middle.1 + within(IN, high),
                 BALL * grown * (shown * 1.6).min(1.),
             ),
         };
@@ -550,7 +551,7 @@ mod tests {
             ..Holds::default()
         };
         assert_eq!(around(&ball), HIGH);
-        // As in the mockup: words alone, then with stop, then stop alone.
+        // As on the boards: words alone, then with stop, then stop alone.
         assert_eq!(
             around(&Holds {
                 words: 100.,
@@ -616,11 +617,10 @@ mod tests {
                         words: (roll(5) * roll(120)) as f32,
                         leads: roll(2) == 0,
                         since: (roll(2) * 26) as f32,
-                        mark: roll(4) == 0,
+                        mark: [0., 0., MARK, RED][roll(4) as usize],
                         ends: (roll(3) * 40) as f32,
-                        apart: roll(5) == 0,
                         card: (roll(3) == 0).then(|| 80. + roll(300) as f32),
-                        field: (roll(9) == 0).then_some(54.),
+                        one: (roll(4) == 0).then(|| 80. + roll(300) as f32),
                         about: (roll(2) == 0).then(|| {
                             let (left, top) = (roll(900) as f32, 60. + roll(300) as f32);
                             [left, top, left + 80., top + 30.]
@@ -698,6 +698,25 @@ mod tests {
             let is = bar.shape(&room, later(now, 4000.));
             assert_eq!((is.wide, is.high), (CARD, 240.));
         }
+    }
+
+    #[test]
+    fn the_one_card_is_the_bar_opened_and_the_ball_stays_in_its_place() {
+        let start = Instant::now();
+        let mut bar = bar(start);
+        let mut holds = Holds { ball: true, words: 90., ..Holds::default() };
+        bar.holds(&holds, &ROOM, start);
+        let was = bar.shape(&ROOM, later(start, 1500.));
+        holds = Holds { one: Some(300.), ..holds };
+        bar.holds(&holds, &ROOM, later(start, 1500.));
+        for frame in 0..200u16 {
+            let is = bar.shape(&ROOM, later(start, 1500. + f32::from(frame) * 6.));
+            assert_eq!(is.radius, was.radius);
+            let ball = |shape: &Shape| (shape.ball.0 - shape.left, shape.ball.1 - shape.top);
+            assert!((ball(&is).0 - ball(&was).0).abs() < 0.01 && (ball(&is).1 - ball(&was).1).abs() < 0.01);
+        }
+        let is = bar.shape(&ROOM, later(start, 4000.));
+        assert_eq!((is.wide, is.high, is.line), (ONE, 300., 0.));
     }
 
     #[test]

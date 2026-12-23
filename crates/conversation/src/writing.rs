@@ -191,7 +191,7 @@ fn after(text: &str, start: usize, piece: &str) -> usize {
 
 /// `said` in lower case, with neither marks nor accents: what is heard may
 /// be written with them or without.
-fn bare(said: &str) -> String {
+pub(crate) fn bare(said: &str) -> String {
     let mut bare = String::with_capacity(said.len());
     for letter in plain(said).chars() {
         match letter {
@@ -507,7 +507,7 @@ const MORE: &[&str] = &[
 
 /// Whether the whole of `said` is one of `sentences`, but for what may be
 /// around it. With `begun`, whether it may become one.
-fn is_one_of(said: &str, sentences: &[&str], begun: bool) -> bool {
+pub(crate) fn is_one_of(said: &str, sentences: &[&str], begun: bool) -> bool {
     let is = |sentence: &&str| *sentence == said || begun && sentence.starts_with(said);
     said.is_empty() && begun
         || sentences.iter().any(is)

@@ -3,6 +3,10 @@
 //! - [`audio`] opens the microphone and the speakers, and takes what the
 //!   speakers play out of what the microphone hears, for the user to be able
 //!   to talk over the voice;
+//! - [`computer`] is what the other programs play, and [`calls`] says when one
+//!   of them is in a call;
+//! - [`scribe`] writes down what is said there and what the user says, side by
+//!   side;
 //! - [`hearing`] turns the microphone into what the user said, a turn at a
 //!   time;
 //! - [`deciphering`] finds the words in it, while the user speaks;
@@ -17,13 +21,17 @@
 //! Every engine runs on a thread of its own and is spoken to through
 //! channels: nothing here waits on the window's thread.
 
+mod ahead;
 pub mod audio;
+pub mod calls;
+pub mod computer;
 pub mod deciphering;
 pub mod ending;
 pub mod hearing;
 pub mod models;
 pub mod pieces;
 pub mod samples;
+pub mod scribe;
 pub mod turns;
 pub mod voices;
 

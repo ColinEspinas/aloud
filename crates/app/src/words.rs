@@ -1,6 +1,7 @@
 //! What the application is called, and what it says in both languages.
 
 use conversation::{Status, settings::Place};
+use screen::key::Key;
 use speech::Language;
 
 /// The application's name, wherever it is shown or names something.
@@ -17,7 +18,7 @@ pub fn status(status: Status, language: Language) -> &'static str {
         Status::Speaking => ("Speaking", "Parle"),
         Status::Asking => ("Needs your permission", "Demande votre accord"),
         Status::Yielding => ("Waiting for you", "Je vous laisse la main"),
-        Status::Muted => ("Microphone off", "Micro coupé"),
+        Status::Muted => ("Quiet", "En silence"),
     };
     language.pick(english, french)
 }
@@ -56,31 +57,84 @@ pub fn answers(written: bool, language: Language) -> &'static str {
     }
 }
 
+/// Once the user began a new conversation.
+pub fn begun(language: Language) -> &'static str {
+    language.pick("New conversation", "Nouvelle conversation")
+}
+
+/// Where the agent works while the folder it was given can't be found.
+pub fn elsewhere(agent: &str, language: Language) -> String {
+    language.pick(
+        format!("It can't be found: {agent} works in your home folder."),
+        format!("Il est introuvable : {agent} travaille dans votre dossier personnel."),
+    )
+}
+
+/// The same, told when the application starts.
+pub fn folder_gone(folder: &str, agent: &str, language: Language) -> String {
+    language.pick(
+        format!("The folder {folder} can't be found: {agent} works in your home folder."),
+        format!("Le dossier {folder} est introuvable : {agent} travaille dans votre dossier personnel."),
+    )
+}
+
 /// What a tool does, as it is read: a path or a command is left as it is.
 pub fn tool(name: &str) -> String {
     name.replace('`', "")
 }
 
-/// The keys of a shortcut, as the user's keyboard has them.
-pub fn keys(shortcut: &str) -> String {
-    let mac = cfg!(target_os = "macos");
-    shortcut
-        .split('+')
-        .map(|key| match (key, mac) {
-            ("ctrl", true) => "⌃".into(),
-            ("shift", true) => "⇧".into(),
-            ("alt", true) => "⌥".into(),
-            ("ctrl", false) => "Ctrl".into(),
-            ("shift", false) => "Shift".into(),
-            ("alt", false) => "Alt".into(),
-            ("space", _) => "Space".into(),
-            (letter, _) => letter.to_uppercase(),
-        })
-        .collect::<Vec<String>>()
-        .join(if mac { "" } else { "+" })
+/// The one key, as the keyboard has it. Nothing when there is none.
+pub fn one_key(key: &str, language: Language) -> &'static str {
+    match Key::named(key) {
+        Some(Key::RightCtrl) => language.pick("Right Ctrl", "Ctrl droite"),
+        Some(Key::LeftCtrl) => language.pick("Left Ctrl", "Ctrl gauche"),
+        Some(Key::RightOption) => language.pick("Right Option", "Option droite"),
+        Some(Key::RightCommand) => language.pick("Right Command", "Commande droite"),
+        Some(Key::ScrollLock) => language.pick("Scroll Lock", "Arrêt défil"),
+        Some(Key::F13) => "F13",
+        None => "",
+    }
+}
+
+/// The keys that send what is written, and what stops the agent.
+pub fn enter(language: Language) -> &'static str {
+    language.pick("Enter", "Entrée")
+}
+pub fn escape_twice(language: Language) -> &'static str {
+    language.pick("Esc twice", "Échap deux fois")
+}
+
+/// How the pill comes back, when no key brings it.
+pub fn comes_back(language: Language) -> &'static str {
+    language.pick(
+        "The pill goes away. Start Aloud again to bring it back.",
+        "La pastille s'en va. Lancez Aloud à nouveau pour la retrouver.",
+    )
+}
+
+/// Brings what it is about to the front.
+pub fn show_me(language: Language) -> &'static str {
+    language.pick("Show me", "Voir")
 }
 
 /// A size of a download.
 pub fn megabytes(bytes: u64, language: Language) -> String {
     format!("{} {}", bytes / 1_000_000, language.pick("MB", "Mo"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_key_is_read_as_the_keyboard_has_it() {
+        for language in Language::ALL {
+            let mut names: Vec<_> = Key::offered().iter().map(|key| one_key(key.name(), language)).collect();
+            assert!(names.iter().all(|name| !name.is_empty()));
+            names.dedup();
+            assert_eq!(names.len(), Key::offered().len());
+            assert_eq!(one_key("", language), "");
+        }
+        assert_eq!(one_key("right-ctrl", Language::French), "Ctrl droite");
+    }
 }

@@ -150,6 +150,66 @@ fn take(seen: &Seen, part: Area, screen: Area, sharp: usize) -> Result<Pixels, S
         .unwrap_or_else(|_| Err("macOS didn't answer".into()))
 }
 
+/// The picture of the window `id`, that is at `area`, whatever is over it: one
+/// pixel for each point.
+pub fn of_window(id: u32, area: Area) -> Done<Pixels> {
+    if !access::has(Need::Screen) || AnyClass::get(c"SCScreenshotManager").is_none() {
+        // Said in full where the whole screen is seen.
+        return Err(Trouble("macOS doesn't let the application see that window.".into()));
+    }
+    let (width, height) = (area.width.max(1) as usize, area.height.max(1) as usize);
+    let (answer, answered) = channel();
+    let taken = {
+        let answer = answer.clone();
+        RcBlock::new(move |image: *mut CGImage, error: *mut NSError| {
+            // SAFETY: the picture lives for the time of the call, or is none.
+            let _ = answer.send(match unsafe { image.as_ref() } {
+                Some(image) => read(image, width, height),
+                None => Err(failed(error)),
+            });
+        })
+    };
+    let told = RcBlock::new(move |content: *mut SCShareableContent, error: *mut NSError| {
+        // SAFETY: the content lives for the time of the call, or is none, and
+        // what is asked is whole.
+        unsafe {
+            let Some(content) = content.as_ref() else {
+                let _ = answer.send(Err(failed(error)));
+                return;
+            };
+            let all = content.windows();
+            let Some(found) = all.iter().find(|one| one.windowID() == id) else {
+                let _ = answer.send(Err("that window is gone".into()));
+                return;
+            };
+            let filter =
+                SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), &found);
+            let wanted = SCStreamConfiguration::new();
+            wanted.setWidth(width);
+            wanted.setHeight(height);
+            wanted.setShowsCursor(false);
+            // Else the window is smaller, in the middle of its shadow.
+            wanted.setIgnoreShadowsSingleWindow(true);
+            SCScreenshotManager::captureImageWithFilter_configuration_completionHandler(
+                &filter,
+                &wanted,
+                Some(&taken),
+            );
+        }
+    });
+    // SAFETY: the block is kept by macOS until it was called. One that is
+    // covered is wanted too.
+    unsafe {
+        SCShareableContent::getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler(
+            true, false, &told,
+        );
+    }
+    answered
+        .recv_timeout(PATIENCE)
+        .unwrap_or_else(|_| Err("macOS didn't answer".into()))
+        .map_err(|why| Trouble(format!("The window can't be seen now: {why}.")))
+}
+
 /// The pixels of `image`, from the top down: blue, green, red and nothing.
 fn read(image: &CGImage, width: usize, height: usize) -> Result<Pixels, String> {
     let mut bytes = vec![0_u8; width * height * 4];

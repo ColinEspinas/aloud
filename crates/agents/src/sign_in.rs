@@ -90,7 +90,7 @@ pub fn check_status(kind: AgentKind, command: &[OsString], time: Duration) -> Op
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    crate::user_path::give(&mut run, crate::user_path::path());
+    crate::user_path::give(&mut run, &crate::user_path::path());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt as _;
@@ -178,7 +178,7 @@ pub fn run_quietly(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    crate::user_path::give(&mut run, crate::user_path::path());
+    crate::user_path::give(&mut run, &crate::user_path::path());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt as _;

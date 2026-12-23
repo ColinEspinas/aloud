@@ -164,7 +164,9 @@ pub fn python_does(code: &str) -> Script {
     let imports = code.split(['\n', ';']).map(str::trim).all(|line| {
         if let Some(names) = line.strip_prefix("import ") {
             names.split(',').all(|name| {
-                KNOWN.contains(&name.split(" as ").next().unwrap_or_default().trim())
+                // By its own name only: what is asked of it is looked at.
+                name.trim() == "os"
+                    || KNOWN.contains(&name.split(" as ").next().unwrap_or_default().trim())
             })
         } else if let Some(rest) = line.strip_prefix("from ") {
             KNOWN.contains(&rest.split(" import").next().unwrap_or_default().trim())
@@ -194,9 +196,14 @@ pub fn python_does(code: &str) -> Script {
             }
         }
     }
-    let bare = ["sys.stdout.write", ".write(", "write_text", "write_bytes", "os.path"]
-        .iter()
-        .fold(code.to_string(), |code, known| code.replace(known, ""));
+    let bare = [
+        "sys.stdout.write", ".write(", "write_text", "write_bytes", "os.path", "os.getcwd(",
+        "os.listdir(", "os.scandir(", "os.walk(", "os.stat(", "os.getenv(", "os.environ.get(",
+        "os.cpu_count(", "os.getpid(", "os.name", "os.sep", "import os",
+    ]
+    .iter()
+    .fold(code.to_string(), |code, known| code.replace(known, ""));
+    let passed = bare.split(|letter: char| !letter.is_alphanumeric() && letter != '_').any(|word| word == "os");
     let odd = [
         "exec", "eval", "compile(", "__", "getattr", "setattr", "globals", "locals", "vars(", "write",
         "unlink", "rmdir", "rename", "replace_with", "touch(", "mkdir", "chmod", "symlink", "input",
@@ -204,7 +211,7 @@ pub fn python_does(code: &str) -> Script {
     ]
     .iter()
     .any(|word| bare.replace("re.compile(", "").contains(word));
-    if imports && opens && !odd { written(code, writes) } else { Script::Unknown }
+    if imports && opens && !odd && !passed { written(code, writes) } else { Script::Unknown }
 }
 
 /// What `code`, for Node, does: it uses nothing but what is known.

@@ -9,6 +9,8 @@ mod halo;
 mod page;
 mod reading;
 
+pub use reading::opens;
+
 use self::{
     halo::{Halo, Letters, Shape},
     page::{AROUND_CODE, Cut, Hand, LARGE, MOST, Page, Placed},
@@ -19,6 +21,7 @@ use crate::{
     home::Home,
     motion::{How, Value},
     native::{self, Key, Screen},
+    pill,
 };
 use ::screen::machine::Point as Pixel;
 use conversation::{Command, Status};
@@ -101,8 +104,6 @@ const RESTS: Duration = Duration::from_millis(90);
 /// of its turn may be told seconds after its last word.
 const PAUSED: Duration = Duration::from_millis(240);
 const ENDED: Duration = Duration::from_millis(80);
-/// Two presses of Escape are one stop within this.
-const TWICE: Duration = Duration::from_millis(600);
 const COPIED: Duration = Duration::from_millis(1500);
 
 /// The lights of the ball, that a word has as it comes.
@@ -313,7 +314,7 @@ impl Answer {
             home.tell(Command::Offers(offers));
         }
         // It is there, and clear, before the first word.
-        let expected = home.settings.writes
+        let expected = home.is_written()
             && matches!(
                 home.shown.view.status,
                 Status::Thinking | Status::Working | Status::Speaking
@@ -344,7 +345,7 @@ impl Answer {
         let mut current = self.written.iter().filter(|written| written.leaves.is_none());
         let seat = match current.next_back() {
             Some(written) => written.seat,
-            None => self.seat(home).filter(|_| home.settings.writes)?,
+            None => self.seat(home).filter(|_| home.is_written())?,
         };
         let Seat { x, y, width, .. } = seat;
         Some(Bounds::from_corners(
@@ -380,7 +381,7 @@ impl Answer {
         if !screen::borrows_pointer() {
             let escape = native::is_down(Key::Escape) && !home.held;
             if escape && !std::mem::replace(&mut self.escape, escape) {
-                let twice = self.escaped.is_some_and(|before| now - before < TWICE);
+                let twice = self.escaped.is_some_and(|before| now - before <= pill::TWICE);
                 self.escaped = Some(now);
                 if twice {
                     home.tell(Command::Stop);
@@ -1522,6 +1523,7 @@ impl Written {
                     .variant(ButtonVariant::Ghost)
                     .size(ButtonSize::Sm)
                     .muted()
+                    .resting(palette.ink_2)
                     .on_click(move |_, _, _| close.borrow_mut().push(Pressed::Close)),
             )
             .into_any_element()

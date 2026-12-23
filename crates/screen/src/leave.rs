@@ -3,7 +3,7 @@
 //! Only what they said or typed counts, never what is on the screen. When
 //! in doubt nothing is allowed, and they are asked once.
 
-use crate::risk::{Question, always_asked, covers, sends, words};
+use crate::risk::{Question, always_asked, covers, drops, pays, refuses, sends, words};
 
 /// What the user asked for, in their words.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -26,6 +26,8 @@ pub struct Leave {
     left: usize,
     /// The agent asked them, in its own words, about sending.
     asked: bool,
+    /// They don't want what was written kept.
+    drops: bool,
 }
 
 /// How often a single thing may be sent: a message goes in a few parts, and
@@ -44,6 +46,7 @@ impl Leave {
         }
         self.sends = said.sends;
         self.asks = said.asks;
+        self.drops = said.drops;
         self.left = if said.several { SEVERAL } else { ONE };
         if request.goes_on && before.left > 0 {
             self.sends |= before.sends && !said.pays;
@@ -71,9 +74,14 @@ impl Leave {
                 sending && std::mem::replace(&mut self.asked, true)
             }
             Question::Send(_) => self.sends && self.uses(),
-            Question::Press(name, _) if always_asked(name) => false,
+            Question::Press(name, _) if always_asked(name) || pays(name) => false,
+            Question::Press(name, _) if drops(name) => {
+                (self.drops || covers(&self.asks, name)) && self.uses()
+            }
             Question::Press(name, _) if sends(name) => self.sends && self.uses(),
             Question::Press(name, _) => covers(&self.asks, name) && self.uses(),
+            // "No" to keeping it.
+            Question::Agree(name, _) if refuses(name) => self.drops && self.uses(),
             // What can't be undone, what runs, and a warning they haven't
             // read.
             _ => false,
@@ -123,6 +131,8 @@ struct Said {
     held: bool,
     pays: bool,
     several: bool,
+    /// What was written isn't to be kept: "close it without saving".
+    drops: bool,
     asks: String,
 }
 
@@ -214,6 +224,13 @@ const MANY: [&str; 24] = [
     "chacun", "chacune", "plusieurs", "continue", "discute", "discuter",
 ];
 
+/// What asks to lose what was written.
+const UNSAVED: [&str; 12] = [
+    "without saving", "don t save", "do not save", "dont save", "sans enregistrer",
+    "sans sauvegarder", "ne l enregistre pas", "n enregistre pas", "n enregistre rien",
+    "ne sauvegarde pas", "ne le sauvegarde pas", "n enregistrez pas",
+];
+
 const MONEY: [&str; 28] = [
     "euro", "euros", "dollar", "dollars", "pound", "pounds", "bucks", "money", "cash", "pay",
     "payment", "buy", "purchase", "order", "donate", "transfer", "bitcoin", "crypto", "argent",
@@ -226,6 +243,7 @@ impl Said {
         let all = words(request);
         let flat = format!(" {} ", all.join(" ")).replace(" let me know ", " ");
         said.held = HOLDS.iter().any(|hold| flat.contains(&format!(" {hold} ")));
+        said.drops = UNSAVED.iter().any(|unsaved| flat.contains(&format!(" {unsaved} ")));
         said.several = all.iter().any(|word| MANY.contains(&word.as_str()));
         said.pays = request.contains(['€', '$', '£'])
             || all.iter().enumerate().any(|(at, word)| {
@@ -456,16 +474,35 @@ mod tests {
         assert!(press("Delete this message", "Delete"));
         assert!(press("Supprime ce message", "Delete"));
         assert!(press("Restart the computer", "Restart"));
+        assert!(press("Delete this message", "Yes, delete it"));
+        assert!(press("Supprime ce fichier", "Move to Recycle Bin"));
+        assert!(press("Delete this message", "削除"));
+        assert!(press("Envoie-le à Sam", "Nachricht senden"));
+        assert!(press("Cancel my subscription", "Cancel subscription"));
+        assert!(press("Close it without saving", "Don't Save"));
+        assert!(press("Ferme-le sans enregistrer", "Ne pas enregistrer"));
         // Another thing than what was asked.
         assert!(!press("Send it to Sam", "Delete"));
         assert!(!press("Delete this message", "Send"));
         assert!(!press("Don't delete this message", "Delete"));
         // What costs money or is gone for good is asked about all the same.
+        assert!(!press("Close the window", "Don't Save"));
+        assert!(!press("Save it, then close it", "Don't Save"));
+        assert!(!press("Upgrade me to Pro", "Upgrade to Pro"));
+        assert!(!press("Réserve une table", "Réserver"));
         assert!(!press("Send it to Sam", "Send payment"));
         assert!(!press("Order the book", "Place your order"));
         assert!(!press("Delete my account", "Delete account"));
         assert!(!press("Supprime ce message", "Supprimer définitivement"));
         assert!(!press("Empty the trash", "Empty trash"));
+    }
+
+    #[test]
+    fn what_they_don_t_want_kept_is_dropped() {
+        let no = Question::Agree("No".into(), "Do you want to save changes?".into());
+        assert!(leave("Close it without saving.").takes(&no));
+        assert!(leave("Ferme-le et n'enregistre pas.").takes(&no));
+        assert!(!leave("Close it.").takes(&no));
     }
 
     #[test]

@@ -9,6 +9,8 @@ publish.workspace = true
 [dependencies]
 agents.workspace = true
 futures.workspace = true
+# The day and the hour where the user is. GPUI brings it already.
+jiff = "0.2"
 log.workspace = true
 screen.workspace = true
 serde.workspace = true

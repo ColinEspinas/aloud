@@ -30,6 +30,9 @@ pub enum Say {
     End { turn: u64 },
     /// How to speak from now on.
     Manner(Manner),
+    /// Another voice speaks, and works: what this one takes of the computer
+    /// can be let go of, until it is told that something will be said.
+    Rest,
 }
 
 /// What a voice gives back.
@@ -44,6 +47,10 @@ pub enum Spoken {
     Done { turn: u64 },
     /// The turn can't be said, or no more of it, and why.
     Failed { turn: u64, why: Failure },
+    /// Whether the voice can be counted on: that it can, once it is known and
+    /// after each turn it says; that it can't, as soon as something is wrong,
+    /// for another to be ready by the time it is known to have failed.
+    Works(bool),
 }
 
 /// Why a voice couldn't speak.

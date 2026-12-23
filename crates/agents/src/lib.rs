@@ -11,7 +11,9 @@
 
 pub mod acp;
 pub mod install;
+mod memory;
 pub mod process;
+mod proxy;
 pub mod registry;
 pub mod said;
 pub mod sign_in;
@@ -19,12 +21,14 @@ mod spare;
 pub mod user_path;
 
 use futures::channel::mpsc;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     ffi::OsString,
     io,
     path::{Path, PathBuf},
     sync::OnceLock,
+    time::SystemTime,
 };
 
 pub use process::{Heard, Launch, Process, Runner, System};
@@ -199,8 +203,10 @@ impl AgentKind {
     /// What installing it takes, said before it is installed.
     pub fn install_note(self) -> &'static str {
         match self {
-            // The registry has them as npm packages alone.
+            // The registry has them as npm packages alone, and Claude's for
+            // Windows.
             AgentKind::Gemini | AgentKind::Codex => "Requires Node.js",
+            AgentKind::ClaudeCode if cfg!(windows) => "Requires Node.js",
             _ => "",
         }
     }
@@ -261,9 +267,53 @@ pub struct Setup {
     /// The session's options to set, in order, each with its value. They
     /// are set before the agent is given anything.
     pub options: Vec<(String, String)>,
-    /// The conversation to take up again, by the id the agent gave it. A new
-    /// one is started when it can't be.
-    pub resumes: Option<String>,
+    /// The conversation to take up again. A new one is started when it can't
+    /// be.
+    pub resumes: Option<Past>,
+    /// It only writes: the instructions given are all it has, and its tools
+    /// aren't there, where the agent can do without. What it reads before each
+    /// answer is a tenth of what it is otherwise.
+    pub bare: bool,
+    /// What was said before, told with the first message of a new one: this
+    /// agent wasn't there, or remembers none of it.
+    pub before: String,
+}
+
+/// A conversation to take up again: which one, and what is to be known of it
+/// that the agent doesn't tell then. None of its words are written with it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Past {
+    /// The id the agent gave it.
+    pub session: String,
+    /// How the agent was told to behave, and whether that was changed since it
+    /// was started.
+    behaves: String,
+    changed: bool,
+    /// How much it remembers, of how much it can, and how much it did at the
+    /// first message.
+    used: Option<(u64, u64)>,
+    first: Option<u64>,
+    /// How much it must remember to be made shorter.
+    after: u64,
+    /// When it was last asked something.
+    asked: Option<SystemTime>,
+    /// What it is to be told with the next message.
+    #[serde(skip)]
+    since: Option<String>,
+}
+
+impl Past {
+    /// The agent was told since to behave in another way.
+    pub fn behaves_otherwise(&mut self) {
+        self.changed = true;
+    }
+}
+
+impl From<String> for Past {
+    fn from(session: String) -> Self {
+        Self { session, ..Self::default() }
+    }
 }
 
 /// What the user is asked by the agent itself, through its protocol: the
@@ -346,6 +396,13 @@ pub enum Event {
     TooLate(String),
     /// The session is there, its options set: the agent is signed in.
     Ready,
+    /// It has the conversation no more, and answers nothing in it: another
+    /// program of its own can take it up.
+    Lost,
+    /// The conversation it was to take up couldn't be: this is another.
+    Forgot,
+    /// The title it gives to the conversation, by itself.
+    Titled(String),
 }
 
 /// A sign-in the agent offers, run in a terminal: its own program with
@@ -385,11 +442,12 @@ impl Session {
         let (process, heard) = runner
             .start(&kind.launch(program, setup))
             .map_err(|error| format!("{} couldn't be started: {error}", kind.name()))?;
-        let mut session = Self {
-            kind,
-            process,
-            protocol: acp::Acp::new(kind, setup),
-        };
+        let mut protocol = acp::Acp::new(kind, setup);
+        // One that only writes has nothing to read them with.
+        if kind == AgentKind::ClaudeCode && !setup.bare {
+            protocol.notes = runner.memory().and_then(|claude| memory::Notes::of(&setup.folder, &claude));
+        }
+        let mut session = Self { kind, process, protocol };
         let opening = session.protocol.open();
         session
             .write(&opening)
@@ -436,6 +494,30 @@ impl Session {
     pub fn tidy(&mut self, busy: bool) -> io::Result<bool> {
         let (over, lines) = self.protocol.tidy(busy);
         self.write(&lines).map(|()| over)
+    }
+
+    /// Whether it is to be made shorter once the user was away for a while:
+    /// [`Session::tidy`] is then to be called now and then, by the clock.
+    pub fn awaits(&self) -> bool {
+        self.protocol.awaits()
+    }
+
+    /// The conversation as it is, for another program of the agent's to take
+    /// it up. `None` before anything was said in it.
+    pub fn past(&self) -> Option<Past> {
+        self.protocol.past()
+    }
+
+    /// Has the agent delete what it keeps of another conversation, by the id it
+    /// gave. An agent that can't is let be: whether this one can.
+    pub fn forget(&mut self, session: String) -> io::Result<bool> {
+        let lines = self.protocol.forget(session);
+        self.write(&lines).map(|()| !lines.is_empty())
+    }
+
+    /// The ids the agent knows the conversation by.
+    pub fn sessions(&self) -> Vec<String> {
+        self.protocol.sessions()
     }
 
     /// Asks the agent to stop the turn under way. Whether there is one,

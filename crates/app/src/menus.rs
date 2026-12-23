@@ -1,7 +1,7 @@
 //! What a Mac shows at the top of the screen while one of the application's
 //! windows is the active one, and what its picture in the Dock does.
 
-use crate::{home::Home, preferences, words};
+use crate::{home::Home, window::{self, Page}, words};
 use fndn::text_actions::{Copy, Cut, Paste, SelectAll};
 use gpui::{App, Application, Entity, Global, KeyBinding, Menu, MenuItem, OsAction, actions};
 use speech::Language;
@@ -13,15 +13,11 @@ struct Here(Entity<Home>);
 impl Global for Here {}
 
 /// Has the application's picture in the Dock bring the pill back, once it was
-/// put away.
+/// put away, or give it the keyboard.
 pub fn bring_back(application: &Application) {
     application.on_reopen(|cx| {
         if let Some(home) = cx.try_global::<Here>().map(|here| here.0.clone()) {
-            home.update(cx, |home, cx| {
-                if home.hidden {
-                    home.come_back(cx);
-                }
-            });
+            home.update(cx, Home::is_called);
         }
     });
 }
@@ -40,7 +36,7 @@ pub fn first(language: Language, cx: &mut App) {
 pub fn whole(home: &Entity<Home>, cx: &mut App) {
     cx.set_global(Here(home.clone()));
     let asked = home.clone();
-    cx.on_action(move |_: &Settings, cx| preferences::open(&asked, cx));
+    cx.on_action(move |_: &Settings, cx| window::open(&asked, Page::Settings, cx));
     let mut language = home.read(cx).language();
     show(language, true, cx);
     cx.observe(home, move |home, cx| {

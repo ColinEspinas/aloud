@@ -47,9 +47,9 @@
 use crate::ActiveTheme as _;
 use crate::layer::unclipped;
 use gpui::{
-    App, Bounds, BoxShadow, Div, ElementId, FocusHandle, InteractiveElement as _, IntoElement,
-    KeyDownEvent, MouseButton, ParentElement as _, Pixels, Rgba, ScrollHandle, Stateful, Styled,
-    Window, canvas, div, point, prelude::FluentBuilder as _, px,
+    AccessibleAction, App, Bounds, BoxShadow, Div, ElementId, FocusHandle, InteractiveElement as _,
+    IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Pixels, Rgba, ScrollHandle, Stateful,
+    StatefulInteractiveElement as _, Styled, Window, canvas, div, point, prelude::FluentBuilder as _, px,
 };
 use std::{cell::Cell, sync::Arc};
 
@@ -287,6 +287,16 @@ fn keyed(
         .track_focus(&keys)
         .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
         .when(shown, |element| element.child(ring(accent)))
+}
+
+/// Has `press` done when a screen reader presses `element`. By itself, GPUI
+/// would press the middle of it with the pointer, which is elsewhere: what the
+/// pointer moves would go there.
+pub fn read(
+    element: Stateful<Div>,
+    press: impl Fn(&mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    element.on_a11y_action(AccessibleAction::Click, move |_, window, cx| press(window, cx))
 }
 
 /// Which way a key goes through the controls: `Some(true)` for Tab,

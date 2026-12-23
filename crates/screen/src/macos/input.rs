@@ -203,7 +203,7 @@ pub fn hover(at: Point) -> Done {
     go(&source, at)
 }
 
-pub fn drag(from: Point, to: Point) -> Done {
+pub fn drag(from: Point, to: Point, goes: &dyn Fn() -> bool) -> Done {
     let _borrowed = borrowed(from)?;
     let source = source()?;
     let before = pointer();
@@ -213,28 +213,46 @@ pub fn drag(from: Point, to: Point) -> Done {
     mouse(&source, CGEventType::LeftMouseDown, from, CGMouseButton::Left, 1, none)?;
     sleep(dragging::TAKES);
     let mut dragged = Ok(());
+    let mut goes_on = true;
+    let kind = CGEventType::LeftMouseDragged;
     for (at, stays) in dragging::path(from, to) {
-        let kind = CGEventType::LeftMouseDragged;
+        goes_on = goes();
+        if !goes_on {
+            break;
+        }
         dragged = dragged.and(mouse(&source, kind, at, CGMouseButton::Left, 1, none));
         sleep(stays);
     }
-    sleep(dragging::STAYS);
+    let until = Instant::now() + dragging::STAYS;
+    while goes_on && Instant::now() < until {
+        sleep(HELD);
+        goes_on = goes();
+    }
+    let end = if goes_on { to } else { from };
+    if !goes_on {
+        // Let go of where it was, it stays there.
+        let _ = mouse(&source, kind, from, CGMouseButton::Left, 1, none);
+        sleep(ARRIVED);
+    }
     // Whatever happened, the button is let go of.
-    let left = mouse(&source, CGEventType::LeftMouseUp, to, CGMouseButton::Left, 1, none);
+    let left = mouse(&source, CGEventType::LeftMouseUp, end, CGMouseButton::Left, 1, none);
     sleep(PRESSED);
-    back(&source, before, to);
+    back(&source, before, end);
     dragged.and(left)
 }
 
-pub fn scroll(at: Point, right: i32, down: i32) -> Done {
+pub fn scroll(at: Point, right: i32, down: i32, goes: &dyn Fn() -> bool) -> Done {
     let _borrowed = borrowed(at)?;
     let source = source()?;
     let before = pointer();
     go(&source, at)?;
     sleep(ARRIVED);
     let mut given = Ok(());
-    for (notches, across) in [(down, false), (right, true)] {
+    'scrolls: for (notches, across) in [(down, false), (right, true)] {
         for _ in 0..notches.abs().min(60) {
+            if !goes() {
+                break 'scrolls;
+            }
             // Up and left are positive.
             let lines = -notches.signum() * NOTCH;
             let (one, other) = if across { (0, lines) } else { (lines, 0) };

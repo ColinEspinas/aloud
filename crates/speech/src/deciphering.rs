@@ -3,7 +3,7 @@
 //! they are taken to be done.
 
 use crate::{
-    Language,
+    Language, ahead,
     ending::{Ending, worded},
     hearing::RATE,
     models::{Model, Models},
@@ -14,8 +14,9 @@ use sherpa_onnx::{
 };
 use std::{
     io,
+    path::PathBuf,
     sync::{
-        Arc,
+        Arc, Mutex, Weak,
         atomic::{AtomicU64, Ordering},
         mpsc::{Receiver, Sender, channel},
     },
@@ -27,6 +28,9 @@ const EVERY: Duration = Duration::from_millis(400);
 /// What is heard at once at most: past it, what was said before a pause is
 /// taken as it was understood then, for the end not to take longer and longer.
 const LONG: Duration = Duration::from_secs(12);
+/// The silence that is kept after a word, and before the next: more says
+/// nothing.
+const KEPT: Duration = Duration::from_secs(1);
 
 /// Less than this is no word.
 const SHORT: Duration = Duration::from_millis(100);
@@ -163,7 +167,25 @@ fn surer(after: Understood, alone: Understood) -> Understood {
 /// Finds the words in a sound, whatever the language.
 pub struct Recogniser(OfflineRecognizer);
 
+/// The last one that was read, while something uses it.
+static SHARED: Mutex<Option<(PathBuf, Weak<Recogniser>)>> = Mutex::new(None);
+
 impl Recogniser {
+    /// The one that is there already, or another: it takes close to a gigabyte.
+    pub fn shared(models: &Models) -> Option<Arc<Self>> {
+        let mut shared = SHARED.lock().unwrap_or_else(|error| error.into_inner());
+        let place = models.path(Model::Recogniser);
+        if let Some((from, there)) = &*shared
+            && *from == place
+            && let Some(there) = there.upgrade()
+        {
+            return Some(there);
+        }
+        let read = Arc::new(Self::load(models)?);
+        *shared = Some((place, Arc::downgrade(&read)));
+        Some(read)
+    }
+
     pub fn load(models: &Models) -> Option<Self> {
         // The engine ends the program when a file isn't there.
         if !models.has(Model::Recogniser) {
@@ -289,6 +311,7 @@ impl Deciphering {
             let (understand, told) = (understand.clone(), told.clone());
             let latest = latest.clone();
             std::thread::Builder::new().name(name.into()).spawn(move || {
+                ahead::of_the_rest();
                 while let Ok(Asked { of, sound, earlier }) = asked.recv() {
                     let at = Instant::now();
                     // They went on since: how else it could be heard is of
@@ -376,6 +399,11 @@ pub(crate) struct Saying {
     rest: Option<Instant>,
     /// Whether they spoke since the last pause.
     spoke: bool,
+    /// The last look at it found no word.
+    wordless: bool,
+    /// It may not be for the one who listens: it is deciphered at the pauses
+    /// only, and shown to nobody.
+    pub doubted: bool,
     partly: String,
     /// What of it was told already.
     told: String,
@@ -406,13 +434,20 @@ impl Saying {
         self.spoke |= voiced;
         if voiced {
             self.spoken = self.sound.len();
+        } else {
+            self.waits();
         }
         while let Ok(text) = deciphering.texts.try_recv() {
             self.deciphered(text);
         }
-        if pausing && self.spoke {
+        // A sound without words may have no pause, nor an end.
+        let endless = (self.doubted || self.wordless)
+            && self.asked.is_empty()
+            && self.sound.len() >= self.paused.0 + samples(LONG);
+        if (pausing || endless) && self.spoke {
             self.pause(deciphering);
         } else if voiced
+            && !self.doubted
             && self.asked.is_empty()
             && self.sound.len() >= self.looked + samples(EVERY)
             && self.rest.is_none_or(|until| Instant::now() >= until)
@@ -426,6 +461,40 @@ impl Saying {
             self.told.clone_from(&self.partly);
             self.partly.clone()
         })
+    }
+
+    /// Lets go of the silence they are waited for in, but for its two ends:
+    /// it may last as long as they like.
+    fn waits(&mut self) {
+        let from = self.spoken + samples(KEPT);
+        let to = self.sound.len().saturating_sub(samples(KEPT));
+        if !self.spoke && self.looked <= from && from < to {
+            self.sound.drain(from..to);
+        }
+    }
+
+    /// Lets go of what was understood so far, which was of no use. What is
+    /// brief is heard again with what follows: a name is better known so.
+    pub fn forget(&mut self) {
+        self.settled.clear();
+        self.partly.clear();
+        self.told.clear();
+        if self.paused.0 >= samples(BRIEF) && self.asked.is_empty() {
+            self.drops(self.paused.0);
+        }
+    }
+
+    /// The last `long` of what was heard, for another to begin with.
+    pub fn last(&self, long: usize) -> Vec<f32> {
+        self.sound[self.sound.len().saturating_sub(long)..].to_vec()
+    }
+
+    /// What was heard up to there is done with.
+    fn drops(&mut self, upto: usize) {
+        self.sound.drain(..upto);
+        self.looked = self.looked.saturating_sub(upto);
+        self.spoken = self.spoken.saturating_sub(upto);
+        self.paused = Default::default();
     }
 
     /// Has all of it deciphered, for the end to be known if this is it.
@@ -460,17 +529,18 @@ impl Saying {
         self.rest = Some(Instant::now() + took * 2);
         match self.asked.remove(at).1 {
             Why::Glance => {
-                if worded(&what.text) {
+                self.wordless = !worded(&what.text);
+                if !self.wordless {
                     self.partly = joined(&[&self.settled, &self.paused.1.text, &what.text]);
                 }
             }
             Why::Pause { upto } => {
-                if upto >= samples(LONG) && self.asked.is_empty() && worded(&what.text) {
-                    self.settled = joined(&[&self.settled, &what.text]);
-                    self.sound.drain(..upto);
-                    self.looked = self.looked.saturating_sub(upto);
-                    self.spoken = self.spoken.saturating_sub(upto);
-                    self.paused = Default::default();
+                if upto >= samples(LONG) && self.asked.is_empty() {
+                    // Music and noise too: they would be kept without end.
+                    if worded(&what.text) {
+                        self.settled = joined(&[&self.settled, &what.text]);
+                    }
+                    self.drops(upto);
                 } else {
                     self.paused = (upto, what);
                 }
@@ -756,6 +826,95 @@ mod tests {
         let all: Vec<String> = (1..=30).map(|word| word.to_string()).collect();
         assert_eq!(saying.partly, all.join(" "));
         assert_eq!(saying.end(&mut deciphering).0, all.join(" "));
+    }
+
+    /// What a sound that is never a word leaves, `pausing` every four seconds
+    /// or never.
+    fn noise(pausing: bool, doubted: bool) -> (Saying, Deciphering) {
+        let mut deciphering =
+            Deciphering::start(|_, _| Understood::default()).expect("a thread");
+        let mut saying = Saying::new(Vec::new(), None);
+        saying.doubted = doubted;
+        for second in 0..300 {
+            for tenth in 0..10 {
+                let pauses = pausing && second % 4 == 3 && tenth > 6;
+                saying.hear(&vec![0.1; SECOND / 10], !pauses, pauses, &mut deciphering);
+                // As long as it takes for the text to come.
+                while !saying.asked.is_empty() {
+                    std::thread::sleep(Duration::from_micros(100));
+                    saying.hear(&[], false, false, &mut deciphering);
+                }
+                saying.rest = None;
+                let kept = saying.sound.len() / SECOND;
+                assert!(kept < 20, "{kept} s are kept after {second}");
+            }
+        }
+        (saying, deciphering)
+    }
+
+    #[test]
+    fn a_sound_without_words_is_not_kept_without_end() {
+        for (pausing, doubted) in [(true, false), (false, false), (true, true), (false, true)] {
+            let (mut saying, mut deciphering) = noise(pausing, doubted);
+            // Who speaks at last is heard.
+            deciphering = words_after(deciphering);
+            say(&mut saying, 7, &mut deciphering);
+            assert_eq!(saying.end(&mut deciphering).0.split(' ').next_back(), Some("7"));
+        }
+    }
+
+    /// The same threads can't understand otherwise: others can.
+    fn words_after(before: Deciphering) -> Deciphering {
+        let mut after = words();
+        after.last = before.last;
+        after
+    }
+
+    #[test]
+    fn a_long_silence_is_not_kept_and_what_follows_is_heard() {
+        let mut deciphering = words();
+        let mut saying = Saying::new(vec![1.0; SECOND], None);
+        pause(&mut saying, &mut deciphering);
+        for _ in 0..600 {
+            saying.hear(&vec![0.0; SECOND / 10], false, true, &mut deciphering);
+        }
+        assert!(saying.sound.len() <= 4 * SECOND, "{} s", saying.sound.len() / SECOND);
+        // Its two ends are there: a word isn't joined to the next.
+        assert_eq!(saying.sound[SECOND..].len() % SECOND, 0);
+        say(&mut saying, 3, &mut deciphering);
+        assert_eq!(saying.end(&mut deciphering).0, "1 3");
+    }
+
+    #[test]
+    fn what_may_not_be_for_it_is_deciphered_at_the_pauses_only() {
+        let mut deciphering = words();
+        let mut saying = Saying::new(vec![1.0; SECOND], None);
+        saying.doubted = true;
+        say(&mut saying, 2, &mut deciphering);
+        assert_eq!(deciphering.last, 0, "nothing is looked at while they speak");
+        pause(&mut saying, &mut deciphering);
+        assert_eq!(deciphering.last, 1);
+        let mut told = None;
+        while told.is_none() {
+            told = saying.hear(&[], false, false, &mut deciphering);
+        }
+        assert_eq!(told.as_deref(), Some("1 2"));
+        // It wasn't: the next words are heard without them.
+        saying.forget();
+        say(&mut saying, 3, &mut deciphering);
+        assert_eq!(saying.end(&mut deciphering).0, "3");
+    }
+
+    #[test]
+    fn little_is_heard_again_with_what_follows_it() {
+        let mut deciphering = words();
+        let mut saying = Saying::new(vec![1.0; SECOND], None);
+        saying.doubted = true;
+        saying.hear(&vec![0.0; SECOND / 4], false, true, &mut deciphering);
+        while saying.hear(&[], false, false, &mut deciphering).is_none() {}
+        saying.forget();
+        assert_eq!(saying.sound.len(), SECOND * 5 / 4);
+        assert_eq!(saying.end(&mut deciphering).0, "1");
     }
 
     #[test]

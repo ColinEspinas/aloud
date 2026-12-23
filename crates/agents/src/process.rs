@@ -8,6 +8,7 @@
 //! environment or on its input, never among its arguments, which other
 //! programs of the computer can read.
 
+use crate::memory;
 use futures::channel::mpsc;
 use std::{
     ffi::OsString,
@@ -58,6 +59,12 @@ pub trait Runner {
         &self,
         launch: &Launch,
     ) -> io::Result<(Box<dyn Process>, mpsc::UnboundedReceiver<Heard>)>;
+
+    /// Where Claude keeps what it noted of the user, when it is to be read:
+    /// nowhere, for a program that isn't the real one.
+    fn memory(&self) -> Option<PathBuf> {
+        None
+    }
 }
 
 /// The application's runner: the real program, on the `PATH` of the user's
@@ -71,6 +78,10 @@ impl Runner for System {
     ) -> io::Result<(Box<dyn Process>, mpsc::UnboundedReceiver<Heard>)> {
         let (running, heard) = Running::start(launch)?;
         Ok((Box::new(running), heard))
+    }
+
+    fn memory(&self) -> Option<PathBuf> {
+        if memory::is_off() { None } else { memory::claude_folder() }
     }
 }
 

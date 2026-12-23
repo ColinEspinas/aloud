@@ -292,6 +292,32 @@ pub enum Way {
     Lands(Box<Lands>),
 }
 
+/// How long what is at `middle` and goes at `speed` is still on one of the
+/// screens, `AHEAD` at most: thrown fast, it would be far out of them, and what
+/// little it goes down would send it to the lower corner.
+fn on_screen_for(middle: Spot, speed: Spot, screens: &[Screen]) -> f32 {
+    let within = |screen: &Screen| {
+        let whole = screen.whole;
+        let (mut enters, mut leaves) = (0f32, AHEAD);
+        for (at, goes, from, long) in
+            [(middle.0, speed.0, whole.x, whole.width), (middle.1, speed.1, whole.y, whole.height)]
+        {
+            let (from, to) = (from as f32, (from + long) as f32);
+            if goes == 0. {
+                if at < from || at > to {
+                    return None;
+                }
+                continue;
+            }
+            let (one, other) = ((from - at) / goes, (to - at) / goes);
+            enters = enters.max(one.min(other));
+            leaves = leaves.min(one.max(other));
+        }
+        (enters <= leaves).then_some(leaves)
+    };
+    screens.iter().filter_map(within).fold(0., f32::max)
+}
+
 /// Where the bar goes when it is let go of, of all the places of all the
 /// screens: its middle is at `middle` and goes at `speed`, in the pixels of
 /// the desktop. It is as large as `long`, in points, and would have gone to
@@ -303,7 +329,8 @@ pub fn nearest(
     screens: &[Screen],
     was: Option<(usize, Place)>,
 ) -> Option<(usize, Place)> {
-    let thrown = (middle.0 + speed.0 * AHEAD, middle.1 + speed.1 * AHEAD);
+    let ahead = on_screen_for(middle, speed, screens);
+    let thrown = (middle.0 + speed.0 * ahead, middle.1 + speed.1 * ahead);
     let far = |(on, place): (usize, Place)| {
         let Screen { free, scale, .. } = screens[on];
         let part = part(place);
@@ -433,6 +460,12 @@ mod tests {
         // Thrown, it is where the hand sent it.
         assert_eq!(goes((1700., 600.), (0., 4000.)), (0, Place::Bottom));
         assert_eq!(goes((3200., 300.), (5000., 0.)), (1, Place::Left));
+        // Fast, it stops where it leaves the screens: what little it goes
+        // down doesn't send it to the lower corner.
+        let flick = (52_000., 10_000.);
+        assert_eq!(nearest((3280., 450.), flick, BALL, &both[..1], None), Some((0, Place::Right)));
+        assert_eq!(goes((3280., 450.), flick).0, 1);
+        assert_eq!(goes((1700., 600.), (-60_000., -60_000.)), (0, Place::Top));
         // Between two, it stays with the one it had.
         let half = (1720., 690.);
         for was in [Place::Top, Place::Bottom] {

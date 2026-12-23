@@ -43,6 +43,12 @@ pub fn is_down(_: Key) -> bool {
     false
 }
 
+pub fn lets_another_answer() {}
+
+pub fn reduces_motion() -> bool {
+    false
+}
+
 pub fn screens() -> Vec<Screen> {
     Vec::new()
 }

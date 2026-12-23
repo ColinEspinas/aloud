@@ -33,6 +33,8 @@ done
 iconutil -c icns "$icons" -o "$app/Contents/Resources/Aloud.icns"
 rm -rf "$(dirname "$icons")"
 # Without a word on the microphone, macOS ends an application that opens it.
+# Before 14.2 it wouldn't start: what opens the microphone (cpal) asks the
+# system for a call that isn't there (AudioHardwareCreateProcessTap).
 cat > "$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -64,17 +66,20 @@ cat > "$app/Contents/Info.plist" <<EOF
         <string>fr</string>
     </array>
     <key>LSMinimumSystemVersion</key>
-    <string>14.0</string>
+    <string>14.2</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSMicrophoneUsageDescription</key>
     <string>To hear what you say to your agent. The sound is understood on this Mac.</string>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>To write down what the others say, when you ask for notes. The sound is understood on this Mac, and isn't kept.</string>
 </dict>
 </plist>
 EOF
 mkdir -p "$app/Contents/Resources/fr.lproj"
 cat > "$app/Contents/Resources/fr.lproj/InfoPlist.strings" <<EOF
 "NSMicrophoneUsageDescription" = "Pour entendre ce que vous dites à votre agent. Le son est compris sur ce Mac.";
+"NSAudioCaptureUsageDescription" = "Pour écrire ce que disent les autres, quand vous demandez des notes. Le son est compris sur ce Mac et n'est pas gardé.";
 EOF
 plutil -lint "$app/Contents/Info.plist"
 codesign --force --sign - "$app"

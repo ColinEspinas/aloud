@@ -10,6 +10,9 @@
 //! that what is under it moves with it, and gives the room back the same
 //! way, from the keyboard too. It keeps whether it is open
 //! itself, under its id: what holds it only says how it starts.
+//!
+//! [`Collapsible::inline`] is the recipe's other look: a trigger that sits on
+//! a line of text, as wide as its words.
 
 use crate::{
     ActiveTheme as _, IconName, focus,
@@ -18,7 +21,7 @@ use crate::{
 };
 use gpui::{
     AnyElement, App, ElementId, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement, RenderOnce, SharedString, StatefulInteractiveElement as _, Styled as _,
+    ParentElement, RenderOnce, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
     Transformation, Window, canvas, div, percentage, prelude::FluentBuilder as _, px, svg,
 };
 use std::sync::Arc;
@@ -28,6 +31,8 @@ const ROW: f32 = 44.;
 /// The line the label's first line, the words and the caret share.
 const LINE: f32 = 24.;
 const CARET: f32 = 15.;
+/// How far the trigger that sits on a line reaches past its words.
+const BLEED: f32 = 6.;
 
 #[derive(IntoElement)]
 pub struct Collapsible {
@@ -35,6 +40,7 @@ pub struct Collapsible {
     label: SharedString,
     meta: Option<SharedString>,
     starts_open: bool,
+    inline: bool,
     inset: f32,
     children: Vec<AnyElement>,
 }
@@ -46,6 +52,7 @@ impl Collapsible {
             label: label.into(),
             meta: None,
             starts_open: false,
+            inline: false,
             inset: 10.,
             children: Vec::new(),
         }
@@ -60,6 +67,15 @@ impl Collapsible {
     /// Open the first time it is drawn.
     pub fn starts_open(mut self, open: bool) -> Self {
         self.starts_open = open;
+        self
+    }
+
+    /// A trigger on a line of text: its caret, its label, and the quiet words
+    /// after it, no wider than they are. What is folded is as wide as what is
+    /// around it.
+    pub fn inline(mut self) -> Self {
+        self.inline = true;
+        self.inset = 0.;
         self
     }
 
@@ -102,8 +118,19 @@ impl RenderOnce for Collapsible {
         let keys = focus::handle(&self.id, true, window, cx);
         let ringed = focus::shows(&keys, window);
 
-        let trigger = div()
-            .id(part("trigger"))
+        let toggle = {
+            let open = open.clone();
+            move |_: &mut Window, cx: &mut App| {
+                open.update(cx, |open, cx| {
+                    *open = !*open;
+                    cx.notify();
+                })
+            }
+        };
+        let trigger = focus::read(div().id(part("trigger")), toggle.clone())
+            .role(Role::Button)
+            .aria_label(self.label.clone())
+            .aria_expanded(is_open)
             .track_focus(&keys)
             .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
             .relative()
@@ -111,64 +138,83 @@ impl RenderOnce for Collapsible {
                 trigger.child(focus::inset_ring(tokens::RADIUS_CHIP, colors.accent))
             })
             .flex()
-            .items_start()
-            .gap(px(10.))
-            .min_h(px(ROW))
-            .py(px(10.))
-            .px(px(self.inset))
             .cursor_pointer()
             .text_size(px(tokens::TEXT_SM))
             .bg(motion::faded(colors.hover, hovered))
             .active(|trigger| trigger.bg(colors.hover_2))
             .on_hover(on_hover)
-            .on_click(move |_, _, cx| {
-                open.update(cx, |open, cx| {
-                    *open = !*open;
-                    cx.notify();
-                })
-            })
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .min_h(px(LINE))
-                    .line_height(px(LINE))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(colors.ink)
-                    .child(self.label),
-            )
-            .when_some(self.meta, |trigger, meta| {
-                trigger.child(
-                    div()
-                        .flex_none()
-                        .line_height(px(LINE))
-                        .text_size(px(tokens::TEXT_XS))
-                        .text_color(colors.ink_2)
-                        .child(meta),
-                )
-            })
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .justify_center()
-                    .h(px(LINE))
-                    .child(
-                        svg()
-                            .path(IconName::CaretRight.path())
-                            .flex_none()
-                            .size(px(CARET))
+            .on_click(move |_, window, cx| toggle(window, cx));
+        let caret = svg()
+            .path(IconName::CaretRight.path())
+            .flex_none()
+            .size(px(CARET))
+            .text_color(colors.ink_3)
+            .with_transformation(Transformation::rotate(percentage(turn * 0.25)));
+        let trigger = if self.inline {
+            trigger
+                .items_center()
+                .gap(px(tokens::SPACE_1))
+                .max_w_full()
+                .ml(px(-BLEED))
+                .px(px(BLEED))
+                .py(px(tokens::SPACE_1))
+                .rounded(px(tokens::RADIUS_CONTROL))
+                .text_color(colors.ink_2)
+                .child(caret)
+                .child(div().flex_none().child(self.label))
+                .when_some(self.meta, |trigger, meta| {
+                    trigger.child(
+                        div()
+                            .min_w_0()
+                            .truncate()
                             .text_color(colors.ink_3)
-                            .with_transformation(Transformation::rotate(percentage(turn * 0.25))),
-                    ),
-            );
+                            .child(meta),
+                    )
+                })
+        } else {
+            trigger
+                .items_start()
+                .gap(px(10.))
+                .min_h(px(ROW))
+                .py(px(10.))
+                .px(px(self.inset))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h(px(LINE))
+                        .line_height(px(LINE))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(colors.ink)
+                        .child(self.label),
+                )
+                .when_some(self.meta, |trigger, meta| {
+                    trigger.child(
+                        div()
+                            .flex_none()
+                            .line_height(px(LINE))
+                            .text_size(px(tokens::TEXT_XS))
+                            .text_color(colors.ink_2)
+                            .child(meta),
+                    )
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .h(px(LINE))
+                        .child(caret),
+                )
+        };
 
         let folded = room <= 0. && !is_open;
         div()
             .flex()
             .flex_col()
             .min_w_0()
+            .when(self.inline, |collapsible| collapsible.items_start())
             .child(trigger)
             .when(!folded, |collapsible| {
                 collapsible.child(
@@ -178,6 +224,7 @@ impl RenderOnce for Collapsible {
                     // control at its edge reaches past it.
                     div()
                         .relative()
+                        .w_full()
                         .when(room < 1., |region| region.overflow_hidden())
                         .h(px(measured * room))
                         .opacity(fade)

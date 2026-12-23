@@ -17,13 +17,17 @@ use crate::{
 };
 use gpui::{
     App, ClickEvent, ElementId, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
-    ParentElement as _, Pixels, RenderOnce, SharedString, StatefulInteractiveElement as _,
+    ParentElement as _, Pixels, RenderOnce, Role, SharedString, StatefulInteractiveElement as _,
     Styled as _, Window, anchored, canvas, div, point, prelude::FluentBuilder as _, px,
 };
 use std::{rc::Rc, sync::Arc};
 
 const HEIGHT: f32 = 32.;
 const INSET: f32 = 10.;
+/// Of the small one, whose list has lower rows too.
+const SMALL: f32 = 28.;
+const SMALL_INSET: f32 = 8.;
+const SMALL_ROW: f32 = 26.;
 /// The room between the trigger and its list.
 const GAP: f32 = 4.;
 /// A list is never narrower than this, however narrow its trigger.
@@ -35,10 +39,13 @@ type ChangeHandler = Rc<dyn Fn(usize, &mut Window, &mut App) + 'static>;
 #[derive(IntoElement)]
 pub struct Select {
     id: ElementId,
+    name: Option<SharedString>,
     options: Vec<SharedString>,
     selected: usize,
     width: Pixels,
     fill: bool,
+    small: bool,
+    subtle: bool,
     placeholder: SharedString,
     on_change: Option<ChangeHandler>,
 }
@@ -49,10 +56,13 @@ impl Select {
     pub fn new(id: impl Into<ElementId>, selected: usize, width: Pixels) -> Self {
         Self {
             id: id.into(),
+            name: None,
             options: Vec::new(),
             selected,
             width,
             fill: false,
+            small: false,
+            subtle: false,
             placeholder: SharedString::default(),
             on_change: None,
         }
@@ -61,6 +71,24 @@ impl Select {
     /// Fills the width it is given rather than its own.
     pub fn fill(mut self) -> Self {
         self.fill = true;
+        self
+    }
+
+    /// fndn's `sm`: as high as a small button.
+    pub fn small(mut self) -> Self {
+        self.small = true;
+        self
+    }
+
+    /// fndn's `subtle`: a quiet fill with no edge, for many in a row.
+    pub fn subtle(mut self) -> Self {
+        self.subtle = true;
+        self
+    }
+
+    /// What a screen reader calls it: what is beside it isn't part of it.
+    pub fn named(mut self, name: impl Into<SharedString>) -> Self {
+        self.name = Some(name.into());
         self
     }
 
@@ -88,6 +116,11 @@ impl RenderOnce for Select {
         let shadows = cx.theme().shadows();
         let part =
             |name: &'static str| ElementId::NamedChild(Arc::new(self.id.clone()), name.into());
+        let (high, inset, radius, text, row) = if self.small {
+            (SMALL, SMALL_INSET, tokens::RADIUS_CHIP, tokens::TEXT_SM, SMALL_ROW)
+        } else {
+            (HEIGHT, INSET, tokens::RADIUS_CONTROL, tokens::TEXT_MD, OptionRow::HEIGHT_MD)
+        };
         let open = window.use_keyed_state(part("open"), cx, |_, _| false);
         let is_open = *open.read(cx);
         let trigger_at = window.use_keyed_state(part("trigger-at"), cx, |_, _| None);
@@ -184,6 +217,8 @@ impl RenderOnce for Select {
                 colors.surface,
                 focus::field_ring(colors.accent, colors.accent_tint),
             )
+        } else if self.subtle {
+            (mix(colors.inset, colors.hover, hovered), Vec::new())
         } else {
             (
                 mix(colors.field, colors.hover, hovered),
@@ -198,8 +233,16 @@ impl RenderOnce for Select {
         } else {
             self.width
         };
+        // The keys stay on it while they go through the list: a screen reader
+        // says the option they are on.
+        let read = pointed.read(cx).filter(|_| is_open).and_then(|at| self.options.get(at));
+        let read = read.or(value.as_ref()).unwrap_or(&self.placeholder).clone();
         let trigger = div()
             .id(part("trigger"))
+            .role(Role::ComboBox)
+            .when_some(self.name, |trigger, name| trigger.aria_label(name))
+            .aria_value(read)
+            .aria_expanded(is_open)
             .track_focus(&keys)
             .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
             .on_key_down(on_key)
@@ -208,14 +251,14 @@ impl RenderOnce for Select {
             .justify_between()
             .gap(px(6.))
             .w_full()
-            .h(px(HEIGHT))
-            .pl(px(INSET))
+            .h(px(high))
+            .pl(px(inset))
             // The caret's side is 2px tighter than the text's.
-            .pr(px(INSET - 2.))
-            .rounded(px(tokens::RADIUS_CONTROL))
+            .pr(px(inset - 2.))
+            .rounded(px(radius))
             .bg(fill)
-            .elevated(px(tokens::RADIUS_CONTROL), shadow)
-            .text_size(px(tokens::TEXT_MD))
+            .elevated(px(radius), shadow)
+            .text_size(px(text))
             .text_color(colors.ink)
             .cursor_pointer()
             .on_hover(on_hover)
@@ -225,6 +268,10 @@ impl RenderOnce for Select {
             // Pressed, a trigger darkens.
             .when(!is_open, |trigger| {
                 trigger.active(|style| style.bg(colors.hover_2))
+            })
+            .map(|trigger| {
+                let toggle = set_open(!is_open);
+                focus::read(trigger, move |window, cx| toggle(window, cx))
             })
             .on_click({
                 let toggle = set_open(!is_open);
@@ -255,7 +302,7 @@ impl RenderOnce for Select {
 
         let list = (shown > 0.).then(|| {
             let close = set_open(false);
-            let list = GlideList::new(part("options"), px(OptionRow::HEIGHT_MD))
+            let list = GlideList::new(part("options"), px(row))
                 .radius(px(OptionRow::RADIUS))
                 .max_height(px(MAX_LIST_HEIGHT - 8.));
             // Opened from the keyboard, the highlight is where the keys put
@@ -283,7 +330,8 @@ impl RenderOnce for Select {
                     list.row(
                         ("option-slot", index),
                         OptionRow::new(("option", index), label.clone())
-                            .height(OptionRow::HEIGHT_MD)
+                            .chosen(chosen)
+                            .height(row)
                             .when(chosen, |row| {
                                 row.meta(Icon::new(IconName::Check).size(px(13.)).color(colors.ink))
                             })
@@ -304,11 +352,12 @@ impl RenderOnce for Select {
                     .snap_to_window_with_margin(px(8.))
                     .offset(point(
                         px(0.),
-                        px(HEIGHT + GAP) - motion::popup_shift(shown, cx),
+                        px(high + GAP) - motion::popup_shift(shown, cx),
                     ))
                     .child(
                         div()
                             .id(part("list"))
+                            .role(Role::ListBox)
                             .occlude()
                             .min_w(width.max(px(MIN_LIST_WIDTH)))
                             .p(px(tokens::SPACE_1))

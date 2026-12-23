@@ -187,6 +187,14 @@ impl Reader<'_> {
         read
     }
 
+    /// Whether what is between the braces here is only words and commas.
+    fn is_of_ends(&self) -> bool {
+        let inside = self.text[self.at + 1..].iter().take_while(|letter| **letter != '}');
+        let inside: String = inside.collect();
+        inside.contains(',')
+            && inside.chars().all(|letter| letter.is_alphanumeric() || ",._-*".contains(letter))
+    }
+
     fn word(&mut self) -> Read<Word> {
         let mut word = Word {
             quoted: matches!(self.peek(), Some('\'' | '"' | '$')),
@@ -195,6 +203,16 @@ impl Reader<'_> {
         let from = self.at;
         while let Some(letter) = self.peek() {
             match letter {
+                // The several ends of a name, as other shells write them.
+                '{' if self.at > from && !word.quoted && self.is_of_ends() => {
+                    while let Some(letter) = self.peek() {
+                        self.at += 1;
+                        word.text.push(letter);
+                        if letter == '}' {
+                            break;
+                        }
+                    }
+                }
                 ' ' | '\t' | '\r' | '\n' | ';' | '&' | '|' | ')' | '<' | '>' | ',' | '{' | '}'
                 | ']' => break,
                 // Of a value being given, and not of an option.

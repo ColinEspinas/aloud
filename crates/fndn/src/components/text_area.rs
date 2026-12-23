@@ -29,7 +29,8 @@ use gpui::{
     ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle,
     Focusable, GlobalElementId, InspectorElementId, InteractiveElement as _, IntoElement,
     KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad,
-    ParentElement as _, Pixels, Point, Render, ScrollEvent, SharedString, Size, Style, Styled as _,
+    ParentElement as _, Pixels, Point, Render, Role, ScrollEvent, SharedString, Size,
+    StatefulInteractiveElement as _, Style, Styled as _,
     Task, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine, div, fill,
     point, px, relative, size,
 };
@@ -197,6 +198,7 @@ pub struct TextArea {
     focus_handle: FocusHandle,
     content: SharedString,
     placeholder: SharedString,
+    name: Option<SharedString>,
     /// In bytes of `content`, always on character boundaries.
     selected_range: Range<usize>,
     /// The caret is at the start of the selection instead of its end.
@@ -253,6 +255,7 @@ impl TextArea {
             focus_handle: cx.focus_handle().tab_stop(true),
             content: SharedString::default(),
             placeholder: SharedString::default(),
+            name: None,
             selected_range: 0..0,
             selection_reversed: false,
             marked_range: None,
@@ -273,6 +276,12 @@ impl TextArea {
     pub fn placeholder(mut self, placeholder: impl Into<SharedString>) -> Self {
         self.placeholder = placeholder.into();
         self
+    }
+
+    /// What a screen reader calls it, its placeholder unless told: a title
+    /// beside it isn't part of it.
+    pub fn set_name(&mut self, name: impl Into<SharedString>) {
+        self.name = Some(name.into());
     }
 
     /// Changes what the empty area shows.
@@ -931,6 +940,11 @@ impl EntityInputHandler for TextArea {
 impl Render for TextArea {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
+            .id(("text-area", cx.entity_id()))
+            .role(Role::MultilineTextInput)
+            .aria_label(self.name.as_ref().unwrap_or(&self.placeholder).clone())
+            .aria_placeholder(self.placeholder.clone())
+            .aria_value(self.content.clone())
             .w_full()
             .key_context(KEY_CONTEXT)
             .track_focus(&self.focus_handle)

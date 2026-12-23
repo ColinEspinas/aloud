@@ -6,15 +6,18 @@
 
 use crate::{
     acting, approval,
+    beside::{self, Beside},
     consent::Consent,
-    french, instructions,
+    french, instructions, kept,
     settings::{Asks, Pace, Settings, Voice},
     subtitles,
+    library::{Entry, Finder, Meant},
     talk::{Act, Status, Talk, View},
+    under_way::{News, Notes, Peek, UnderWay},
 };
 use agents::{
-    AgentKind, Answer, Ask, ConfigOption, Event, Login, Message, Question, Said, Session, Setup,
-    System,
+    AgentKind, Answer, Ask, ConfigOption, Event, Login, Message, Past, Question, Runner, Said,
+    Session, Setup, System,
     install::{self, Https},
     sign_in,
 };
@@ -26,11 +29,11 @@ use screen::{
     marks::Mark,
     picture::Sharpness,
     quiet::Quiet,
-    script::{Part, Splitter},
+    script::{Part, Splitter, Step},
 };
 use speech::{
     audio::{Audio, Chosen, Happened, Trouble},
-    hearing::{self, Clean, Heard, Listen},
+    hearing::{self, Clean, Heard, Key, Listen},
     models::{Model, Models},
     turns::Patience,
     voices::{Failure, Floor, Say, Spoken, elevenlabs, local, natural},
@@ -43,7 +46,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc::{Receiver, RecvTimeoutError, Sender, channel},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 /// What the window asks for.
@@ -59,6 +62,8 @@ pub enum Command {
     InstallAgent,
     DownloadModels,
     SignIn,
+    /// Starts the agent again, and goes on with the conversation.
+    TryAgain,
     /// Forgets the conversation, and starts another.
     Anew,
     /// Says a sentence, for the user to hear the voice chosen.
@@ -76,6 +81,36 @@ pub enum Command {
     Unmark(Option<u64>),
     /// Whether the rest of what is written can be asked for out loud.
     Offers(bool),
+    /// The key is down: what is said counts from now on, if it is held. Or it
+    /// was for something else, and nothing was said with it.
+    Pressing(bool),
+    /// The key is held to talk, or let go of.
+    Held(bool),
+    /// The key was pressed once: quiet, or listening again.
+    Quiet,
+    /// Ends one of what is under way, by its number.
+    End(u64),
+    /// Brings what it is about to the front.
+    ShowMe(u64),
+    /// Puts back what was before the last thing told in [`Shown::news`], by its
+    /// number.
+    Undo(u64),
+    /// Shows what it sees of its window for as long as the user looks at it.
+    Peek(Option<u64>),
+    /// Writes down what is said around the user, from now on.
+    TakeNotes,
+    /// What the user jots down while that goes on.
+    Jot(String),
+    /// Takes up a conversation of before, by its id.
+    GoOn(String),
+    /// Gives one the title the user wants.
+    Rename(String, String),
+    /// Deletes one for good, even the one going on.
+    Delete(String),
+    /// What it remembers, as the user corrected it.
+    Remembers(Vec<String>),
+    /// Does the step a lesson is at instead of the user, by its number.
+    DoIt(u64),
 }
 
 /// How far the agent is from being talked to.
@@ -150,14 +185,48 @@ pub struct Shown {
     pub marks: Vec<Mark>,
     /// Where there is room on the screen for what is written.
     pub room: Option<Quiet>,
-    /// How many times the user said how they want to be answered, and the
-    /// last: in writing, or aloud. The settings follow it.
-    pub switched: (u64, bool),
+    /// The settings changed by saying it, numbered from one, the last ones:
+    /// those of the window follow, with [`crate::own::changed`].
+    pub set: Vec<(u64, serde_json::Map<String, serde_json::Value>)>,
+    /// What goes on beside the conversation, the oldest first.
+    pub under_way: Vec<UnderWay>,
+    pub peek: Option<Peek>,
+    /// Which of them asks what is asked, when it isn't the conversation.
+    pub asks_for: Option<u64>,
+    /// What it says by itself. Whoever tells it takes it back once it is old.
+    pub news: Option<News>,
+    /// What was just said and jotted down, while notes are taken.
+    pub notes: Option<Notes>,
+    /// The last of what was before, the newest first.
+    pub earlier: Vec<Entry>,
+    /// The conversation going on, which isn't one of them, once something was
+    /// said in it.
+    pub goes_on: Option<Entry>,
+    /// What the user asked it to remember, a line each.
+    pub remembers: Arc<[String]>,
+    /// The user is in a call: it keeps quiet, and may offer to take notes.
+    pub in_call: bool,
+    /// The key is held: what is said goes as it is let go of.
+    pub held: bool,
+    /// It hears nothing that is for it until it is called by its name, or its
+    /// key is held.
+    pub dozes: bool,
+}
+
+impl Shown {
+    /// Whether others are there, or notes are taken: what it says is written,
+    /// not to be heard by them nor written down.
+    pub fn is_among_others(&self) -> bool {
+        self.in_call || self.notes.is_some()
+    }
 }
 
 /// Where the engine keeps what it downloads, and where it left off.
 #[derive(Clone, Debug)]
 pub struct Places {
+    /// The folder of the application: what was said before is in it, and what
+    /// it remembers.
+    pub home: PathBuf,
     pub models: PathBuf,
     pub agents: PathBuf,
     /// The conversation it begins with, by the id the agent gave it: a new
@@ -182,6 +251,15 @@ enum Input {
     SignedIn(bool),
     Devices(Happened),
     Screen(doer::Happened),
+    /// To what goes on beside the conversation, by its number.
+    Beside(u64, beside::Happened),
+    /// The same, to what is waited for.
+    Waits(u64, waiting::Happened),
+    /// What was before.
+    Earlier(Vec<Entry>),
+    /// The conversation the user means.
+    Found(Box<Finder>, Meant),
+    Noting(noting::Happened),
 }
 
 /// The conversation, from the window.
@@ -233,7 +311,7 @@ impl Engine {
             .as_ref()
             .map(|audio| audio.player.playing())
             .unwrap_or_default();
-        let doer = machine.and_then(|machine| {
+        let doer = machine.clone().and_then(|machine| {
             let told = told.clone();
             Doer::start(machine, move |happened| {
                 let _ = told.send(Input::Screen(happened));
@@ -247,46 +325,15 @@ impl Engine {
             .name("conversation".into())
             .spawn(move || {
                 let mut running = Running {
-                    told: telling,
                     shown: showing,
                     changed: Box::new(changed),
                     audio: playing,
-                    models: Models::new(&places.models),
-                    places,
-                    talk: Talk::default(),
-                    settings,
                     key,
-                    floor: Floor::default(),
                     listen,
                     answering,
-                    local: None,
-                    natural: None,
-                    elevenlabs: None,
-                    to_get: Vec::new(),
-                    failing: None,
-                    voiced: (0, Voice::Computer),
-                    given: (0, 0.),
-                    session: None,
-                    runs: 0,
-                    logins: Vec::new(),
-                    done: None,
-                    silent: None,
-                    trial: TRIALS,
-                    trying: false,
                     doer,
-                    splitter: Splitter::default(),
-                    steps: 0,
-                    finishing: false,
-                    finished: None,
-                    asked: None,
-                    looks: 0,
-                    told_writes: false,
-                    first_writes: false,
-                    watching: false,
-                    consent: Consent::default(),
-                    question: None,
-                    waiting: VecDeque::new(),
-                    next: Shown::default(),
+                    machine,
+                    ..Running::new(telling, places, settings)
                 };
                 running.run(&receiver);
             })?;
@@ -369,6 +416,10 @@ const TRIED_AGAIN: Duration = Duration::from_secs(60);
 /// place of its last words: longer than between two pieces of an answer.
 const SILENT: Duration = Duration::from_millis(700);
 
+/// How often it is seen whether the user left for long enough. By the clock:
+/// the computer may have slept.
+const LOOKED_AT: Duration = Duration::from_secs(30);
+
 /// The turns of the sentences tried are far above the conversation's: the
 /// two are never taken for one another.
 const TRIALS: u64 = 1 << 40;
@@ -398,7 +449,15 @@ struct Running {
     voiced: (u64, Voice),
     /// How many seconds of sound a turn was given.
     given: (u64, f32),
+    /// Runs the agent's program, and finds it.
+    runner: Box<dyn Runner>,
+    finds: fn(AgentKind) -> Option<PathBuf>,
     session: Option<Session>,
+    /// The conversation the agent's program takes up as it starts.
+    past: Option<Past>,
+    /// It was started again by itself, and hasn't answered since: once is
+    /// enough.
+    restarted: bool,
     /// The number of the agent's program.
     runs: u64,
     logins: Vec<Login>,
@@ -411,6 +470,18 @@ struct Running {
     trying: bool,
     /// Does what the agent writes on the screen.
     doer: Option<Doer>,
+    machine: Option<Arc<dyn Machine>>,
+    /// The work done behind the user's window, and the window it is in as a
+    /// computer of its own.
+    beside: Beside,
+    only: Box<dyn Fn(isize) -> Option<Arc<dyn Machine>>>,
+    aside: aside::Aside,
+    /// What the user learns to do themselves.
+    lesson: Option<lesson::Lesson>,
+    /// What the user is to be told later.
+    waiting_for: waiting::Waiting,
+    /// What they last asked for, in their words.
+    request: Request,
     splitter: Splitter,
     /// The steps of the message being written.
     steps: usize,
@@ -422,9 +493,8 @@ struct Running {
     asked: Option<String>,
     /// The looks that haven't been answered: the last one is waited for.
     looks: usize,
-    /// The agent was last told that its answers are written, and first.
-    told_writes: bool,
-    first_writes: bool,
+    /// How the agent was told to answer.
+    told_how: instructions::Told,
     /// The user's hands are watched, for the agent to give way to them.
     watching: bool,
     /// What the user agreed to, for their task.
@@ -432,10 +502,80 @@ struct Running {
     /// The agent's question that they are asked, and those that come after.
     question: Option<(Question, Ask)>,
     waiting: VecDeque<(Question, Ask)>,
+    /// What of all that is said is for it.
+    attending: attending::Attending,
+    /// What it does by itself.
+    own: own::Own,
+    noting: noting::Noting,
     next: Shown,
 }
 
 impl Running {
+    /// With no window, sound nor screen.
+    fn new(told: Sender<Input>, mut places: Places, settings: Settings) -> Self {
+        let resumes = places.resumes.take();
+        let happens = told.clone();
+        let beside = Beside::new(Arc::new(move |id, happened| {
+            let _ = happens.send(Input::Beside(id, happened));
+        }));
+        let own = own::Own::new(&places, resumes.as_deref());
+        Self {
+            noting: noting::Noting::new(own.library.clone()),
+            own,
+            told,
+            shown: Arc::default(),
+            changed: Box::new(|| ()),
+            audio: None,
+            models: Models::new(&places.models),
+            past: resumes.map(|session| kept::read(&kept::file(&places.agents), session)),
+            places,
+            talk: Talk::default(),
+            settings,
+            key: String::new(),
+            floor: Floor::default(),
+            listen: Arc::default(),
+            answering: Arc::default(),
+            local: None,
+            natural: None,
+            elevenlabs: None,
+            to_get: Vec::new(),
+            failing: None,
+            voiced: (0, Voice::Computer),
+            given: (0, 0.),
+            runner: Box::new(System),
+            finds: AgentKind::find,
+            session: None,
+            restarted: false,
+            runs: 0,
+            logins: Vec::new(),
+            done: None,
+            silent: None,
+            trial: TRIALS,
+            trying: false,
+            doer: None,
+            machine: None,
+            beside,
+            only: Box::new(screen::only),
+            aside: aside::Aside::default(),
+            lesson: None,
+            waiting_for: waiting::Waiting::default(),
+            request: Request::default(),
+            splitter: Splitter::default(),
+            steps: 0,
+            finishing: false,
+            finished: None,
+            asked: None,
+            looks: 0,
+            told_how: instructions::Told::default(),
+            watching: false,
+            consent: Consent::default(),
+            question: None,
+            waiting: VecDeque::new(),
+            attending: attending::Attending::default(),
+            next: Shown::default(),
+        }
+    }
+
     fn run(&mut self, receiver: &Receiver<Input>) {
         self.settle();
         if self.settings.starts_muted {
@@ -445,21 +585,35 @@ impl Running {
         self.next.missing = self.missing();
         self.see_there();
         self.look_for_card();
+        self.looks_back();
+        self.watches_calls();
+        self.looks_for_left();
         // First, for it to be there first: it takes the longest.
         self.start_agent();
         self.start_hearing();
         self.start_voices();
+        self.attends(Instant::now());
+        self.takes_up_waits();
         self.show();
         loop {
             // Looked at often only while something plays, for its end.
             let plays = self.done.is_some()
                 || self.answering.load(Ordering::Relaxed)
                 || self.talk.sounds();
+            let longest = if self.session.as_ref().is_some_and(Session::awaits) {
+                LOOKED_AT
+            } else {
+                Duration::from_secs(3600)
+            };
+            let longest = self.aside_waits().map_or(longest, |waits| waits.min(longest));
+            let longest = self.noting.waits().map_or(longest, |waits| waits.min(longest));
             let wait = if plays {
                 Duration::from_millis(40)
             } else {
-                self.talk.due().map_or(Duration::from_secs(3600), |due| {
-                    due.saturating_duration_since(Instant::now())
+                let now = Instant::now();
+                let due = self.talk.due().into_iter().chain(self.own.due()).chain(self.attends_at(now)).min();
+                due.map_or(longest, |due| {
+                    due.saturating_duration_since(now).min(longest)
                 })
             };
             match receiver.recv_timeout(wait) {
@@ -476,7 +630,11 @@ impl Running {
             self.act(acts);
             self.notice_quiet();
             self.notice_rest();
+            self.goes_on_aside(Instant::now());
+            self.goes_on_noting(Instant::now());
             self.tidy();
+            self.attends(Instant::now());
+            self.rests(Instant::now());
             self.show();
         }
     }
@@ -498,6 +656,8 @@ impl Running {
     /// What the window reads is what is known now.
     fn show(&mut self) {
         self.next.view = self.talk.view();
+        self.gathers();
+        self.gathers_notes();
         self.next.saying = (self.next.view.status == Status::Speaking)
             .then(|| {
                 subtitles::at(self.talk.said(), self.given.1, self.left(), self.done.is_some())
@@ -598,7 +758,8 @@ impl Running {
         while !self.talk.asks()
             && let Some((question, ask)) = self.waiting.pop_front()
         {
-            let acts = if !acting::is_own(&question) && self.allows(&ask) {
+            let own = acting::is_own(&question) || acting::is_sure(&question);
+            let acts = if !own && self.allows(&ask) {
                 vec![Act::Answer(question, Answer::Allow)]
             } else {
                 self.asks(question, ask, now)
@@ -612,6 +773,8 @@ impl Running {
         let follows = self.talk.follows();
         let goes_on = follows.cut || follows.question.is_some();
         self.consent.begins(said, goes_on);
+        self.request = self.request(said);
+        self.asks_from_now_on(said);
     }
 
     /// Drops what is being done on the screen.
@@ -620,8 +783,10 @@ impl Running {
         self.finishing = false;
         self.finished = None;
         self.steps = 0;
-        self.splitter = Splitter::default();
+        self.own.drops();
+        self.splitter = Splitter::of(self.acting());
         self.next.doing = None;
+        self.lesson = None;
         if let Some(doer) = &self.doer {
             doer.stop();
         }
@@ -629,19 +794,24 @@ impl Running {
 
     fn tell_doer(&self) {
         if let Some(doer) = &self.doer {
-            doer.manners(doer::Manners {
-                pace: match self.settings.pace {
-                    Pace::Calm => doer::Pace::Calm,
-                    Pace::Usual => doer::Pace::Usual,
-                    Pace::Fast => doer::Pace::Fast,
-                },
-                asks: self.settings.asks != Asks::Never,
-                sharpness: match self.settings.agent() {
-                    AgentKind::ClaudeCode => Sharpness::FINE,
-                    _ => Sharpness::USUAL,
-                },
-                pictures: self.session.as_ref().is_some_and(Session::sees),
-            });
+            doer.manners(self.manners(self.session.as_ref().is_some_and(Session::sees)));
+        }
+    }
+
+    /// How the agent goes about the screen, given `pictures` or not.
+    fn manners(&self, pictures: bool) -> doer::Manners {
+        doer::Manners {
+            pace: match self.settings.pace {
+                Pace::Calm => doer::Pace::Calm,
+                Pace::Usual => doer::Pace::Usual,
+                Pace::Fast => doer::Pace::Fast,
+            },
+            asks: self.settings.asks != Asks::Never,
+            sharpness: match self.settings.agent() {
+                AgentKind::ClaudeCode => Sharpness::FINE,
+                _ => Sharpness::USUAL,
+            },
+            pictures,
         }
     }
 
@@ -652,9 +822,10 @@ impl Running {
 
     /// The settings the rules follow.
     fn settle(&mut self) {
-        self.talk.reads = !self.settings.writes;
+        self.talk.reads = !self.writes();
         self.talk.approves_aloud = self.settings.approves_aloud;
         self.talk.language = self.settings.manner.language;
+        screen::private::keep(&self.settings.private);
     }
 
     fn hear(&self, listen: Listen) {
@@ -724,7 +895,8 @@ impl Running {
         }));
         // A short phrase says too little of the language it is in.
         self.hear(Listen::Language(self.settings.manner.language));
-        self.hear(Listen::Muted(self.next.muted));
+        self.hear(Listen::Muted(self.is_deaf()));
+        self.hear(Listen::Called(self.called()));
     }
 
     fn start_voices(&mut self) {
@@ -742,6 +914,7 @@ impl Running {
         let who = self.settings.who();
         // It holds much of the card's memory: not while nothing is said.
         let holds = who == Voice::Natural && !self.settings.writes;
+        let stays = holds && self.natural.is_some();
         self.natural = match self.natural.take() {
             // It takes a moment to load.
             Some(natural) if holds => Some(natural),
@@ -767,6 +940,13 @@ impl Running {
         self.voiced = (0, Voice::Computer);
         self.talk.voice_changed();
         self.tell_manner();
+        // Until another is known to work, this computer's own is ready.
+        if !stays
+            && !self.settings.writes
+            && let Some(local) = &self.local
+        {
+            let _ = local.send(Say::Soon);
+        }
     }
 
     fn tell_manner(&self) {
@@ -824,9 +1004,49 @@ impl Running {
         }
     }
 
+    /// Starts the agent, in the conversation as it is.
     fn start_agent(&mut self) {
+        self.keeps_past();
         self.launch_agent();
         self.end_compaction();
+    }
+
+    /// The conversation is to be taken up by the agent's next program.
+    fn keeps_past(&mut self) {
+        let Some(mut past) = self.session.as_ref().and_then(Session::past) else {
+            // It has nothing new of it.
+            return;
+        };
+        if self.told_how.changes(&self.settings, self.acting()).is_some() {
+            past.behaves_otherwise();
+        }
+        self.past = Some(past);
+    }
+
+    /// The agent's program stopped, or has the conversation no more. Another
+    /// takes it up, once: one that stops again is for the user to start.
+    fn agent_lost(&mut self, now: Instant) -> Vec<Act> {
+        self.keeps_past();
+        self.session = None;
+        // What it still says is of nothing.
+        self.runs += 1;
+        self.stop_acting();
+        match self.next.agent {
+            Agent::SignedOut | Agent::SigningIn => Vec::new(),
+            // It said why, and what it was told is still unanswered.
+            Agent::Failed(_) => self.over(now),
+            Agent::Ready if !self.restarted => {
+                self.restarted = true;
+                self.launch_agent();
+                self.talk.asks_again(now)
+            }
+            _ => {
+                let name = self.settings.agent().name();
+                let why = self.told_in(&format!("{name} stopped."));
+                self.next.agent = Agent::Failed(why.clone());
+                self.talk.agent_gone(why)
+            }
+        }
     }
 
     /// The agent's program is another, or none: the one before won't say
@@ -836,16 +1056,8 @@ impl Running {
         self.act(acts);
     }
 
-    fn launch_agent(&mut self) {
-        let kind = self.settings.agent();
-        self.session = None;
-        self.next.options.clear();
-        self.runs += 1;
-        let Some(program) = kind.find() else {
-            self.next.agent = Agent::Missing;
-            return;
-        };
-        self.next.agent = Agent::Starting;
+    /// What a session of the agent's starts with, told `instructions`.
+    fn setup(&self, instructions: String) -> Setup {
         // The model first: the other options are the model's.
         let mut options: Vec<(String, String)> = self
             .settings
@@ -853,7 +1065,7 @@ impl Running {
             .map(|(id, value)| (id.to_string(), value.to_string()))
             .collect();
         options.sort_by_key(|(id, _)| id != "model");
-        let setup = Setup {
+        Setup {
             folder: self
                 .settings
                 .folder
@@ -861,14 +1073,31 @@ impl Running {
                 .filter(|folder| folder.is_dir())
                 .or_else(agents::process::home)
                 .unwrap_or_default(),
-            instructions: instructions::for_agent(&self.settings, self.acting()),
-            servers: Vec::new(),
+            instructions,
             options,
-            resumes: self.places.resumes.take(),
+            ..Setup::default()
+        }
+    }
+
+    fn launch_agent(&mut self) {
+        let kind = self.settings.agent();
+        self.session = None;
+        self.next.options.clear();
+        self.runs += 1;
+        let Some(program) = (self.finds)(kind) else {
+            self.next.agent = Agent::Missing;
+            return;
         };
-        self.first_writes = self.settings.writes;
+        self.next.agent = Agent::Starting;
+        let setup = Setup {
+            // Kept until it is taken up: this program may stop before.
+            resumes: self.past.clone(),
+            before: self.before(),
+            ..self.setup(instructions::for_agent(&self.settings, self.acting()))
+        };
+        self.told_how.starts(&self.settings, self.acting());
         self.forgets();
-        match Session::start(&System, kind, &program, &setup) {
+        match Session::start(self.runner.as_ref(), kind, &program, &setup) {
             Ok((session, mut hearing)) => {
                 self.session = Some(session);
                 let (run, told) = (self.runs, self.told.clone());
@@ -892,18 +1121,28 @@ impl Running {
     }
 
     fn take(&mut self, input: Input) {
+        self.takes(input);
+        self.rests(Instant::now());
+    }
+
+    fn takes(&mut self, input: Input) {
         let now = Instant::now();
         let acts = match input {
             Input::Command(command) => self.command(command, now),
             Input::Heard(heard) => {
+                self.attending.heard(&heard, now);
                 // The user is let speak before anything else is done.
                 let hold = match heard {
                     Heard::Started => Some(true),
                     Heard::Said { .. } => Some(false),
                     _ => None,
                 };
+                let silent = matches!(heard, Heard::Partly(_));
                 self.tell_reached();
                 let acts = self.talk.heard(heard, now);
+                if silent {
+                    self.looks_ahead();
+                }
                 if let (Some(hold), Some(doer)) = (hold, &self.doer) {
                     if hold {
                         doer.hold(true);
@@ -923,6 +1162,18 @@ impl Running {
                 acts
             }
             Input::Screen(happened) => self.screen(happened, now),
+            Input::Beside(id, happened) => {
+                self.beside_happened(id, happened);
+                Vec::new()
+            }
+            Input::Waits(id, happened) => {
+                self.wait_happened(id, happened);
+                Vec::new()
+            }
+            Input::Noting(happened) => {
+                self.notes_happened(happened);
+                Vec::new()
+            }
             Input::Spoken(spoken) => self.spoken(spoken, now),
             Input::Agent(run, _) if run != self.runs => Vec::new(),
             Input::Agent(_, agents::Heard::Line(line)) => self.agent_said(&line, now),
@@ -931,17 +1182,7 @@ impl Running {
                 if !errors.is_empty() {
                     log::warn!("agent: {name} ended: {errors}");
                 }
-                self.session = None;
-                let mut acts = match self.next.agent {
-                    Agent::SignedOut | Agent::SigningIn => Vec::new(),
-                    // It said why, and what it was told is still unanswered.
-                    Agent::Failed(_) => self.over(now),
-                    _ => {
-                        let why = self.told_in(&format!("{name} stopped."));
-                        self.next.agent = Agent::Failed(why.clone());
-                        self.talk.agent_gone(why)
-                    }
-                };
+                let mut acts = self.agent_lost(now);
                 acts.extend(self.talk.agent(Event::Compacting(false), now));
                 acts
             }
@@ -1016,6 +1257,11 @@ impl Running {
                 Vec::new()
             }
             Input::Devices(happened) => {
+                if happened.microphone.is_some() && self.talk.hears() {
+                    // Nothing more comes to end the sentence they were in.
+                    self.hear(Listen::Muted(true));
+                    self.hear(Listen::Muted(self.is_deaf()));
+                }
                 let microphone = happened
                     .microphone
                     .map(|why| troubled(&why, true, self.words()));
@@ -1024,6 +1270,14 @@ impl Running {
                     .map(|why| troubled(&why, false, self.words()));
                 let both: Vec<String> = microphone.into_iter().chain(speakers).collect();
                 self.next.devices = (!both.is_empty()).then(|| both.join(" "));
+                Vec::new()
+            }
+            Input::Earlier(all) => {
+                self.earlier(all);
+                Vec::new()
+            }
+            Input::Found(finder, meant) => {
+                self.found(finder, meant);
                 Vec::new()
             }
         };
@@ -1043,7 +1297,24 @@ impl Running {
                 Event::Compacting(false) => self.forgets(),
                 Event::Ready => {
                     self.next.agent = Agent::Ready;
+                    self.past = None;
                     self.tell_doer();
+                    self.forgets_for_good();
+                }
+                Event::Titled(title) => self.titled(title),
+                Event::Forgot => {
+                    let name = kind.name();
+                    self.talk.notice(language.pick(
+                        format!("{name} couldn't take up the conversation, and starts a new one."),
+                        format!("{name} n'a pas pu reprendre la conversation, et en commence une nouvelle."),
+                    ));
+                }
+                Event::Lost => {
+                    acts.extend(self.agent_lost(now));
+                    return acts;
+                }
+                Event::Said(agents::Said::Ended { failed: false, .. }) if self.talk.listens() => {
+                    self.restarted = false;
                 }
                 Event::Options(options) => self.next.options.clone_from(options),
                 Event::Logins(logins) => self.logins.clone_from(logins),
@@ -1069,13 +1340,27 @@ impl Running {
                 }
                 _ => {}
             }
-            if self.acting() && self.talk.listens() {
+            let ended = matches!(event, Event::Said(Said::Ended { .. }));
+            if self.talk.listens() {
                 acts.extend(self.written(event, now));
             } else {
                 acts.extend(self.talk.agent(event, now));
             }
+            if ended {
+                self.keep();
+            }
         }
         acts
+    }
+
+    /// Keeps how far the conversation is, for it to be taken up another day.
+    fn keep(&mut self) {
+        self.keeps_session();
+        if let Some(past) = self.session.as_ref().and_then(Session::past)
+            && let Err(error) = kept::write(&kept::file(&self.places.agents), &past)
+        {
+            log::warn!("conversation: how far it is couldn't be kept: {error}");
+        }
     }
 
     /// Takes in what the agent said, the steps among its words done.
@@ -1089,6 +1374,7 @@ impl Running {
         };
         for part in parts {
             match part {
+                Part::Words(_) if self.own.leaves() => {}
                 Part::Words(text) => {
                     let said = Said::Text {
                         message: String::new(),
@@ -1096,8 +1382,19 @@ impl Running {
                     };
                     acts.extend(self.talk.agent(Event::Said(said), now));
                 }
+                Part::Do(Step::Own(step)) => {
+                    log::debug!("own: {}", Step::Own(step.clone()).told());
+                    acts.extend(self.does(step, now));
+                }
                 Part::Do(step) => {
                     log::debug!("screen: {}", step.told());
+                    let step = match self.does_notes(step, now) {
+                        Ok(asks) => {
+                            acts.extend(asks);
+                            continue;
+                        }
+                        Err(step) => step,
+                    };
                     // What was written before it is said while it is done.
                     acts.extend(self.talk.goes_on());
                     self.steps += 1;
@@ -1110,13 +1407,15 @@ impl Running {
         }
         match event {
             Event::Said(Said::Text { .. }) => {}
-            Event::Said(Said::Ended { failed: false, .. }) if self.steps > 0 => {
+            Event::Said(Said::Ended { failed: false, .. }) if self.steps > 0 || self.own.goes_on() => {
                 // The turn goes on until its steps are done.
-                self.steps = 0;
+                let steps = std::mem::take(&mut self.steps);
                 self.finishing = true;
                 acts.extend(self.talk.wrote());
-                if let Some(doer) = &self.doer {
-                    doer.finish();
+                match &self.doer {
+                    Some(doer) if steps > 0 => doer.finish(),
+                    // Nothing on the screen: the rest of what it asked is.
+                    _ => self.finished = Some(Box::default()),
                 }
             }
             event => {
@@ -1144,13 +1443,15 @@ impl Running {
                 }
                 match self.asked.take() {
                     Some(asked) => {
-                        let before = acting::before(self.talk.follows());
+                        let before = format!("{}{}", self.told_aside(), acting::before(self.talk.follows()));
                         self.gives(seen.as_ref().as_ref().ok());
-                        self.send(acting::message(&asked, *seen, before))
+                        self.send(acting::message(&asked, *seen, &before))
                     }
                     None => Vec::new(),
                 }
             }
+            // Ahead of what they are still saying: nothing is done for them yet.
+            Of::Doing(Doing::Looking) if !self.talk.works() => Vec::new(),
             Of::Doing(doing) => {
                 self.next.doing = acting::caption(&doing, language);
                 self.talk.acts(doing != Doing::Looking);
@@ -1191,7 +1492,7 @@ impl Running {
             // Of steps that were stopped since.
             Of::Finished(_) if !self.finishing => Vec::new(),
             // What they are saying may change what comes next.
-            Of::Finished(outcome) if self.talk.hears() => {
+            Of::Finished(outcome) if self.talk.hears() || self.own.waits() => {
                 self.finished = Some(outcome);
                 Vec::new()
             }
@@ -1203,7 +1504,14 @@ impl Running {
                 }
                 self.next.doing = None;
                 self.talk.acts(false);
+                if outcome.next.is_none() {
+                    self.lesson = None;
+                }
+                if let Some(acts) = self.goes_on_found(now) {
+                    return acts;
+                }
                 if let Some((told, view)) = outcome.next {
+                    let told = format!("{}{told}", self.came_of_own());
                     self.next.room = view.quiet;
                     // What the user said meanwhile comes with it.
                     let said = self.talk.joins(now);
@@ -1216,6 +1524,9 @@ impl Running {
                     self.gives(Some(&view));
                     return self.send(acting::outcome(told, view, said.as_deref()));
                 }
+                if let Some(message) = self.tells_own() {
+                    return self.send(message);
+                }
                 if outcome.lost {
                     self.talk.notice(language.pick(
                         "It was getting nowhere, and stopped.",
@@ -1224,7 +1535,40 @@ impl Running {
                 }
                 self.over(now)
             }
-            Of::Stopped => self.talk.stop(),
+            // Of its steps, the agent is told how many were done.
+            Of::Did(_) => Vec::new(),
+            Of::Teaches(step) => self.teaches(step),
+            Of::Wrote(wrote) => {
+                self.their_words(wrote);
+                Vec::new()
+            }
+            Of::Replaced(replaced) => {
+                self.replaced(replaced);
+                Vec::new()
+            }
+            Of::PutBack(back) => {
+                self.put_back(back);
+                Vec::new()
+            }
+            Of::Stopped => {
+                self.stops_all();
+                self.talk.stop()
+            }
+        }
+    }
+
+    /// Looks at the screen in a silence of the user, in case they are done:
+    /// it is looked at again once they are, which takes a moment only when it
+    /// is still the same. The agent isn't given anything before.
+    fn looks_ahead(&mut self) {
+        if let Some(doer) = &self.doer
+            && self.settings.acts
+            && self.session.is_some()
+            && !self.talk.works()
+            && self.looks == 0
+        {
+            doer.look();
+            self.looks += 1;
         }
     }
 
@@ -1238,7 +1582,9 @@ impl Running {
     /// The agent remembers none of the screens it was given, and of how it
     /// is to answer, only what it was told first.
     fn forgets(&mut self) {
-        self.told_writes = self.first_writes;
+        self.told_how.forgets();
+        self.own.forgets();
+        self.noting.forgotten();
         if let Some(doer) = &self.doer {
             doer.forgotten();
         }
@@ -1252,7 +1598,10 @@ impl Running {
         }
         let busy = self.talk.hears();
         match self.session.as_mut().map(|session| session.tidy(busy)) {
-            Some(Ok(true)) => self.forgets(),
+            Some(Ok(true)) => {
+                self.forgets();
+                self.keep();
+            }
             Some(Err(error)) => log::warn!("agent: couldn't be written to: {error}"),
             Some(Ok(false)) | None => {}
         }
@@ -1260,15 +1609,21 @@ impl Running {
 
     /// Gives the agent a message.
     fn send(&mut self, mut message: Message) -> Vec<Act> {
-        self.splitter = Splitter::default();
+        let acts = self.acting();
+        let answers = self.answers();
+        self.splitter = Splitter::of(acts);
         self.steps = 0;
-        if self.told_writes != self.settings.writes && self.session.is_some() {
-            // Its instructions are given once, as its session starts.
-            self.told_writes = self.settings.writes;
-            let changed = instructions::changed(&self.settings, self.acting());
-            // With the screen, the user's words are told from the rest.
-            let says = if self.acting() { "" } else { "The user says: " };
-            message.text = format!("{changed}\n\n{says}{}", message.text);
+        if self.session.is_some() {
+            let mut first = self.tells_first();
+            if let Some(changed) = self.told_how.changes(&answers, acts) {
+                first.push_str(&format!("{changed}\n\n"));
+            }
+            first.push_str(&self.noting.told());
+            if !first.is_empty() {
+                // With the screen, the user's words are told from the rest.
+                let says = if acts || message.said.is_empty() { "" } else { "The user says: " };
+                message.text = format!("{first}{says}{}", message.text);
+            }
         }
         match &mut self.session {
             Some(session) => {
@@ -1293,6 +1648,15 @@ impl Running {
         }
     }
 
+    /// Whether what a voice says of `turn` is still to be heard.
+    fn wanted(&self, turn: u64) -> bool {
+        if turn >= TRIALS {
+            self.trying && turn == self.trial
+        } else {
+            self.floor.has(turn)
+        }
+    }
+
     fn spoken(&mut self, spoken: Spoken, now: Instant) -> Vec<Act> {
         match &spoken {
             Spoken::Sound {
@@ -1300,12 +1664,7 @@ impl Running {
                 rate,
                 samples,
             } => {
-                let wanted = if *turn >= TRIALS {
-                    self.trying && *turn == self.trial
-                } else {
-                    self.floor.has(*turn)
-                };
-                if wanted && !samples.is_empty() {
+                if self.wanted(*turn) && !samples.is_empty() {
                     if let Some(audio) = &self.audio {
                         audio.player.play(samples, *rate);
                     }
@@ -1318,8 +1677,21 @@ impl Running {
                 Vec::new()
             }
             Spoken::Done { turn } => {
+                if self.wanted(*turn)
+                    && let Some(audio) = &self.audio
+                {
+                    audio.player.finish();
+                }
                 if *turn < TRIALS && self.floor.has(*turn) {
                     self.done = Some(*turn);
+                }
+                Vec::new()
+            }
+            // One that works leaves nothing to do to this computer's own.
+            Spoken::Works(works) => {
+                let rests = *works && self.settings.who() != Voice::Computer;
+                if let Some(local) = &self.local {
+                    let _ = local.send(if rests { Say::Rest } else { Say::Soon });
                 }
                 Vec::new()
             }
@@ -1331,6 +1703,8 @@ impl Running {
             Spoken::Failed { turn, why } => {
                 log::warn!("voice: turn {turn} couldn't be said: {why:?}");
                 let last = self.voiced == (*turn, Voice::Computer) || self.local.is_none();
+                // The other says the rest.
+                self.tell_reached();
                 self.talk.voice_failed(*turn, why, last)
             }
         }
@@ -1363,13 +1737,61 @@ impl Running {
             Command::Stop => self.talk.stop(),
             Command::Answer(answer) => self.talk.answer(answer),
             Command::Mute(muted) => {
-                self.next.muted = muted;
-                self.talk.muted(muted);
-                self.hear(Listen::Muted(muted));
+                self.mutes(muted);
                 Vec::new()
             }
             Command::Offers(offers) => {
                 self.talk.offers(offers);
+                Vec::new()
+            }
+            Command::Quiet => self.quiets(),
+            Command::Pressing(down) => {
+                self.presses(down);
+                Vec::new()
+            }
+            Command::Held(held) => {
+                self.holds(held);
+                Vec::new()
+            }
+            Command::End(id) => {
+                self.ends(id);
+                Vec::new()
+            }
+            Command::ShowMe(id) => {
+                self.shows(id);
+                Vec::new()
+            }
+            Command::Peek(id) => {
+                self.peeks(id);
+                Vec::new()
+            }
+            Command::TakeNotes => self.takes_notes(now),
+            Command::Jot(text) => {
+                self.jots(&text);
+                Vec::new()
+            }
+            Command::DoIt(id) => {
+                self.does_step(id);
+                Vec::new()
+            }
+            Command::Undo(id) => {
+                self.undoes(Some(id));
+                Vec::new()
+            }
+            Command::GoOn(id) => {
+                self.goes_on(&id, false);
+                Vec::new()
+            }
+            Command::Rename(id, title) => {
+                self.renames(&id, &title);
+                Vec::new()
+            }
+            Command::Delete(id) => {
+                self.deletes(&id);
+                Vec::new()
+            }
+            Command::Remembers(lines) => {
+                self.corrects(&lines);
                 Vec::new()
             }
             Command::Settings(settings) => self.change(*settings),
@@ -1401,6 +1823,11 @@ impl Running {
                 }
                 Vec::new()
             }
+            Command::TryAgain => {
+                self.restarted = false;
+                self.start_agent();
+                self.talk.asks_again(now)
+            }
             Command::Anew => {
                 self.renew();
                 self.start_agent();
@@ -1430,6 +1857,7 @@ impl Running {
                 if let Some(audio) = &self.audio {
                     audio.player.stop();
                     audio.player.play(&samples, rate);
+                    audio.player.finish();
                 }
                 Vec::new()
             }
@@ -1459,24 +1887,33 @@ impl Running {
 
     /// The conversation is another, its turns after those there were.
     fn renew(&mut self) {
-        let acts = self.talk.stop();
-        self.act(
-            acts.into_iter()
-                .filter(|act| matches!(act, Act::Hush { .. }))
-                .collect(),
-        );
-        self.stop_acting();
+        self.leaves(false);
         if let Some(doer) = &self.doer {
             doer.clear();
         }
         self.talk = self.talk.anew();
+        self.session = None;
+        self.past = None;
+        self.restarted = false;
         self.settle();
+    }
+
+    /// Starts the agent again as the settings are now, in the conversation as
+    /// it is. What it was doing is stopped.
+    fn restarts(&mut self, now: Instant) {
+        let acts = self.talk.stop();
+        self.act(acts);
+        self.restarted = false;
+        self.start_agent();
+        // It won't say that it stopped.
+        let acts = self.over(now);
+        self.act(acts);
     }
 
     fn change(&mut self, settings: Settings) -> Vec<Act> {
         let before = std::mem::replace(&mut self.settings, settings);
         self.tell_reached();
-        let switched = self.talk.writes(self.settings.writes);
+        let switched = self.talk.writes(self.writes());
         self.act(switched);
         self.settle();
         if chosen(&before) != chosen(&self.settings)
@@ -1499,24 +1936,32 @@ impl Running {
             self.tell_manner();
         }
         self.tell_doer();
-        let another = before.agent != self.settings.agent
-            || before.folder != self.settings.folder
-            || before.acts != self.settings.acts;
+        let another = before.folder != self.settings.folder || before.acts != self.settings.acts;
         let acts = self.acting();
         // Whether it writes or speaks is told with the next message: nobody
-        // waits for the agent to start again for it.
+        // waits for the agent to start again for it. So is the rest, once
+        // something was said.
         let before_it = Settings {
             writes: self.settings.writes,
             ..before.clone()
         };
-        if another
+        if before.agent() != self.settings.agent() {
+            let talked = !self.talk.view().lines.is_empty();
+            self.renew();
+            self.start_agent();
+            if talked {
+                let name = self.settings.agent().name();
+                self.talk.notice(self.words().pick(
+                    format!("{name} starts a new conversation."),
+                    format!("{name} commence une nouvelle conversation."),
+                ));
+            }
+        } else if another
             || instructions::for_agent(&before_it, acts)
                 != instructions::for_agent(&self.settings, acts)
         {
-            // Told once, at the start of its session.
             if another || self.talk.view().lines.is_empty() {
-                self.renew();
-                self.start_agent();
+                self.restarts(Instant::now());
             }
         } else if let Some(session) = &mut self.session {
             let was: Vec<(String, String)> = before
@@ -1566,23 +2011,30 @@ impl Running {
         for act in acts {
             let written = match act {
                 Act::Prompt(text) => {
+                    self.own.drops();
                     self.next.doing = None;
                     self.question = None;
                     self.waiting.clear();
                     self.begins(&text);
+                    self.knows_aside();
                     match &self.doer {
                         Some(doer) if self.acting() && self.session.is_some() => {
                             // Given once the screen is seen.
-                            doer.begin(self.request(&text));
+                            doer.begin(self.request.clone());
                             doer.look();
                             self.looks += 1;
                             self.watching = true;
                             self.asked = Some(text);
                         }
                         _ => {
-                            let waited = if self.talk.follows().waited { acting::WAITED } else { "" };
+                            let follows = self.talk.follows();
+                            let before = if follows.waited || follows.again.is_some() {
+                                acting::before(follows)
+                            } else {
+                                String::new()
+                            };
                             let acts = self.send(Message {
-                                text: format!("{waited}{text}"),
+                                text: format!("{before}{text}"),
                                 said: text,
                                 picture: None,
                             });
@@ -1619,6 +2071,30 @@ impl Running {
                 Act::Meanwhile => {
                     let acts = self.meanwhile(Instant::now());
                     self.act(acts);
+                    self.asks_next(Instant::now());
+                    Ok(())
+                }
+                Act::Ends(id) => {
+                    self.ends_behind(id);
+                    Ok(())
+                }
+                Act::Itself(asked) => {
+                    self.does_itself(asked);
+                    Ok(())
+                }
+                Act::Answer(question, answer) if let Some(id) = acting::is_beside(&question) => {
+                    self.beside.answer(id, answer != Answer::Deny);
+                    self.asks_next(Instant::now());
+                    Ok(())
+                }
+                Act::Answer(question, answer) if acting::is_sure(&question) => {
+                    self.question = None;
+                    self.is_sure(answer != Answer::Deny);
+                    self.asks_next(Instant::now());
+                    Ok(())
+                }
+                Act::Answer(question, answer) if acting::is_for_notes(&question) => {
+                    self.may_take_notes(answer != Answer::Deny, Instant::now());
                     self.asks_next(Instant::now());
                     Ok(())
                 }
@@ -1683,13 +2159,22 @@ impl Running {
                     }
                     Ok(())
                 }
+                Act::Notes(takes) => {
+                    let acts = if takes { self.takes_notes(Instant::now()) } else { self.ends_the_notes() };
+                    self.act(acts);
+                    Ok(())
+                }
                 Act::Writes(writes) => {
                     self.settings.writes = writes;
-                    self.next.switched = (self.next.switched.0 + 1, writes);
+                    self.has_switched(writes);
                     self.next.missing = self.missing();
                     if !writes && self.local.is_none() || self.settings.who() == Voice::Natural {
                         self.start_voices();
                     }
+                    Ok(())
+                }
+                Act::Undo => {
+                    self.undoes(None);
                     Ok(())
                 }
                 Act::FallBack(why) => {
@@ -1714,6 +2199,7 @@ impl Running {
             return;
         }
         // On Windows, a program that runs can't be replaced.
+        self.keeps_past();
         self.session = None;
         self.runs += 1;
         self.next.agent = Agent::Installing(install::Progress::Installing);
@@ -1874,3 +2360,13 @@ pub fn elevenlabs_voices(
 ) -> Result<Vec<elevenlabs::Offered>, speech::voices::Failure> {
     elevenlabs::voices(&elevenlabs::Place::default(), key)
 }
+
+mod attending;
+mod aside;
+mod lesson;
+mod noting;
+mod own;
+
+#[cfg(test)]
+mod tests;
+mod waiting;

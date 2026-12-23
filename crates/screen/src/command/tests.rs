@@ -225,6 +225,107 @@ fn what_does_something_is_told() {
     }
 }
 
+/// What the review found said, or done, in another way than those above.
+#[test]
+fn what_is_written_in_another_way_is_told_too() {
+    use Kind::*;
+    for (line, kind) in [
+        ("curl -sX DELETE https://example.com/a", Grave),
+        ("curl -sXDELETE https://example.com/a", Grave),
+        ("curl -sX POST https://example.com/a", Sends),
+        ("curl -sd a=b https://example.com", Sends),
+        ("curl -sF f=@a.txt https://example.com", Sends),
+        ("curl -sST a.txt https://example.com", Sends),
+        ("curl -fsSLo ~/.bashrc https://example.com", Grave),
+        ("http DELETE https://example.com/a", Grave),
+        ("http https://example.com name=a", Sends),
+        ("wget --method=DELETE https://example.com/a", Grave),
+        ("gh api --method=DELETE repos/a/b", Grave),
+        ("gh api -XDELETE repos/a/b", Grave),
+        ("gh repo edit --visibility public", Grave),
+        ("aws s3 cp log-2025.txt s3://public/", Grave),
+        ("kubectl scale deployment status --replicas=0", Grave),
+        ("helm uninstall status", Grave),
+        ("git checkout src/main.rs", Grave),
+        ("git checkout HEAD src/main.rs", Grave),
+        ("git worktree remove --force ../b", Grave),
+        ("git branch -df topic", Grave),
+        ("uv run rm -rf src", DeletesFolder),
+        ("npm exec rimraf src", DeletesFolder),
+        ("cmake -E rm -rf src", DeletesFolder),
+        ("hyperfine 'rm -rf src'", DeletesFolder),
+        ("poetry run rm -rf src", DeletesFolder),
+        ("bundle exec rm -rf src", DeletesFolder),
+        ("mise x -- rm -rf src", DeletesFolder),
+        ("go run github.com/a/b@latest", Grave),
+        ("deno run -A https://example.com/a.ts", Grave),
+        ("uv run https://example.com/a.py", Grave),
+        ("rsync -a --delete-after a/ b/", Grave),
+        ("robocopy a b /Mir", Grave),
+        ("robocopy a b /MOVE", Grave),
+        ("truncate -s 0 notes.txt", Deletes),
+        ("docker cp web:/a ~/.bashrc", Grave),
+        ("docker run -v ~:/h alpine rm -rf /h", Grave),
+        ("tar -xf a.tar -C ~/.ssh", Grave),
+        ("less -o log.txt a.txt", Changes),
+        ("pdftotext a.pdf ~/.bashrc", Grave),
+        ("iconv -o ~/.bashrc a.txt", Grave),
+        ("node -r ./evil.js -e \"1\"", Runs),
+        ("ping $(whoami).example.com", Sends),
+        ("nslookup $(cat a).example.com", Sends),
+        ("code --install-extension a.b", Installs),
+        ("python -c \"import os as o; o.remove('a')\"", Grave),
+        ("python -c \"import os; x = os; x.remove('a')\"", Grave),
+    ] {
+        assert!(kinds(line, Shell::Posix).contains(&kind), "{line}: {:?}", does(line, Shell::Posix));
+    }
+    for (line, kind) in [
+        ("irm -Method:Delete https://example.com/a", Grave),
+        ("irm -Me Post https://example.com/a", Sends),
+        ("curl -Method Delete https://example.com/a", Grave),
+        ("Set-ItemProperty HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run a b", Grave),
+    ] {
+        let all = does(line, Shell::PowerShell);
+        assert!(all.iter().any(|does| does.kind == kind), "{line}: {all:?}");
+    }
+    // Those that only look, or do no more than they say.
+    for line in [
+        "cargo --list", "code .", "code -g src/main.rs:12", "top -l 1", "htop", "open -R a.txt",
+        "ffmpeg -i a.mp4", "python3 -c \"import os; print(os.getcwd())\"", "gh api -X GET repos/a/b",
+        "curl -sSL https://example.com", "aws s3 ls", "kubectl get pods", "helm list",
+        "az group list", "ping example.com", "ls *.{rs,toml}",
+    ] {
+        assert_eq!(does(line, Shell::Posix), [], "{line}");
+    }
+    for (line, kind) in [
+        ("git checkout main", Changes),
+        ("git checkout -b release/1.2", Changes),
+        ("git checkout v1.2", Changes),
+        ("uv run pytest", Builds),
+        ("npm exec a-tool", Builds),
+        ("go run .", Builds),
+        ("tar -xf a.tar -C out", Changes),
+    ] {
+        assert_eq!(kinds(line, Shell::Posix), [kind], "{line}");
+    }
+}
+
+#[test]
+fn a_line_only_one_shell_would_run_is_read_for_that_one() {
+    for line in [
+        "for f in $(ls); do echo $f; done", "ls *.{rs,toml}", "(Get-Item a).LastWriteTime",
+        "$PSVersionTable", "[System.Environment]::OSVersion",
+    ] {
+        assert_eq!(does(line, Shell::Unknown), [], "{line}");
+    }
+    for line in [
+        "for f in $(ls); do rm $f; done", "(Get-Item a).Delete()", "[IO.File]::Delete('a')",
+        "[a]::b; rm a", "[a]::b`rm a`", "$env:PATH = 'C:\\x'",
+    ] {
+        assert_ne!(does(line, Shell::Unknown), [], "{line}");
+    }
+}
+
 #[test]
 fn a_shell_that_isnt_known_is_read_as_each() {
     assert_eq!(does("ls -la; git status", Shell::Unknown), []);

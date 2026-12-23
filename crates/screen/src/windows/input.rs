@@ -183,7 +183,7 @@ pub fn hover(at: Point) -> Done {
     go(at)
 }
 
-pub fn drag(from: Point, to: Point) -> Done {
+pub fn drag(from: Point, to: Point, goes: &dyn Fn() -> bool) -> Done {
     let _borrowed = borrowed(from)?;
     let before = pointer();
     let (down, up) = flags(Button::Left);
@@ -192,32 +192,50 @@ pub fn drag(from: Point, to: Point) -> Done {
     give(&[mouse(down, 0, 0, 0)])?;
     sleep(dragging::TAKES);
     let mut dragged = Ok(());
+    let mut goes_on = true;
     for (at, stays) in dragging::path(from, to) {
+        goes_on = goes();
+        if !goes_on {
+            break;
+        }
         dragged = go(at);
         if dragged.is_err() {
             break;
         }
         sleep(stays);
     }
-    sleep(dragging::STAYS);
+    let until = Instant::now() + dragging::STAYS;
+    while goes_on && Instant::now() < until {
+        sleep(ARRIVED);
+        goes_on = goes();
+    }
+    let end = if goes_on { to } else { from };
+    if !goes_on {
+        // Let go of where it was, it stays there.
+        let _ = go(from);
+        sleep(ARRIVED);
+    }
     // Whatever happened, the button is let go of.
     let left = give(&[mouse(up, 0, 0, 0)]);
     sleep(PRESSED);
-    back(before, to);
+    back(before, end);
     dragged.and(left)
 }
 
-pub fn scroll(at: Point, right: i32, down: i32) -> Done {
+pub fn scroll(at: Point, right: i32, down: i32, goes: &dyn Fn() -> bool) -> Done {
     let _borrowed = borrowed(at)?;
     let before = pointer();
     go(at)?;
     sleep(ARRIVED);
     let mut given = Ok(());
-    for (notches, flag, way) in [
+    'scrolls: for (notches, flag, way) in [
         (down, MOUSEEVENTF_WHEEL, -1),
         (right, MOUSEEVENTF_HWHEEL, 1),
     ] {
         for _ in 0..notches.abs().min(60) {
+            if !goes() {
+                break 'scrolls;
+            }
             given = given.and(give(&[mouse(flag, 0, 0, way * notches.signum() * NOTCH)]));
             sleep(Duration::from_millis(6));
         }
@@ -350,6 +368,34 @@ fn writing(letter: char) -> Option<(VIRTUAL_KEY, Vec<Modifier>)> {
     Some((VIRTUAL_KEY(u16::from(key)), held))
 }
 
+/// The key of this name. The one of a letter or a digit is told by what it
+/// writes when nothing else is held.
+pub fn key_of(key: &Key) -> Option<VIRTUAL_KEY> {
+    Some(match key {
+        Key::Writes(letter) if letter.is_ascii_alphanumeric() => {
+            VIRTUAL_KEY(letter.to_ascii_uppercase() as u16)
+        }
+        Key::Writes(_) => return None,
+        Key::Function(number) => VIRTUAL_KEY(VK_F1.0 + u16::from(*number) - 1),
+        Key::Enter => VK_RETURN,
+        Key::Tab => VK_TAB,
+        Key::Escape => VK_ESCAPE,
+        Key::Backspace => VK_BACK,
+        Key::Delete => VK_DELETE,
+        Key::Insert => VK_INSERT,
+        Key::Space => VK_SPACE,
+        Key::Up => VK_UP,
+        Key::Down => VK_DOWN,
+        Key::Left => VK_LEFT,
+        Key::Right => VK_RIGHT,
+        Key::Home => VK_HOME,
+        Key::End => VK_END,
+        Key::PageUp => VK_PRIOR,
+        Key::PageDown => VK_NEXT,
+        Key::System => VK_LWIN,
+    })
+}
+
 pub fn key(chord: &Chord) -> Done {
     front_can_be_reached()?;
     let mut held = chord.held.clone();
@@ -368,23 +414,7 @@ pub fn key(chord: &Chord) -> Done {
             }
             key
         }
-        Key::Function(number) => VIRTUAL_KEY(VK_F1.0 + u16::from(*number) - 1),
-        Key::Enter => VK_RETURN,
-        Key::Tab => VK_TAB,
-        Key::Escape => VK_ESCAPE,
-        Key::Backspace => VK_BACK,
-        Key::Delete => VK_DELETE,
-        Key::Insert => VK_INSERT,
-        Key::Space => VK_SPACE,
-        Key::Up => VK_UP,
-        Key::Down => VK_DOWN,
-        Key::Left => VK_LEFT,
-        Key::Right => VK_RIGHT,
-        Key::Home => VK_HOME,
-        Key::End => VK_END,
-        Key::PageUp => VK_PRIOR,
-        Key::PageDown => VK_NEXT,
-        Key::System => VK_LWIN,
+        key => key_of(key).ok_or_else(|| Trouble("This keyboard has no such key.".into()))?,
     };
     let mut inputs: Vec<INPUT> = held.iter().map(|held| pressed(modifier(*held), true)).collect();
     inputs.push(pressed(key, true));

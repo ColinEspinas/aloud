@@ -21,7 +21,7 @@ use gpui::{
     SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, point,
     prelude::FluentBuilder as _, px,
 };
-use std::sync::Arc;
+use std::{rc::Rc, sync::Arc};
 
 const CLEAR: Rgba = Rgba {
     r: 0.,
@@ -138,6 +138,8 @@ pub struct Button {
     size: ButtonSize,
     shape: Shape,
     muted: bool,
+    resting: Option<Rgba>,
+    filled: Option<(Rgba, Rgba)>,
     shrinks: bool,
     disabled: bool,
     focused: bool,
@@ -164,6 +166,8 @@ impl Button {
             size: ButtonSize::default(),
             shape: Shape::default(),
             muted: false,
+            resting: None,
+            filled: None,
             shrinks: false,
             disabled: false,
             focused: false,
@@ -221,6 +225,19 @@ impl Button {
     /// Quiet at rest, ink when hovered: the icon buttons of headers and toolbars.
     pub fn muted(mut self) -> Self {
         self.muted = true;
+        self
+    }
+
+    /// What is on it, at rest, in `ink`: where the ink its variant gives can't
+    /// be read well enough. A muted one still goes to ink when hovered.
+    pub fn resting(mut self, ink: Rgba) -> Self {
+        self.resting = Some(ink);
+        self
+    }
+
+    /// The fill of an accent button at rest and hovered, for the same reason.
+    pub fn filled(mut self, fill: Rgba, hovered: Rgba) -> Self {
+        self.filled = Some((fill, hovered));
         self
     }
 
@@ -337,11 +354,14 @@ impl RenderOnce for Button {
             Shape::Rounded if height <= 28. => tokens::RADIUS_CHIP,
             Shape::Rounded => tokens::RADIUS_CONTROL,
         };
+        let (fill, fill_hovered) = self.filled.unwrap_or((colors.accent, colors.accent_ink));
         let resting_text = match (self.variant, self.muted, square) {
             (ButtonVariant::Primary, ..) => colors.on_ink,
-            (ButtonVariant::Accent | ButtonVariant::Danger, ..) => colors.on_accent,
+            (ButtonVariant::Accent, ..) => self.resting.unwrap_or(colors.on_accent),
+            (ButtonVariant::Danger, ..) => colors.on_accent,
             (ButtonVariant::DangerOutline, ..) => mix(colors.red, colors.on_accent, hovered),
             (_, true, _) if self.open => colors.ink,
+            (_, true, _) if self.resting.is_some() => self.resting.unwrap_or(colors.ink),
             (_, true, true) => colors.ink_3,
             (_, true, false) => colors.ink_2,
             _ => colors.ink,
@@ -433,7 +453,7 @@ impl RenderOnce for Button {
                 ButtonVariant::Secondary => {
                     button.bg(mix(colors.hover_2, colors.line_strong, hovered))
                 }
-                ButtonVariant::Accent => button.bg(mix(colors.accent, colors.accent_ink, hovered)),
+                ButtonVariant::Accent => button.bg(mix(fill, fill_hovered, hovered)),
                 // Open, it keeps the pressed fill, hovered or not.
                 ButtonVariant::Ghost if self.open => button.bg(colors.hover_2),
                 ButtonVariant::Ghost => button.bg(mix(CLEAR, colors.hover, hovered)),
@@ -462,7 +482,7 @@ impl RenderOnce for Button {
                         ButtonVariant::Secondary => {
                             style.bg(beyond(colors.hover_2, colors.line_strong))
                         }
-                        ButtonVariant::Accent => style.bg(beyond(colors.accent, colors.accent_ink)),
+                        ButtonVariant::Accent => style.bg(beyond(fill, fill_hovered)),
                         ButtonVariant::Danger => style.opacity(0.84),
                         ButtonVariant::DangerOutline => style.opacity(0.92),
                     })
@@ -518,7 +538,12 @@ impl RenderOnce for Button {
             )
             .when_some(
                 self.on_click.filter(|_| !self.disabled && !self.busy),
-                |button, handler| button.on_click(handler),
+                |button, handler| {
+                    let (handler, read) = (Rc::new(handler), ClickEvent::default());
+                    let pressed = handler.clone();
+                    focus::read(button, move |window, cx| pressed(&read, window, cx))
+                        .on_click(move |event, window, cx| handler(event, window, cx))
+                },
             )
     }
 }

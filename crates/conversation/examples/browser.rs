@@ -304,12 +304,12 @@ impl Machine for Page {
     fn hover(&self, at: Point) -> Done {
         self.mouse("mouseMoved", at, json!({}))
     }
-    fn drag(&self, from: Point, to: Point) -> Done {
+    fn drag(&self, from: Point, to: Point, _: &dyn Fn() -> bool) -> Done {
         self.mouse("mousePressed", from, json!({ "button": "left", "clickCount": 1 }))?;
         self.mouse("mouseMoved", to, json!({ "button": "left" }))?;
         self.mouse("mouseReleased", to, json!({ "button": "left", "clickCount": 1 }))
     }
-    fn scroll(&self, at: Point, right: i32, down: i32) -> Done {
+    fn scroll(&self, at: Point, right: i32, down: i32, _: &dyn Fn() -> bool) -> Done {
         self.mouse(
             "mouseWheel",
             at,
@@ -433,6 +433,7 @@ fn tried(arguments: std::iter::Skip<std::env::Args>) {
     let mut arguments = arguments.peekable();
     let mut next = || arguments.next().expect("an argument");
     let places = Places {
+        home: std::env::temp_dir().join("aloud-example"),
         models: next().into(),
         agents: next().into(),
         resumes: std::env::var("RESUMES").ok(),

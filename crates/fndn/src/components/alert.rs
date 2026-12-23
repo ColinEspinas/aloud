@@ -9,8 +9,8 @@
 
 use crate::{ActiveTheme as _, Elevated as _, Icon, IconName, elevation, tokens};
 use gpui::{
-    AnyElement, App, FontWeight, IntoElement, ParentElement as _, RenderOnce, SharedString,
-    Styled as _, Window, div, prelude::FluentBuilder as _, px,
+    AnyElement, App, ElementId, FontWeight, InteractiveElement as _, IntoElement,
+    ParentElement as _, RenderOnce, Role, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
 };
 
 /// The tone of an alert, one of the status tones.
@@ -70,7 +70,13 @@ impl RenderOnce for Alert {
             AlertTone::Orange => (colors.orange_tint, colors.orange, IconName::Warning),
             AlertTone::Red => (colors.red_tint, colors.red, IconName::WarningCircle),
         };
+        let words: Vec<&str> =
+            self.title.iter().chain(&self.description).map(|words| words.as_ref()).collect();
+        let words = SharedString::from(words.join(" "));
         div()
+            .id(ElementId::Name(words.clone()))
+            .role(Role::Alert)
+            .aria_label(words)
             .flex()
             .items_start()
             .gap(px(10.))

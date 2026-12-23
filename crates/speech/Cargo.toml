@@ -24,22 +24,45 @@ ureq.workspace = true
 # Studio than many have, and the static C runtime: the DLL needs neither.
 [target.'cfg(windows)'.dependencies]
 sherpa-onnx = { workspace = true, features = ["shared"] }
-# To know the graphics card, and for what is started to end with the application.
+# To know the graphics card, for what is started to end with the application,
+# to hear what the computer plays and to know who uses the microphone.
 windows = { version = "0.62", features = [
+    "Win32_Devices_FunctionDiscovery",
     "Win32_Foundation",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
+    "Win32_Media_Audio",
     "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_JobObjects",
     "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Shell_PropertiesSystem",
 ] }
+windows-core = "0.62"
 
 [target.'cfg(not(windows))'.dependencies]
 sherpa-onnx = { workspace = true, features = ["static"] }
 
+# To hear what the computer plays and to know who uses the microphone.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-core-audio = "0.3"
+objc2-core-audio-types = "0.3"
+objc2-core-foundation = "0.3"
+objc2-foundation = "0.3"
+
 [dev-dependencies]
 anyhow.workspace = true
+# Devices played by the tests.
+cpal = { version = "0.18", features = ["custom"] }
 tempfile = "3"
+
+# For the measures of `examples/meeting.rs` only.
+[target.'cfg(windows)'.dev-dependencies]
+windows = { version = "0.62", features = ["Win32_System_ProcessStatus"] }
 
 [lints]
 workspace = true

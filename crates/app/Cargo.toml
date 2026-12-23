@@ -20,9 +20,10 @@ conversation.workspace = true
 dirs = "6"
 fndn.workspace = true
 futures.workspace = true
-global-hotkey = "0.11"
 gpui.workspace = true
 gpui_platform.workspace = true
+# The day and the hour where the user is. GPUI brings it already.
+jiff = "0.2"
 image = { version = "0.25", default-features = false }
 log.workspace = true
 screen.workspace = true

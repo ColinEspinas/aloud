@@ -48,6 +48,19 @@ it. Speaking while it works doesn't stop it, unless what you say does.
   <img alt="Aloud's pointer, labelled “Writing to Lina”, types a message in a chat window." src="assets/readme/act-light.webp" width="100%">
 </picture>
 
+### It works behind you
+
+"Fill that form in while I finish my mail": it does it in the other window, and
+leaves you your mouse, your keyboard and the window you are in. "Tell me when the
+export is over", and it keeps an eye on it. What is under way is behind the ball,
+where you look at it or stop it.
+
+### It takes notes
+
+"Take notes", in a call, a lecture or a video: what you and the others say is
+written down on your computer, and the sound isn't kept. When it is over, you have
+what was decided and what is to be done. Tell the others first.
+
 ### It asks when it matters
 
 It does what you ask, and asks before it pays, deletes for good, or sends
@@ -85,6 +98,12 @@ ElevenLabs account.
   <img alt="The four orbs: Drop, Veil, Mochi and Nebula." src="assets/readme/orbs-light.webp" width="100%">
 </picture>
 
+### Nothing to learn by heart
+
+You talk: that is all there is to it. "Speak slower", "remember that I use
+Firefox", "don't look at this", "go on with yesterday's". One key, if you want
+one: hold it to talk, press it once for quiet. In a call, it goes quiet by itself.
+
 ### Any agent
 
 It speaks the [Agent Client Protocol](https://agentclientprotocol.com): made with
@@ -95,14 +114,16 @@ tried yet. Each uses the account you sign in to it with.
 
 Speech is understood on your computer. Your words go to your agent, with pictures
 of your screen while it works on it, and the answers go to ElevenLabs only if you
-choose it.
+choose it. Your conversations, notes and what it remembers are text files on your
+computer, that you can read and delete. While it takes notes, what the others say
+goes to your agent too, as text.
 
 ## Where it works
 
 | System | State |
 | --- | --- |
 | Windows 10 and 11 | works |
-| macOS 14 and later (Apple silicon) | sees and acts in the trials made on GitHub's Macs; not yet used by hand |
+| macOS 14.2 and later (Apple silicon) | sees and acts in the trials made on GitHub's Macs; not yet used by hand |
 | Linux | may build, not looked after yet |
 
 ## Build and run it
@@ -115,6 +136,7 @@ You need:
   C++").
 - [Node.js](https://nodejs.org) 22 or later, which Claude's side runs on, and
   an account with the agent you choose.
+- On a Mac, Xcode with its Metal compiler: `xcodebuild -downloadComponent MetalToolchain`.
 - A microphone, and better with headphones.
 
 ```sh
@@ -126,7 +148,10 @@ cargo run --release -p aloud
 The first build takes several minutes. On its first start, the pill offers to
 install the agent, to sign in to it, and to download the speech models (about
 600 MB). Then talk to it: "open Notepad and write hello", "where do I turn on dark
-mode?". Click the pill to write instead, or press Ctrl+Shift+Space to mute it.
+mode?". Click the pill to write instead. Hold the right Ctrl key (the right Option
+key on a Mac) to talk when it isn't listening, and press it once for quiet. Drag
+the ball to any edge of a screen. The settings, and Quit, are in "Open Aloud",
+behind the ball.
 
 It really clicks and types on your computer: seeing and acting can be turned off
 in the settings. `cargo run --release -p aloud -- --profile <folder>` runs a
@@ -172,7 +197,7 @@ It is written in Rust with [GPUI](https://www.gpui.rs) and
 | `conversation` | the rules of the conversation (`talk.rs`, with no sound, network or clock of its own), and the engine that carries them out |
 | `fndn` | the design system |
 | `companion` | the ball that lives in the pill: how it moves, and its picture |
-| `app` | the pill, what is drawn over the screen, and the settings |
+| `app` | the pill, what is drawn over the screen, and the window |
 
 The examples of `speech` and `conversation` check what tests can't, with real
 models: each says at its top what it does and how to run it.

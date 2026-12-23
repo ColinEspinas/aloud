@@ -22,10 +22,11 @@ use crate::{
     motion::{self, Timing},
 };
 use gpui::{
-    App, DispatchPhase, ElementId, InteractiveElement as _, IntoElement, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, RenderOnce, Rgba,
-    ScrollHandle, Stateful, StatefulInteractiveElement as _, Styled as _, UniformList,
-    UniformListScrollHandle, Window, canvas, div, point, prelude::FluentBuilder as _, px,
+    AnyElement, App, Bounds, DispatchPhase, ElementId, InteractiveElement as _, IntoElement,
+    ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _,
+    Pixels, Point, RenderOnce, Rgba, ScrollHandle, Stateful, StatefulInteractiveElement as _,
+    Styled as _, UniformList, UniformListScrollHandle, Window, canvas, div, point,
+    prelude::FluentBuilder as _, px,
 };
 use std::{
     sync::Arc,
@@ -43,7 +44,56 @@ const LINGER: Duration = Duration::from_millis(900);
 /// What scrolls: a list that makes the rows in view, or any element.
 enum Content {
     List(Box<UniformList>),
+    /// A list whose rows aren't all as high, and what scrolls it.
+    Rows(AnyElement, ListState),
     Element(Stateful<gpui::Div>),
+}
+
+/// What the bar reads and moves.
+#[derive(Clone)]
+enum Scrolled {
+    By(ScrollHandle),
+    Rows(ListState),
+}
+
+impl Scrolled {
+    fn bounds(&self) -> Bounds<Pixels> {
+        match self {
+            Self::By(handle) => handle.bounds(),
+            Self::Rows(rows) => rows.viewport_bounds(),
+        }
+    }
+
+    fn max_offset(&self) -> Point<Pixels> {
+        match self {
+            Self::By(handle) => handle.max_offset(),
+            Self::Rows(rows) => rows.max_offset_for_scrollbar(),
+        }
+    }
+
+    fn offset(&self) -> Point<Pixels> {
+        match self {
+            Self::By(handle) => handle.offset(),
+            Self::Rows(rows) => rows.scroll_px_offset_for_scrollbar(),
+        }
+    }
+
+    fn set_offset(&self, to: Point<Pixels>) {
+        match self {
+            Self::By(handle) => handle.set_offset(to),
+            Self::Rows(rows) => rows.set_offset_from_scrollbar(to),
+        }
+    }
+
+    /// The thumb is taken, or let go of: rows that are measured meanwhile
+    /// don't move it.
+    fn dragged(&self, taken: bool) {
+        match self {
+            Self::Rows(rows) if taken => rows.scrollbar_drag_started(),
+            Self::Rows(rows) => rows.scrollbar_drag_ended(),
+            Self::By(_) => {}
+        }
+    }
 }
 
 /// fndn's scroll area. Give it the region that scrolls, sized as it should
@@ -54,6 +104,8 @@ pub struct ScrollArea {
     content: Content,
     /// The handle the element is scrolled by, when the caller keeps one.
     handle: Option<ScrollHandle>,
+    /// The same for a list.
+    list: Option<UniformListScrollHandle>,
     /// The area fills what holds it.
     fill: bool,
 }
@@ -65,6 +117,19 @@ impl ScrollArea {
             id: id.into(),
             content: Content::List(Box::new(list)),
             handle: None,
+            list: None,
+            fill: false,
+        }
+    }
+
+    /// A long list whose rows aren't all as high (`gpui::list`), of which only
+    /// those in view are made. `state` is the one it was given.
+    pub fn rows(id: impl Into<ElementId>, list: gpui::List, state: &ListState) -> Self {
+        Self {
+            id: id.into(),
+            content: Content::Rows(list.into_any_element(), state.clone()),
+            handle: None,
+            list: None,
             fill: false,
         }
     }
@@ -75,15 +140,23 @@ impl ScrollArea {
             id: id.into(),
             content: Content::Element(element),
             handle: None,
+            list: None,
             fill: false,
         }
     }
 
     /// The element is scrolled by `handle`, which the caller keeps: to
-    /// scroll it back to the top, or bring something into view. A list
-    /// keeps its own.
+    /// scroll it back to the top, or bring something into view. A list has
+    /// one of another kind: see [`ScrollArea::tracking_list`].
     pub fn tracking(mut self, handle: &ScrollHandle) -> Self {
         self.handle = Some(handle.clone());
+        self
+    }
+
+    /// The list is scrolled by `handle`, which the caller keeps: to bring
+    /// the row the keys are on into view. Without one, it keeps its own.
+    pub fn tracking_list(mut self, handle: &UniformListScrollHandle) -> Self {
+        self.list = Some(handle.clone());
         self
     }
 
@@ -114,13 +187,20 @@ impl RenderOnce for ScrollArea {
             |name: &'static str| ElementId::NamedChild(Arc::new(self.id.clone()), name.into());
         let (content, handle) = match self.content {
             Content::List(list) => {
-                let handle = window
-                    .use_keyed_state(part("list"), cx, |_, _| UniformListScrollHandle::new())
-                    .read(cx)
-                    .clone();
+                let handle = match self.list {
+                    Some(handle) => handle,
+                    None => window
+                        .use_keyed_state(part("list"), cx, |_, _| UniformListScrollHandle::new())
+                        .read(cx)
+                        .clone(),
+                };
                 let base = handle.0.borrow().base_handle.clone();
-                (list.track_scroll(&handle).into_any_element(), base)
+                (
+                    list.track_scroll(&handle).into_any_element(),
+                    Scrolled::By(base),
+                )
             }
+            Content::Rows(list, state) => (list, Scrolled::Rows(state)),
             Content::Element(element) => {
                 let handle = match self.handle {
                     Some(handle) => handle,
@@ -129,7 +209,10 @@ impl RenderOnce for ScrollArea {
                         .read(cx)
                         .clone(),
                 };
-                (element.track_scroll(&handle).into_any_element(), handle)
+                (
+                    element.track_scroll(&handle).into_any_element(),
+                    Scrolled::By(handle),
+                )
             }
         };
         let bar = window.use_keyed_state(part("bar"), cx, |_, _| Bar::default());
@@ -188,7 +271,7 @@ impl RenderOnce for ScrollArea {
                 |_, _, _| (),
                 move |_, _, window, _| {
                     let (moved, released) = (bar.clone(), bar.clone());
-                    let handle = handle.clone();
+                    let (handle, let_go) = (handle.clone(), handle.clone());
                     window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
                         if phase != DispatchPhase::Capture {
                             return;
@@ -211,6 +294,7 @@ impl RenderOnce for ScrollArea {
                     });
                     window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
                         if phase == DispatchPhase::Capture && released.read(cx).dragged.is_some() {
+                            let_go.dragged(false);
                             released.update(cx, |bar, cx| {
                                 bar.dragged = None;
                                 cx.notify();
@@ -234,10 +318,11 @@ impl RenderOnce for ScrollArea {
             .bg(tint(if dragged { 0.8 } else { 0.45 }))
             .when(!dragged, |thumb| thumb.hover(|style| style.bg(tint(0.65))))
             .on_mouse_down(MouseButton::Left, {
-                let bar = bar.clone();
+                let (bar, handle) = (bar.clone(), handle.clone());
                 move |event, window, cx| {
                     window.prevent_default();
                     cx.stop_propagation();
+                    handle.dragged(true);
                     let at = event.position.y;
                     bar.update(cx, |bar, cx| {
                         bar.dragged = Some((at, offset));

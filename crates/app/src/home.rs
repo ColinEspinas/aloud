@@ -5,16 +5,21 @@ use crate::{
     ball::{Ball, Decides, Spot},
     choice::Choice,
     secret::Secret,
-    shortcut::{Does, Refused, Shortcuts, same},
+    words,
 };
 use conversation::{
     Command, Engine, Settings,
     engine::{Places, Shown},
+    own,
     settings::Place,
 };
 use fndn::{Mode, Theme};
 use futures::{StreamExt as _, channel::mpsc::unbounded};
 use gpui::{App, AppContext as _, Context, Entity};
+use screen::{
+    access::{self, Need},
+    key::{self, Key, Press, Watching},
+};
 use speech::{Language, models::Model};
 use std::{
     cell::RefCell,
@@ -28,8 +33,8 @@ use std::{
 pub struct Start {
     /// Where it keeps everything.
     pub folder: PathBuf,
-    /// A copy for trying: nothing is kept with the system, and no key is
-    /// taken from the keyboard.
+    /// A copy for trying: nothing is kept with the system, and the key isn't
+    /// watched.
     pub trying: bool,
     /// With neither microphone nor speakers.
     pub silent: bool,
@@ -53,23 +58,34 @@ pub struct Home {
     pub key: String,
     secret: Secret,
     file: PathBuf,
-    shortcuts: Option<Shortcuts>,
-    /// Why the shortcuts chosen aren't used, in the order of [`Does`].
-    pub refused: [Option<Refused>; 2],
-    /// How many times the user had said how they want to be answered.
-    switched: u64,
+    /// The key the user talks with, watched from any program.
+    watching: Option<Watching>,
+    /// What the application had to tell, in the order it did.
+    pub news: Vec<String>,
+    /// The last of the settings changed by saying it that these have.
+    set: u64,
     /// The key couldn't be kept.
     pub key_lost: bool,
     /// The voices the user chose for each language that aren't here yet: they
     /// speak once they are, whether the settings are still open or not.
     wanted: Vec<(Language, Choice)>,
-    /// The pill is put away, and the microphone with it: the shortcut brings
-    /// it back, and starting the application again.
+    /// The pill is put away, and the microphone with it: the key brings it
+    /// back, and starting the application again.
     pub hidden: bool,
     /// The pill is held, or was just put back: the key that does so is for it.
     pub held: bool,
     /// The microphone was on when the pill was put away.
     listened: bool,
+    /// When the pill, which the user put away, is: once they read how it
+    /// comes back. That is told once.
+    leaves: Option<Instant>,
+    told_how: bool,
+    /// The pill is to take the keyboard.
+    pub called: bool,
+    /// The folder of the settings is gone: the agent works in the user's own.
+    pub folder_gone: bool,
+    /// How many conversations the user began after the first.
+    pub begun: u32,
 }
 
 /// The settings kept in `folder`, or those of a first start.
@@ -98,6 +114,9 @@ const SETTINGS: &str = "settings.json";
 /// What a second copy leaves in the folder for the first one to show itself.
 pub const DOOR: &str = "show";
 
+/// How long how the pill comes back can be read, before it goes.
+const LEAVES: Duration = Duration::from_secs(6);
+
 impl Home {
     pub fn open(
         start: &Start,
@@ -114,6 +133,7 @@ impl Home {
             settings.clone(),
             key.clone(),
             Places {
+                home: start.folder.clone(),
                 models: start.folder.join("models"),
                 agents: start.folder.join("agents"),
                 resumes: start.resumes.clone(),
@@ -124,12 +144,12 @@ impl Home {
                 let _ = changed.unbounded_send(());
             },
         )?;
-        let (shortcuts, presses) = if start.trying {
-            (None, None)
-        } else {
-            let (shortcuts, presses) = Shortcuts::new();
-            (Some(shortcuts), Some(presses))
-        };
+        let (pressed, mut presses) = unbounded();
+        let watching = (!start.trying).then(|| {
+            key::watch(move |press| {
+                let _ = pressed.unbounded_send(press);
+            })
+        });
         let home = cx.new(|cx: &mut Context<Self>| {
             cx.spawn(async move |home, cx| {
                 while changes.next().await.is_some() {
@@ -149,21 +169,40 @@ impl Home {
                 }
             })
             .detach();
-            if let Some(mut presses) = presses {
-                cx.spawn(async move |home, cx| {
-                    while let Some(number) = presses.next().await {
-                        let pressed = home.update(cx, |home: &mut Self, cx| home.pressed(number, cx));
-                        if pressed.is_err() {
-                            break;
-                        }
+            cx.spawn(async move |home, cx| {
+                while let Some(press) = presses.next().await {
+                    let pressed = home.update(cx, |home: &mut Self, cx| home.pressed(press, cx));
+                    if pressed.is_err() {
+                        break;
                     }
+                }
+            })
+            .detach();
+            if let Some(folder) = settings.folder.clone() {
+                // One of a network may take long to answer.
+                let looked = cx.background_spawn(async move { (!folder.is_dir(), folder) });
+                cx.spawn(async move |home, cx| {
+                    let (gone, folder) = looked.await;
+                    let _ = home.update(cx, |home: &mut Self, cx| {
+                        if gone && home.settings.folder.as_ref() == Some(&folder) {
+                            home.folder_gone = true;
+                            home.news.push(words::folder_gone(
+                                &folder.display().to_string(),
+                                home.settings.agent().name(),
+                                home.language(),
+                            ));
+                            cx.notify();
+                        }
+                    });
                 })
                 .detach();
             }
-            Self::with(settings, Some(engine), secret, key, file, shortcuts)
+            Self::with(settings, Some(engine), secret, key, file, watching)
         });
+        // One left while nothing ran would be answered for no one.
+        let _ = std::fs::remove_file(start.folder.join(DOOR));
         home.update(cx, |home, cx| {
-            Does::ALL.into_iter().for_each(|does| home.take_shortcut(does));
+            home.watch_key();
             home.apply_theme(cx);
         });
         Ok(home)
@@ -175,7 +214,7 @@ impl Home {
         secret: Secret,
         key: String,
         file: PathBuf,
-        shortcuts: Option<Shortcuts>,
+        watching: Option<Watching>,
     ) -> Self {
         Self {
             engine,
@@ -188,14 +227,19 @@ impl Home {
             key,
             secret,
             file,
-            shortcuts,
-            refused: [None; 2],
-            switched: 0,
+            watching,
+            news: Vec::new(),
+            set: 0,
             key_lost: false,
             wanted: Vec::new(),
             hidden: false,
             held: false,
             listened: false,
+            leaves: None,
+            told_how: false,
+            called: false,
+            folder_gone: false,
+            begun: 0,
         }
     }
 
@@ -214,6 +258,14 @@ impl Home {
         home
     }
 
+    /// The same, with what is kept in `folder`.
+    #[cfg(feature = "pictures")]
+    pub fn still_in(folder: &Path, settings: Settings, shown: Shown) -> Self {
+        let mut home = Self::still(settings, shown);
+        home.file = folder.join(SETTINGS);
+        home
+    }
+
     pub fn language(&self) -> Language {
         self.settings.manner.language
     }
@@ -221,6 +273,13 @@ impl Home {
     /// Where everything is kept.
     pub fn folder(&self) -> PathBuf {
         self.file.parent().map(Path::to_path_buf).unwrap_or_default()
+    }
+
+    /// Starts a new conversation.
+    pub fn begins(&mut self, cx: &mut Context<Self>) {
+        self.tell(Command::Anew);
+        self.begun += 1;
+        cx.notify();
     }
 
     pub fn tell(&self, command: Command) {
@@ -249,16 +308,41 @@ impl Home {
     }
 
     pub fn toggle_microphone(&mut self) {
+        // Who listens again wants the pill there.
+        self.leaves = None;
         self.tell(Command::Mute(!self.shown.muted));
     }
 
-    fn pressed(&mut self, number: u32, cx: &mut Context<Self>) {
-        match self.shortcuts.as_ref().and_then(|used| used.does(number)) {
-            Some(Does::Microphone) if self.hidden => self.come_back(cx),
-            Some(Does::Microphone) => self.toggle_microphone(),
-            Some(Does::Writing) => self.writes(!self.settings.writes, cx),
-            None => {}
+    /// The user does that with their key.
+    fn pressed(&mut self, press: Press, cx: &mut Context<Self>) {
+        match press {
+            Press::Down => self.tell(Command::Pressing(true)),
+            Press::Dropped => self.tell(Command::Pressing(false)),
+            Press::Held => {
+                // Who talks to it sees that they are heard. It isn't muted any
+                // less after.
+                if self.hidden || self.leaves.is_some() {
+                    self.show(cx);
+                }
+                self.tell(Command::Held(true));
+            }
+            Press::LetGo => self.tell(Command::Held(false)),
+            Press::Pressed => {
+                self.tell(Command::Pressing(false));
+                if self.hidden {
+                    self.come_back(cx);
+                } else {
+                    self.leaves = None;
+                    self.tell(Command::Quiet);
+                }
+            }
         }
+    }
+
+    /// Whether the answers are written now: among others too, who would hear
+    /// them.
+    pub fn is_written(&self) -> bool {
+        self.settings.writes || self.shown.is_among_others()
     }
 
     /// Answers in writing from now on, or aloud. A pill put away stays so.
@@ -266,27 +350,61 @@ impl Home {
         self.change(|settings| settings.writes = writes, cx);
     }
 
-    /// The user may say how they want to be answered: the settings follow.
+    /// The user may change a setting by saying it: these follow.
     fn follow_what_was_said(&mut self, cx: &mut Context<Self>) {
-        let (times, writes) = self.shown.switched;
-        if std::mem::replace(&mut self.switched, times) != times {
-            self.writes(writes, cx);
+        for (number, values) in std::mem::take(&mut self.shown.set) {
+            if number > self.set {
+                self.set = number;
+                self.change(|settings| *settings = own::changed(settings, &values), cx);
+            }
+        }
+        // Notes are taken once they have said that the others know: they
+        // aren't asked again.
+        if self.shown.notes.is_some() && !self.settings.told_others {
+            self.change(|settings| settings.told_others = true, cx);
         }
     }
 
-    /// Puts the pill away: nothing is heard while it can't be seen.
+    /// The key, as the user's keyboard has it, when there is one and it works.
+    pub fn one_key(&self) -> Option<&'static str> {
+        let works = self.watching.is_some() && access::has(Need::Acting);
+        let name = words::one_key(&self.settings.key, self.language());
+        (works && !name.is_empty()).then_some(name)
+    }
+
+    /// The user puts the pill away: nothing is heard while it can't be seen.
+    /// When no key brings it back, what does is told before it goes.
     pub fn hide(&mut self, cx: &mut Context<Self>) {
-        self.hidden = true;
-        self.listened = !self.shown.muted;
+        if self.leaves.is_none() {
+            self.listened = !self.shown.muted;
+        }
         self.tell(Command::Mute(true));
+        if self.one_key().is_some() || std::mem::replace(&mut self.told_how, true) {
+            self.goes_away(cx);
+        } else {
+            self.leaves = Some(Instant::now() + LEAVES);
+            self.news.push(words::comes_back(self.language()).into());
+            cx.notify();
+        }
+    }
+
+    fn goes_away(&mut self, cx: &mut Context<Self>) {
+        (self.hidden, self.leaves) = (true, None);
         let _ = std::fs::remove_file(self.file.with_file_name(DOOR));
         cx.notify();
+    }
+
+    /// Has the pill go, once how it comes back was read.
+    pub fn leaves(&mut self, now: Instant, cx: &mut Context<Self>) {
+        if self.leaves.is_some_and(|at| now >= at) {
+            self.goes_away(cx);
+        }
     }
 
     /// Shows the pill, which has something for the user: the microphone
     /// stays off.
     pub fn show(&mut self, cx: &mut Context<Self>) {
-        self.hidden = false;
+        (self.hidden, self.leaves) = (false, None);
         cx.notify();
     }
 
@@ -301,7 +419,18 @@ impl Home {
     /// Whether the user started the application again to see it.
     pub fn answer_the_door(&mut self, cx: &mut Context<Self>) {
         if std::fs::remove_file(self.file.with_file_name(DOOR)).is_ok() {
+            self.is_called(cx);
+        }
+    }
+
+    /// The user started the application again, or pressed its picture in the
+    /// Dock: a pill that was put away comes back, one that is there takes the
+    /// keyboard. That is how it is reached without a mouse.
+    pub fn is_called(&mut self, cx: &mut Context<Self>) {
+        if self.hidden || self.leaves.is_some() {
             self.come_back(cx);
+        } else {
+            self.called = true;
         }
     }
 
@@ -313,13 +442,12 @@ impl Home {
             return;
         }
         self.keeps();
-        for does in Does::ALL {
-            if keys_of(&before, does) != keys_of(&self.settings, does) {
-                self.take_shortcut(does);
-            }
-        }
+        self.folder_gone &= before.folder == self.settings.folder;
         if before.theme != self.settings.theme {
             self.apply_theme(cx);
+        }
+        if before.key != self.settings.key {
+            self.watch_key();
         }
         self.ball.borrow_mut().orb.is_made_of(self.settings.orb);
         self.tell(Command::Settings(Box::new(self.settings.clone())));
@@ -330,6 +458,8 @@ impl Home {
     /// it up on its way.
     pub fn puts(&mut self, place: Place, screen: &str, cx: &mut Context<Self>) {
         self.settings.puts(place, screen);
+        // It may be asked to go elsewhere by saying it.
+        self.tell(Command::Settings(Box::new(self.settings.clone())));
         cx.notify();
     }
 
@@ -389,42 +519,14 @@ impl Home {
         cx.notify();
     }
 
-    fn take_shortcut(&mut self, does: Does) {
-        let keys = keys_of(&self.settings, does);
-        if let Some(shortcuts) = &mut self.shortcuts {
-            self.refused[does as usize] = shortcuts.set(does, keys).err();
+    /// Watches the key of the settings from now on.
+    fn watch_key(&self) {
+        if let Some(watching) = &self.watching {
+            watching.set(Key::named(&self.settings.key));
         }
-    }
-
-    /// Uses `keys` for that, unless the other shortcut is the same: the one
-    /// there was is then kept.
-    pub fn use_shortcut(&mut self, does: Does, keys: &str, cx: &mut Context<Self>) {
-        let taken = Does::ALL
-            .into_iter()
-            .any(|other| other != does && same(keys_of(&self.settings, other), keys));
-        if taken {
-            self.refused[does as usize] = Some(Refused::Same);
-            cx.notify();
-            return;
-        }
-        self.refused[does as usize] = None;
-        self.change(
-            |settings| match does {
-                Does::Microphone => settings.shortcut = keys.into(),
-                Does::Writing => settings.writes_shortcut = keys.into(),
-            },
-            cx,
-        );
     }
 
     pub fn apply_theme(&self, cx: &mut App) {
         apply_theme(&self.settings, cx);
-    }
-}
-
-fn keys_of(settings: &Settings, does: Does) -> &str {
-    match does {
-        Does::Microphone => &settings.shortcut,
-        Does::Writing => &settings.writes_shortcut,
     }
 }
