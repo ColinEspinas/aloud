@@ -133,8 +133,11 @@ impl System {
         let (mut all, mut listed) = (Vec::new(), Vec::new());
         for manager in self.followed.values() {
             for session in sessions(manager)? {
+                // One that ends meanwhile takes none of the others with it.
                 // SAFETY: plain calls of the system's interfaces.
-                let id = unsafe { text(session.GetSessionInstanceIdentifier()?) };
+                let Ok(id) = (unsafe { session.GetSessionInstanceIdentifier() }) else { continue };
+                // SAFETY: the system's own text, given once.
+                let id = unsafe { text(id) };
                 if !self.sessions.contains_key(&id) {
                     let changes: IAudioSessionEvents = Changes(self.news.clone()).into();
                     // Before its state is read: none of its changes is missed.
@@ -142,7 +145,7 @@ impl System {
                     unsafe { session.RegisterAudioSessionNotification(&changes)? };
                     self.sessions.insert(id.clone(), (session.clone(), changes));
                 }
-                all.push(state(&session)?);
+                all.extend(state(&session).ok());
                 listed.push(id);
             }
         }
@@ -404,19 +407,27 @@ mod tests {
             return;
         }
         // All of it is let go of at once.
-        let Ok(computer) = Computer::of_the_speakers() else {
+        let (closes, closed) = channel();
+        let Ok(computer) = Computer::of_the_speakers(closes) else {
             return;
         };
+        // It is told of a little before it can be seen.
         let mut until = |wanted: bool| {
-            let asked = Instant::now();
+            let (asked, mut is_told) = (Instant::now(), false);
             while asked.elapsed() < Duration::from_secs(10) {
-                if told.recv_timeout(Duration::from_secs(1)).is_ok() && runs() == wanted {
+                is_told |= told.recv_timeout(Duration::from_millis(200)).is_ok();
+                if is_told && runs() == wanted {
                     return true;
                 }
             }
             false
         };
-        assert!(until(true), "it isn't told that it begins");
+        let begins = until(true);
+        if let Ok(Err(_)) = closed.try_recv() {
+            // There are no speakers.
+            return;
+        }
+        assert!(begins, "it isn't told that it begins");
         drop(computer);
         assert!(until(false), "it isn't told that it ends");
     }

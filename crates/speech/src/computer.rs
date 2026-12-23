@@ -19,6 +19,22 @@ mod system;
 #[cfg(windows)]
 #[path = "computer/windows.rs"]
 mod system;
+/// The other systems have it to come.
+#[cfg(not(any(windows, target_os = "macos")))]
+mod system {
+    use super::{How, Sound};
+    use std::sync::atomic::AtomicBool;
+
+    pub(super) const SPEAKERS: bool = false;
+
+    pub(super) fn left_out() -> Option<u32> {
+        None
+    }
+
+    pub(super) fn listen(_: How, _: &AtomicBool, _: &dyn Fn(Sound)) -> Result<(), String> {
+        Err("what the computer plays can't be heard on this system yet".into())
+    }
+}
 
 /// The samples in a second of what is given on, in one channel.
 pub const RATE: u32 = 48_000;
@@ -88,10 +104,11 @@ impl Computer {
     }
 
     /// The speakers as they are, all of it let go of, to see that it opens.
+    /// `closed` is told once it isn't any more, or when there are none.
     #[cfg(all(test, windows))]
-    pub(crate) fn of_the_speakers() -> io::Result<Self> {
-        Self::start(|over| {
-            let _ = system::listen(How::Speakers, over, &|_| ());
+    pub(crate) fn of_the_speakers(closed: std::sync::mpsc::Sender<Result<(), String>>) -> io::Result<Self> {
+        Self::start(move |over| {
+            let _ = closed.send(system::listen(How::Speakers, over, &|_| ()));
         })
     }
 
@@ -115,7 +132,7 @@ fn wait(lasting: Duration, over: &AtomicBool) {
 }
 
 /// What brings a sound to [`RATE`], when it isn't.
-#[cfg_attr(windows, expect(dead_code, reason = "Windows gives the rate it is asked for"))]
+#[cfg_attr(not(target_os = "macos"), expect(dead_code, reason = "Windows gives the rate it is asked for"))]
 fn bringing(from: u32) -> Option<LinearResampler> {
     (from != RATE)
         .then(|| LinearResampler::create(from as i32, RATE as i32))
@@ -146,10 +163,14 @@ mod tests {
             panic!("no thread");
         };
         let mut heard = 0;
-        let first = came.recv_timeout(Duration::from_secs(10));
+        let Ok(first) = came.recv_timeout(Duration::from_secs(10)) else {
+            // The system asks who is in front of it first, and waits: no one
+            // is where it is only built.
+            return;
+        };
         // A machine that only builds may have no sound at all, or an older
         // system.
-        if let Ok(Ok(_)) = first {
+        if first.is_ok() {
             let began = Instant::now();
             while began.elapsed() < Duration::from_secs(1) {
                 if let Ok(Ok(count)) = came.recv_timeout(Duration::from_secs(1)) {

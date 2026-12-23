@@ -96,12 +96,15 @@ mod tests {
         Foundation::HANDLE,
         System::Threading::{
             ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetCurrentThread, GetPriorityClass,
-            GetThreadPriority, NORMAL_PRIORITY_CLASS,
+            GetThreadPriority, NORMAL_PRIORITY_CLASS, SetPriorityClass,
         },
     };
 
     #[test]
     fn the_application_comes_first_and_not_what_it_starts() {
+        // What runs the tests may have been put after the rest.
+        // SAFETY: the handle is this process's own.
+        unsafe { SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS) }.expect("told");
         of_the_rest();
         // SAFETY: both handles are open.
         assert_eq!(

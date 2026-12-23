@@ -15,6 +15,9 @@
 //!   it is what they asked for ([`leave`]);
 //! - [`key`] is the one the user talks with, from any program.
 
+// The systems whose turn comes later don't use all of it.
+#![cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+
 pub mod access;
 pub mod behind;
 mod change;

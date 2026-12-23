@@ -18,6 +18,24 @@ mod system;
 #[cfg(windows)]
 #[path = "calls/windows.rs"]
 mod system;
+/// The other systems have it to come.
+#[cfg(not(any(windows, target_os = "macos")))]
+mod system {
+    use super::{News, Use};
+    use std::sync::mpsc::Sender;
+
+    pub(super) struct System;
+
+    impl System {
+        pub fn new(_: Sender<News>) -> Option<Self> {
+            None
+        }
+
+        pub fn uses(&mut self) -> Vec<Use> {
+            Vec::new()
+        }
+    }
+}
 
 #[cfg(windows)]
 pub(crate) use system::plays_and_is_ours;
@@ -73,11 +91,15 @@ pub fn watch(told: impl Fn(Option<Call>) + Send + 'static) -> io::Result<Watchin
 
 fn follow(mut uses: impl FnMut() -> Vec<Use>, news: &Receiver<News>, told: &dyn Fn(Option<Call>)) {
     let mut judge = Judge::default();
+    let mut settles = 0;
     loop {
         if judge.look(Instant::now(), &uses()) {
             told(judge.call.clone());
         }
-        let next = match judge.again(Instant::now()) {
+        let again = judge.again(Instant::now());
+        let again = if settles > 0 { Some(again.map_or(SETTLES, |again| again.min(SETTLES))) } else { again };
+        settles = u32::saturating_sub(settles, 1);
+        let next = match again {
             Some(after) => news.recv_timeout(after),
             None => news.recv().map_err(RecvTimeoutError::from),
         };
@@ -86,11 +108,16 @@ fn follow(mut uses: impl FnMut() -> Vec<Use>, news: &Receiver<News>, told: &dyn 
         match next {
             Ok(News::Over) | Err(RecvTimeoutError::Disconnected) => return,
             Ok(News::Changed) if news.try_iter().any(over) => return,
-            Ok(News::Changed) | Err(RecvTimeoutError::Timeout) => {}
+            Ok(News::Changed) => settles = LOOKS,
+            Err(RecvTimeoutError::Timeout) => {}
         }
     }
 }
 
+/// What is new is told of a little before it can be seen, and nothing more is
+/// told: it is looked for again after this long, so many times.
+const SETTLES: Duration = Duration::from_millis(400);
+const LOOKS: u32 = 3;
 /// How long a program uses the microphone for before it is a call: a page
 /// that only tries it is not.
 const SURE: Duration = Duration::from_secs(2);
@@ -196,6 +223,28 @@ impl Judge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_call_that_is_told_of_before_it_can_be_seen_isn_t_missed() {
+        let (news, receiver) = channel();
+        news.send(News::Changed).expect("told");
+        let (told, came) = channel();
+        let mut looks = 0;
+        let sees = move || {
+            looks += 1;
+            // Neither at first, nor as it is told of.
+            if looks > 2 { uses("teams.exe", true, Some(7)) } else { Vec::new() }
+        };
+        let follows = std::thread::spawn(move || {
+            follow(sees, &receiver, &|call| {
+                let _ = told.send(call);
+            });
+        });
+        let call = came.recv_timeout(SURE * 4).expect("told");
+        assert_eq!(call.map(|call| call.program).as_deref(), Some("teams.exe"));
+        news.send(News::Over).expect("told");
+        follows.join().expect("over");
+    }
 
     fn uses(program: &str, hears: bool, plays: Option<u32>) -> Vec<Use> {
         vec![Use {

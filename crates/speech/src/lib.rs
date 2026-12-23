@@ -21,6 +21,9 @@
 //! Every engine runs on a thread of its own and is spoken to through
 //! channels: nothing here waits on the window's thread.
 
+// The systems whose turn comes later don't use all of it.
+#![cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+
 mod ahead;
 pub mod audio;
 pub mod calls;

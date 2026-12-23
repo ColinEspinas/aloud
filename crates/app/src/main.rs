@@ -5,6 +5,9 @@
 //! `--profile <folder>` runs a copy for trying, which keeps everything in
 //! that folder, and `--silent` one with neither microphone nor speakers.
 
+// The systems whose turn comes later don't use all of it.
+#![cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+
 // No terminal window alongside it, outside development.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 

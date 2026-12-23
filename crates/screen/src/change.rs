@@ -149,7 +149,8 @@ impl Watching {
         let moved = self.stirs.iter().enumerate().filter(|(square, _)| {
             self.is_calm(*square) && print.square(*square).within(self.within).is_some()
         });
-        moved.map(|(_, (_, moved))| moved.elapsed()).min().unwrap_or_default()
+        // The clock is read once: there are thousands of squares.
+        moved.map(|(_, (_, moved))| *moved).max().map(|moved| moved.elapsed()).unwrap_or_default()
     }
 
     /// How long nothing at all has moved for: what turns while a page loads
@@ -230,10 +231,12 @@ mod tests {
         }
         assert_eq!(watching.change(), None);
         std::thread::sleep(Duration::from_millis(30));
-        watching.sees(with(&[turns(4)]));
-        assert!(watching.still() >= Duration::from_millis(30) + watching.dead());
+        // By more than a caret is wide.
+        watching.sees(with(&[turns(5)]));
+        let dead = watching.dead();
+        assert!(watching.still() >= Duration::from_millis(30) + dead);
         // Beside it, what was expected.
-        watching.sees(with(&[turns(5), at(300, 300, 18, 18)]));
+        watching.sees(with(&[turns(6), at(300, 300, 18, 18)]));
         assert!(matches!(watching.change(), Some(Change::Small(_))));
     }
 
