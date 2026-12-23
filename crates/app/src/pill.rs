@@ -22,7 +22,7 @@ use self::{
     show::{End, Past, Seen, Show},
 };
 use crate::{
-    awake::{Clock, Frames},
+    awake::Frames,
     ball::{Calls, Spot},
     home::Home,
     motion::{How, Value},
@@ -135,9 +135,9 @@ pub fn open(home: Entity<Home>, cx: &mut App) {
         // two looks, GPUI is not at work.
         let mut passes = None;
         let mut shown = true;
-        let mut clock = Clock::new(cx.background_executor().clone());
+        let mut due = Instant::now();
         loop {
-            let late = clock.late();
+            let late = Instant::now().saturating_duration_since(due);
             if late > LATE {
                 log::info!("pill: held up for {} ms", late.as_millis());
             }
@@ -160,7 +160,8 @@ pub fn open(home: Entity<Home>, cx: &mut App) {
                     native.takes_keyboard(takes);
                 }
             }
-            clock.after(wish.wait).await;
+            due = Instant::now() + wish.wait;
+            cx.background_executor().timer(wish.wait).await;
         }
     })
     .detach();

@@ -463,6 +463,7 @@ impl Tells {
             tool: tool.into(),
             input,
             kind: kind.into(),
+            name: String::new(),
         };
         shown.view.asked = Some((ask, lasting));
         shown

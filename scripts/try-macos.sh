@@ -49,6 +49,7 @@ killall TextEdit 2> /dev/null
 sleep 2
 kill "$pill" 2> /dev/null
 echo "at rest:"; grep "^ *$pill " trial/rest.txt
+echo "the application held up: $(grep -o '[a-z]*: held up for [0-9]*' trial/first.txt trial/pill.txt | tr '\n' ',')"
 
 # All that it shows, one thing after the other, over the desktop.
 if cargo build --release -p aloud --features pictures,gpui_platform/test-support \
@@ -65,29 +66,31 @@ if cargo build --release -p aloud --features pictures,gpui_platform/test-support
         sleep 0.3
     done
     kill "$looks" 2> /dev/null
-    # And with nothing else asked of the computer: where it is when the
-    # thread of the windows doesn't do what it is given, and what helps.
+    # And with nothing else asked of the computer: how long the thread of the
+    # windows takes to do what it is given, without what is done about it and
+    # with it, started from here and as the user does.
     looks_app="$root/trial-looks/Aloud looks.app"
     mkdir -p "$root/trial-looks"
     cp -R "$root/dist/Aloud.app" "$looks_app"
     cp target/release/aloud "$looks_app/Contents/MacOS/aloud"
     plutil -replace CFBundleIdentifier -string com.colinespinas.aloud.looks "$looks_app/Contents/Info.plist"
     codesign --force --sign - "$looks_app"
-    for how in here-sample-1 here-sample-2 here-sample-3 here-wakes-1 here-wakes-2 \
-        here-gives-1 here-gives-2 here-empties-1 here-empties-2 \
-        opened-watches-1 opened-empties-1 opened-empties-2; do
+    for how in opened-without-1 here-without-1 opened-1 opened-2 opened-3 opened-4 opened-5 \
+        here-1 here-2 here-3 here-4 opened-without-2; do
         said="$root/trial/again-$how.txt"
-        with="${how#*-}"
         case "$how" in
-            here-*) ALOUD_HELD="$with" ALOUD_LOG=debug target/release/aloud --live 9 > "$said" 2>&1 & ;;
-            *) open -n --env ALOUD_HELD="$with" --env ALOUD_LOG=debug \
+            here-*) ALOUD_HELD="$how" ALOUD_LOG=debug target/release/aloud --live 9 > "$said" 2>&1 & ;;
+            *) open -n --env ALOUD_HELD="$how" --env ALOUD_LOG=debug \
                 --stdout "$said" --stderr "$said" "$looks_app" --args --live 9 ;;
         esac
-        sleep 13
+        sleep 7
+        screencapture -x -t jpg "$root/trial/again-$how.jpg"
+        sleep 6
         looks="$(pgrep -f -- '--live 9' | head -1)"
         [ -n "$looks" ] && kill "$looks" && echo "it had to be stopped" >> "$said"
-        echo "$how: $(grep -c ' step ' "$said") steps of 8"
-        grep -o 'queue: .*' "$said"
+        echo "$how: $(grep -c ' step ' "$said") steps of 8, held up:" \
+            "$(grep -o '[a-z]*: held up for [0-9]*' "$said" | sed 's/: held up for / /' | tr '\n' ',')" \
+            "queue: $(grep -o 'queue: [0-9]*' "$said" | grep -o '[0-9]*' | tr '\n' ' ')"
     done
     echo "photographed: $(grep -c ' step ' trial/looks.txt) steps, held up $(grep -c 'held up' trial/looks.txt) times"
 else

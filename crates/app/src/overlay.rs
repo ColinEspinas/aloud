@@ -20,7 +20,7 @@ use self::{
     note::{Around, Note},
 };
 use crate::{
-    awake::{Clock, Frames},
+    awake::Frames,
     ball::{self, LIGHT, Seat, Spot as Middle},
     home::Home,
     native::{self, Native, Screen},
@@ -141,9 +141,9 @@ pub fn open(home: &Entity<Home>, cx: &mut App) {
         let hand = Rc::new(RefCell::new(Hand::new()));
         let mut sheets: Vec<Sheet> = Vec::new();
         let (mut ready, mut pressing) = (false, false);
-        let mut clock = Clock::new(cx.background_executor().clone());
+        let mut due = Instant::now();
         loop {
-            let late = clock.late();
+            let late = Instant::now().saturating_duration_since(due);
             if late > LATE {
                 log::info!("overlay: held up for {} ms", late.as_millis());
             }
@@ -239,7 +239,8 @@ pub fn open(home: &Entity<Home>, cx: &mut App) {
             }
             pressing = pressed;
             let wait = if shown { CLOSE_LOOK } else { LOOK };
-            let mut timer = clock.after(wait).fuse();
+            due = Instant::now() + wait;
+            let mut timer = cx.background_executor().timer(wait).fuse();
             futures::select_biased! {
                 () = timer => {}
                 _ = tells.next() => while tells.try_recv().is_ok() {},

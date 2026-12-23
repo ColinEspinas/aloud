@@ -48,6 +48,9 @@ pub struct Ask {
     /// `move`, `search`, `execute`, `think`, `fetch`. Empty when the agent
     /// doesn't say.
     pub kind: String,
+    /// The tool's own name, as `Bash` or `mcp__mail__send`. Empty when the
+    /// agent doesn't say.
+    pub name: String,
 }
 
 /// What the agent is given at once.

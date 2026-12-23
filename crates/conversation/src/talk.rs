@@ -808,6 +808,11 @@ impl Talk {
         self.question.take().map(|(question, _)| question)
     }
 
+    /// Whether the user is being asked something.
+    pub fn asks(&self) -> bool {
+        self.question.is_some()
+    }
+
     /// Whether the agent has something to do.
     pub fn works(&self) -> bool {
         self.working || self.next.is_some()

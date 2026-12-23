@@ -590,6 +590,7 @@ mod tests {
             tool: String::new(),
             input,
             kind: String::new(),
+            name: String::new(),
         }
     }
 

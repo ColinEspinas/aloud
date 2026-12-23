@@ -1,55 +1,7 @@
-//! What the user is asked before, and whether what they say allows it.
+//! Whether what the user says allows what they were asked.
 //!
 //! Only a short answer that says nothing else is taken: "yes, but not that
 //! file" allows nothing.
-
-use agents::Ask;
-use screen::risk;
-use serde_json::Value;
-
-/// Whether `ask`, a tool of the agent's own, can be used without asking the
-/// user: it only looks, or changes a file of theirs that an agent is
-/// expected to. Whatever isn't known to be harmless isn't.
-pub fn harmless(ask: &Ask) -> bool {
-    let given = |name: &str| ask.input.get(name).and_then(Value::as_str);
-    match ask.kind.as_str() {
-        "read" | "search" | "think" | "fetch" => true,
-        "edit" => ["file_path", "path", "notebook_path", "abs_path"]
-            .into_iter()
-            .find_map(given)
-            .is_some_and(ordinary),
-        "execute" => given("command").is_some_and(risk::only_looks),
-        _ => false,
-    }
-}
-
-/// Whether `file` is one of the user's work: not of the system's, nor one
-/// that says how programs run. The paths of every system are read on each:
-/// what isn't understood would pass for harmless.
-fn ordinary(file: &str) -> bool {
-    let named = |part: &str| {
-        let part = part.to_lowercase();
-        !part.starts_with('.')
-            && ![
-                "windows",
-                "program files",
-                "program files (x86)",
-                "programdata",
-                "appdata",
-                "library",
-                "system32",
-                "startup",
-                "etc",
-                "bin",
-                "usr",
-            ]
-            .contains(&part.as_str())
-    };
-    !risk::is_program_file(file)
-        && file
-            .split(['/', '\\'])
-            .all(|part| part == "." || named(part))
-}
 
 /// What an answer out loud means.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -165,44 +117,6 @@ mod tests {
             "",
         ] {
             assert_eq!(verdict(said), None, "{said}");
-        }
-    }
-
-    #[test]
-    fn what_only_looks_or_works_on_the_user_s_files_isn_t_asked_about() {
-        let ask = |kind: &str, input: Value| Ask {
-            tool: "a tool".into(),
-            input,
-            kind: kind.into(),
-        };
-        let file = |path: &str| serde_json::json!({ "file_path": path });
-        let command = |command: &str| serde_json::json!({ "command": command });
-        for (kind, input) in [
-            ("read", file("C:\\Windows\\win.ini")),
-            ("search", Value::Null),
-            ("fetch", Value::Null),
-            ("edit", file("C:\\Users\\me\\projects\\site\\index.html")),
-            ("edit", file("/home/me/notes.md")),
-            ("edit", file("./src/notes.md")),
-            ("execute", command("git status")),
-        ] {
-            assert!(harmless(&ask(kind, input.clone())), "{kind} {input}");
-        }
-        for (kind, input) in [
-            ("edit", file("C:\\Users\\me\\.ssh\\config")),
-            ("edit", file("C:\\Windows\\System32\\drivers\\hosts")),
-            ("edit", file("/home/me/.bashrc")),
-            ("edit", file("/home/me/work/../.bashrc")),
-            ("edit", file("notes/../../other.md")),
-            ("edit", file("C:\\Users\\me\\run.ps1")),
-            ("edit", Value::Null),
-            ("execute", command("git push")),
-            ("execute", Value::Null),
-            ("delete", file("/home/me/notes.md")),
-            ("other", Value::Null),
-            ("", file("/home/me/notes.md")),
-        ] {
-            assert!(!harmless(&ask(kind, input.clone())), "{kind} {input}");
         }
     }
 

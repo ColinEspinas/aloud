@@ -87,6 +87,34 @@ impl Leave {
     }
 }
 
+/// Whether `request` asks for what one of `verbs` says: not for the contrary,
+/// nor whether it was done, nor to be asked first.
+pub fn orders(request: &str, verbs: &[&str]) -> bool {
+    let flat = format!(" {} ", words(request).join(" "));
+    if HOLDS.iter().any(|hold| flat.contains(&format!(" {hold} "))) {
+        return false;
+    }
+    let mut ordered = false;
+    for part in request.split(['.', '!', '?', ';', '\n', '…', ',', ':']) {
+        let all = words(part);
+        let has = |from: usize, to: usize, known: &[&str]| {
+            all[from.min(all.len())..to.min(all.len())]
+                .iter()
+                .any(|word| known.contains(&word.as_str()))
+        };
+        for (at, _) in all.iter().enumerate().filter(|(_, word)| verbs.contains(&word.as_str())) {
+            let before = at.saturating_sub(5);
+            if has(before, at, &NOT) && !has(before, at, &FORGET)
+                || has(at + 1, at + 3, &["pas", "jamais", "rien"])
+            {
+                return false;
+            }
+            ordered |= !has(at.saturating_sub(4), at, &QUESTIONS);
+        }
+    }
+    ordered
+}
+
 /// What a request says.
 #[derive(Debug, Default)]
 struct Said {

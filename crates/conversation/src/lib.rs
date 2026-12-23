@@ -7,6 +7,7 @@
 
 mod acting;
 pub mod approval;
+mod consent;
 pub mod engine;
 mod french;
 pub mod instructions;

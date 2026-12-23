@@ -161,7 +161,6 @@ dependencies = [
  "companion",
  "conversation",
  "dirs",
- "dispatch2",
  "fndn",
  "futures",
  "global-hotkey",

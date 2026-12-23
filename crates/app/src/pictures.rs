@@ -350,7 +350,7 @@ pub fn live(seconds: u64) {
             crate::awake::stay(cx);
             #[cfg(target_os = "macos")]
             if let Ok(how) = std::env::var("ALOUD_HELD") {
-                held::watch(how, cx);
+                held::watch(how);
             }
             cx.set_quit_mode(QuitMode::Explicit);
             let home = cx.new(|_| Home::still(Settings::default(), Shown::default()));
@@ -377,7 +377,7 @@ pub fn live(seconds: u64) {
                     // The card opens as the ball comes home.
                     |shown| {
                         let question = json!({ "question": "Delete these two issues for good?" });
-                        let ask = Ask { tool: String::new(), input: question, kind: "other".into() };
+                        let ask = Ask { tool: String::new(), input: question, kind: "other".into(), name: String::new() };
                         shown.view.status = Status::Asking;
                         shown.view.asked = Some((ask, false));
                     },
@@ -401,13 +401,12 @@ pub fn live(seconds: u64) {
                     },
                 ];
                 let step = Duration::from_secs(seconds) / steps.len() as u32;
-                let mut clock = crate::awake::Clock::new(cx.background_executor().clone());
                 // The bar takes its place first.
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 for (at, change) in steps.into_iter().enumerate() {
                     log::debug!("step {at}");
                     told(&home, change, cx);
-                    clock.after(step).await;
+                    cx.background_executor().timer(step).await;
                 }
                 cx.update(|cx| cx.quit());
             })

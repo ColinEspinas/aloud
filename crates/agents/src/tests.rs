@@ -325,6 +325,7 @@ fn the_answers_the_user_gives_are_the_agent_s_options() {
             tool: "Write notes.md".into(),
             input: json!({}),
             kind: "other".into(),
+            name: String::new(),
         }
     );
     session.answer(&asked, Answer::Deny).expect("answered");
@@ -661,6 +662,7 @@ fn what_a_tool_does_is_known_when_it_is_asked_for() {
     acp.read(
         &json!({ "jsonrpc": "2.0", "method": "session/update", "params": { "update": {
             "sessionUpdate": "tool_call", "toolCallId": "t1", "title": "Read a.txt", "kind": "read",
+            "_meta": { "claudeCode": { "toolName": "Read" } },
         } } })
         .to_string(),
     );
@@ -673,7 +675,7 @@ fn what_a_tool_does_is_known_when_it_is_asked_for() {
     let [Event::Asked(_, ask)] = asked.events.as_slice() else {
         panic!("{:?}", asked.events)
     };
-    assert_eq!(ask.kind, "read");
+    assert_eq!((ask.kind.as_str(), ask.name.as_str()), ("read", "Read"));
 }
 
 /// The answer to `session/new` of an agent with a model and a mode, whose

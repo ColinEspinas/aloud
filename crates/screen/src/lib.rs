@@ -15,6 +15,7 @@
 //!   it is what they asked for ([`leave`]).
 
 pub mod access;
+pub mod command;
 pub mod doer;
 mod dragging;
 pub mod leave;

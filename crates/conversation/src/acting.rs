@@ -133,6 +133,7 @@ fn ask(input: Value) -> Ask {
         tool: String::new(),
         input,
         kind: String::new(),
+        name: String::new(),
     }
 }
 

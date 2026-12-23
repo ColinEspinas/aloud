@@ -37,6 +37,7 @@ fn asks() -> Event {
             tool: "Write `notes.md`".into(),
             input: json!({}),
             kind: "edit".into(),
+            name: String::new(),
         },
     )
 }
@@ -323,7 +324,7 @@ fn no_end_of_a_question_answers_it() {
             ("rm -rf x", json!({ "command": "rm -rf x" })),
             ("", json!({})),
         ] {
-            let ask = Ask { tool: tool.into(), input, kind: String::new() };
+            let ask = Ask { tool: tool.into(), input, kind: String::new(), name: String::new() };
             let question = approval::plain(&asking(&ask, language));
             let words: Vec<&str> = question.split(' ').collect();
             for from in 0..words.len() {
@@ -343,6 +344,7 @@ fn a_command_is_asked_for_by_what_it_is_for() {
         tool: "rm -rf target".into(),
         input: json!({ "command": "rm -rf target", "description": "Remove the build." }),
         kind: "execute".into(),
+        name: "Bash".into(),
     };
     assert_eq!(
         asking(&ask, Language::English),

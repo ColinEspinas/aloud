@@ -100,6 +100,8 @@ pub struct Acp {
     /// What the tools called in this turn do, by their call: a request to
     /// use one doesn't say it again.
     kinds: HashMap<String, String>,
+    /// The names of those tools, the same way.
+    names: HashMap<String, String>,
     /// The compaction told as a tool's call, by its call.
     compacts: Option<String>,
     /// The last compaction that ended: what is still said of it is old.
@@ -127,6 +129,7 @@ impl Acp {
             pictures: false,
             steers: false,
             kinds: HashMap::new(),
+            names: HashMap::new(),
             compacts: None,
             compacted: None,
         }
@@ -149,6 +152,7 @@ impl Acp {
         };
         self.turn += 1;
         self.kinds.clear();
+        self.names.clear();
         let mut prompt = Vec::new();
         if let Some(instructions) = self.instructions.take() {
             prompt.push(json!({ "type": "text", "text": instructions }));
@@ -430,6 +434,9 @@ impl Acp {
         if let Some(kind) = update.get("kind").and_then(Value::as_str) {
             self.kinds.insert(call.to_string(), kind.to_string());
         }
+        if let Some(name) = update.pointer("/_meta/claudeCode/toolName").and_then(Value::as_str) {
+            self.names.insert(call.to_string(), name.to_string());
+        }
     }
 
     /// Whether `update`, of a tool's call, is of a compaction.
@@ -669,6 +676,11 @@ impl Acp {
                 let title = text_of(call.get("title"));
                 self.keep_kind(&text_of(call.get("toolCallId")), call);
                 let ask = Ask {
+                    name: self
+                        .names
+                        .get(&text_of(call.get("toolCallId")))
+                        .cloned()
+                        .unwrap_or_default(),
                     kind: self
                         .kinds
                         .get(&text_of(call.get("toolCallId")))

@@ -5,13 +5,16 @@
 //! program) is on a thread of its own, and tells this one.
 
 use crate::{
-    acting, approval, french, instructions,
+    acting, approval,
+    consent::Consent,
+    french, instructions,
     settings::{Asks, Pace, Settings, Voice},
     subtitles,
     talk::{Act, Status, Talk, View},
 };
 use agents::{
-    AgentKind, Answer, ConfigOption, Event, Login, Message, Said, Session, Setup, System,
+    AgentKind, Answer, Ask, ConfigOption, Event, Login, Message, Question, Said, Session, Setup,
+    System,
     install::{self, Fetch as _, Https},
     sign_in,
 };
@@ -33,6 +36,7 @@ use speech::{
     voices::{Failure, Floor, Say, Spoken, elevenlabs, local},
 };
 use std::{
+    collections::VecDeque,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard,
@@ -246,6 +250,9 @@ impl Engine {
                     looks: 0,
                     told_writes: false,
                     watching: false,
+                    consent: Consent::default(),
+                    question: None,
+                    waiting: VecDeque::new(),
                     next: Shown::default(),
                 };
                 running.run(&receiver);
@@ -383,6 +390,11 @@ struct Running {
     told_writes: bool,
     /// The user's hands are watched, for the agent to give way to them.
     watching: bool,
+    /// What the user agreed to, for their task.
+    consent: Consent,
+    /// The agent's question that they are asked, and those that come after.
+    question: Option<(Question, Ask)>,
+    waiting: VecDeque<(Question, Ask)>,
     next: Shown,
 }
 
@@ -508,6 +520,58 @@ impl Running {
                 .clone()
                 .filter(|_| approval::verdict(said) == Some(approval::Verdict::Allow)),
         }
+    }
+
+    /// Whether `ask` needs nothing of the user.
+    fn allows(&self, ask: &Ask) -> bool {
+        match self.settings.asks {
+            Asks::Always => false,
+            Asks::Risky => self.consent.covers(ask),
+            Asks::Never => true,
+        }
+    }
+
+    /// Asks the user, one thing at a time: the others wait for their turn.
+    fn asks(&mut self, question: Question, ask: Ask, now: Instant) -> Vec<Act> {
+        if self.talk.asks() {
+            self.waiting.push_back((question, ask));
+            return Vec::new();
+        }
+        self.question = Some((question.clone(), ask.clone()));
+        self.talk.agent(Event::Asked(question, ask), now)
+    }
+
+    /// The user answered `question`.
+    fn answered(&mut self, question: &Question, answer: Answer) {
+        let asked = self.question.take_if(|(asked, _)| asked.id == question.id);
+        if let Some((question, ask)) = asked
+            && answer != Answer::Deny
+            && !acting::is_own(&question)
+        {
+            self.consent.agrees(&ask);
+        }
+    }
+
+    /// Asks what waits, once nothing else is asked. What the last yes covers
+    /// has it too.
+    fn asks_next(&mut self, now: Instant) {
+        while !self.talk.asks()
+            && let Some((question, ask)) = self.waiting.pop_front()
+        {
+            let acts = if !acting::is_own(&question) && self.allows(&ask) {
+                vec![Act::Answer(question, Answer::Allow)]
+            } else {
+                self.asks(question, ask, now)
+            };
+            self.act(acts);
+        }
+    }
+
+    /// The user asks for something else, or for more of the same.
+    fn begins(&mut self, said: &str) {
+        let follows = self.talk.follows();
+        let goes_on = follows.cut || follows.question.is_some();
+        self.consent.begins(said, goes_on);
     }
 
     /// Drops what is being done on the screen.
@@ -907,15 +971,12 @@ impl Running {
                         self.next.agent = Agent::Failed(text.clone());
                     }
                 }
-                Event::Asked(question, ask)
-                    if self.talk.listens()
-                        && match self.settings.asks {
-                            Asks::Always => false,
-                            Asks::Risky => approval::harmless(ask),
-                            Asks::Never => true,
-                        } =>
-                {
-                    acts.push(Act::Answer(question.clone(), Answer::Allow));
+                Event::Asked(question, ask) if self.talk.listens() => {
+                    if self.allows(ask) {
+                        acts.push(Act::Answer(question.clone(), Answer::Allow));
+                        continue;
+                    }
+                    acts.extend(self.asks(question.clone(), ask.clone(), now));
                     continue;
                 }
                 _ => {}
@@ -1036,7 +1097,7 @@ impl Running {
             }
             Of::Asks(question) => {
                 let (question, ask) = acting::asked(question, language);
-                self.talk.agent(Event::Asked(question, ask), now)
+                self.asks(question, ask, now)
             }
             // Of steps that were stopped since.
             Of::Finished(_) if !self.finishing => Vec::new(),
@@ -1057,8 +1118,11 @@ impl Running {
                     self.next.room = view.quiet;
                     // What the user said meanwhile comes with it.
                     let said = self.talk.joins(now);
-                    if let (Some(said), Some(doer)) = (&said, &self.doer) {
-                        doer.join(self.request(said));
+                    if let Some(said) = &said {
+                        self.begins(said);
+                        if let Some(doer) = &self.doer {
+                            doer.join(self.request(said));
+                        }
                     }
                     return self.send(acting::outcome(told, view, said.as_deref()));
                 }
@@ -1332,6 +1396,7 @@ impl Running {
         let Some(said) = self.talk.steers(now) else {
             return Vec::new();
         };
+        self.begins(&said);
         let steered = self
             .session
             .as_mut()
@@ -1351,6 +1416,9 @@ impl Running {
             let written = match act {
                 Act::Prompt(text) => {
                     self.next.doing = None;
+                    self.question = None;
+                    self.waiting.clear();
+                    self.begins(&text);
                     match &self.doer {
                         Some(doer) if self.acting() && self.session.is_some() => {
                             // Given once the screen is seen.
@@ -1368,6 +1436,8 @@ impl Running {
                     Ok(())
                 }
                 Act::Cancel => {
+                    self.question = None;
+                    self.waiting.clear();
                     self.stop_acting();
                     let stopping = match self.session.as_mut().map(Session::interrupt) {
                         Some(Ok(stopping)) => stopping,
@@ -1393,18 +1463,25 @@ impl Running {
                 Act::Meanwhile => {
                     let acts = self.meanwhile(Instant::now());
                     self.act(acts);
+                    self.asks_next(Instant::now());
                     Ok(())
                 }
                 Act::Answer(question, answer) if acting::is_own(&question) => {
                     if let Some(doer) = &self.doer {
                         doer.answer(answer != Answer::Deny);
                     }
+                    self.asks_next(Instant::now());
                     Ok(())
                 }
-                Act::Answer(question, answer) => self
-                    .session
-                    .as_mut()
-                    .map_or(Ok(()), |session| session.answer(&question, answer)),
+                Act::Answer(question, answer) => {
+                    let written = self
+                        .session
+                        .as_mut()
+                        .map_or(Ok(()), |session| session.answer(&question, answer));
+                    self.answered(&question, answer);
+                    self.asks_next(Instant::now());
+                    written
+                }
                 Act::Warm => {
                     if self.talk.reads
                         && let Some(voice) = self.voice(self.speaks())

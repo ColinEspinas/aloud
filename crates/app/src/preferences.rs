@@ -728,8 +728,8 @@ impl Preferences {
         );
         let about = match settings.asks {
             Asks::Risky => l.pick(
-                "Before sending, paying, deleting for good or running a command that changes something.",
-                "Avant d'envoyer, de payer, de supprimer pour de bon ou de lancer une commande qui change quelque chose.",
+                "Before a command that changes, sends, installs or deletes something. Your yes holds for the rest of the task, for nothing riskier. Reading never asks.",
+                "Avant une commande qui change, envoie, installe ou supprime quelque chose. Votre oui vaut pour le reste de la tâche, pour rien de plus risqué. Lire ne demande jamais rien.",
             ),
             Asks::Always => l.pick(
                 "Before every command and every change to a file, too.",
