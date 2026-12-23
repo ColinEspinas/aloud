@@ -651,13 +651,14 @@ mod tests {
 
     #[test]
     fn who_goes_on_is_not_kept_waiting_by_what_they_said_before() {
-        let (mut saying, mut deciphering) = heard_twice("Teste celle-là.", 200);
+        // Far from what is waited for: the machine may be busy.
+        let (mut saying, mut deciphering) = heard_twice("Teste celle-là.", 60);
         let at = Instant::now();
         for _ in 0..20 {
             saying.pause(&mut deciphering);
         }
         assert_eq!(saying.end(&mut deciphering).0, "Teste celle-là.");
-        assert!(at.elapsed() < Duration::from_millis(20 * 200));
+        assert!(at.elapsed() < Duration::from_millis(20 * 60));
     }
 
     #[test]
