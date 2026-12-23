@@ -51,6 +51,8 @@ use std::{
 const LOOK: Duration = Duration::from_millis(40);
 /// While something is shown.
 const CLOSE_LOOK: Duration = Duration::from_millis(16);
+/// A look that late means that something held the application up.
+const LATE: Duration = Duration::from_millis(250);
 /// A sheet stays that long once it is empty.
 const LAST: Duration = Duration::from_millis(60);
 /// A line, and its edge, which has it seen on anything.
@@ -138,7 +140,12 @@ pub fn open(home: &Entity<Home>, cx: &mut App) {
         let hand = Rc::new(RefCell::new(Hand::new()));
         let mut sheets: Vec<Sheet> = Vec::new();
         let (mut ready, mut pressing) = (false, false);
+        let mut due = Instant::now();
         loop {
+            let late = Instant::now().saturating_duration_since(due);
+            if late > LATE {
+                log::info!("overlay: held up for {} ms", late.as_millis());
+            }
             let (mut told, ball, status, writes) = cx.read_entity(&home, |home, cx| {
                 hand.borrow_mut().keeps_still(cx.theme().reduced_motion());
                 let shown = &home.shown;
@@ -231,6 +238,7 @@ pub fn open(home: &Entity<Home>, cx: &mut App) {
             }
             pressing = pressed;
             let wait = if shown { CLOSE_LOOK } else { LOOK };
+            due = Instant::now() + wait;
             let mut timer = cx.background_executor().timer(wait).fuse();
             futures::select_biased! {
                 () = timer => {}

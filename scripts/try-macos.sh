@@ -46,6 +46,17 @@ if cargo build --release -p aloud --features pictures,gpui_platform/test-support
         sleep 0.3
     done
     kill "$looks" 2> /dev/null
+    # And with nothing else asked of the computer, which photographs slow.
+    for again in 1 2 3; do
+        ALOUD_LOG=debug target/release/aloud --live 12 > "trial/looks-again-$again.txt" 2>&1 &
+        looks=$!
+        sleep 9
+        screencapture -x -t jpg "trial/looks-again-$again.jpg"
+        sleep 6
+        kill "$looks" 2> /dev/null && echo "it had to be stopped" >> "trial/looks-again-$again.txt"
+    done
+    echo "held up, photographed: $(grep -c 'held up' trial/looks.txt)"
+    grep -h -c 'held up' trial/looks-again-*.txt
 else
     tail -20 trial/looks-build.txt
 fi
