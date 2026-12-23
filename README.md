@@ -98,6 +98,13 @@ memory (Mac), or any voice of your ElevenLabs account.
   <img alt="The four orbs: Drop, Veil, Mochi and Nebula." src="assets/readme/orbs-light.webp" width="100%">
 </picture>
 
+### It can know your voice
+
+Read it three sentences while it downloads, or just talk to it: it then leaves
+alone what others say around you. When it isn't sure, it counts it as yours, and
+the key you hold works for anyone. "That was me", "that wasn't me", "forget my
+voice" are enough to put it right.
+
 ### Nothing to learn by heart
 
 You talk: that is all there is to it. "Speak slower", "remember that I use
@@ -117,6 +124,11 @@ of your screen while it works on it, and the answers go to ElevenLabs only if yo
 choose it. Your conversations, notes and what it remembers are text files on your
 computer, that you can read and delete. While it takes notes, what the others say
 goes to your agent too, as text.
+
+If you let it learn your voice, it keeps a print of it: a few hundred numbers, in
+a file that only your computer can read, sent nowhere. The sound isn't kept. It
+isn't a lock: a recording, or a voice close to yours, can pass, so what it asks
+before acting never relies on it.
 
 ## Where it works
 
@@ -192,8 +204,9 @@ asks for everything again.
 | package it for macOS, into `dist/Aloud-macos-*.dmg` | `sh scripts/package-macos.sh` |
 
 Settings, models, agents and `log.txt` are in `%LOCALAPPDATA%\Aloud` on Windows
-and `~/Library/Application Support/Aloud` on macOS. The ElevenLabs key is kept
-by the system's own keychain.
+and `~/Library/Application Support/Aloud` on macOS. The ElevenLabs key, and the
+one that the print of your voice is written with, are kept by the system's own
+keychain.
 
 ## How it is made
 

@@ -32,7 +32,7 @@ fn main() {
     let mut place = || arguments.next().expect("the folder of the models, then of the agents").into();
     // What is said here is of no use to anyone afterwards.
     let home = std::env::temp_dir().join("aloud-example");
-    let places = Places { home, models: place(), agents: place(), resumes: None };
+    let places = Places { home, models: place(), agents: place(), ..Places::default() };
     let settings = Settings { folder: Some(std::env::temp_dir()), ..Default::default() };
     let (changed, changes) = std::sync::mpsc::channel();
     let engine = Engine::start(settings, String::new(), places, false, None, move || {

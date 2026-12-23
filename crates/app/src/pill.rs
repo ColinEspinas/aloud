@@ -16,6 +16,7 @@ mod escape;
 mod first;
 mod folds;
 mod landing;
+mod learns;
 mod one;
 mod place;
 mod row;
@@ -106,6 +107,9 @@ const GRACE: Duration = Duration::from_millis(260);
 const PATIENCE: Duration = Duration::from_secs(20);
 /// From how far the ball sees the user's pointer, in its own widths.
 const SIGHT: f32 = 16.;
+/// Where it looks when someone else spoke, and for how long.
+const UP: Spot = (0.4, -2.4);
+const LOOKS_UP: Duration = Duration::from_secs(1);
 /// What a question is about, around the tip of the pointer.
 const ABOUT: (f32, f32) = (52., 18.);
 /// The most room the title of a window takes in the bar.
@@ -369,6 +373,12 @@ pub struct Pill {
     asks: bool,
     /// When what is asked was first shown.
     asked: Instant,
+    /// When the sentence that is read aloud came.
+    sentence: Instant,
+    /// How many times what someone else said was left alone, and until when
+    /// the ball looks up for the last.
+    left_alone: u64,
+    looks_up: Option<Instant>,
     /// What sees them press the ball in it, which closes it.
     on_ball: bool,
     /// What work behind sees of its window, as it is drawn.
@@ -509,6 +519,9 @@ impl Pill {
             spoken: 0,
             asks: false,
             asked: Instant::now(),
+            sentence: Instant::now(),
+            left_alone: 0,
+            looks_up: None,
             on_ball: false,
             peeked: None,
             keyboard: None,
@@ -584,6 +597,9 @@ impl Pill {
         self.place = self.home.read(cx).settings.place;
         self.rests = Some(Stand::within(screen.whole, screen.scale, self.place));
         self.sees(now, cx);
+        // There is no pointer for it to look at.
+        let up = self.looks_up.is_some_and(|until| now < until);
+        self.home.read(cx).ball.borrow_mut().orb.looks_at(up.then_some(UP));
     }
 
     /// The same, with what the user did in it since.
@@ -740,7 +756,22 @@ impl Pill {
         ball.says.clone_from(&show.says);
         drop(ball);
         let changed = show != self.show;
+        if home.shown.left_alone != self.left_alone {
+            self.left_alone = home.shown.left_alone;
+            self.looks_up = Some(now + LOOKS_UP);
+        }
         if changed {
+            let read = [&self.show, &show].map(|show| match &show.card {
+                Some(Card::Reads(sentence)) => Some(sentence.reads.at),
+                _ => None,
+            });
+            if read[0] != read[1] {
+                self.sentence = now;
+            }
+            if read[1].is_some() && std::mem::take(&mut self.writing) {
+                // What is read takes its place.
+                self.keyboard = Some(false);
+            }
             let asked = [&self.show, &show].map(|show| show.card.as_ref().and_then(Card::asked));
             let same = match asked {
                 [Some(was), Some(is)] => was.is_as(is),
@@ -991,6 +1022,9 @@ impl Pill {
         cx: &App,
     ) -> Option<Spot> {
         let home = self.home.read(cx);
+        if self.looks_up.is_some_and(|until| now < until) {
+            return Some(UP);
+        }
         let (middle, across) = ball.place_now(now);
         let toward = |at: Spot| ((at.0 - middle.0) / across, (at.1 - middle.1) / across);
         if self.show.mood == Mood::Works
@@ -1313,7 +1347,9 @@ impl Pill {
 
     /// Opens the one card, or closes it.
     fn write(&mut self, writing: bool, cx: &mut Context<Self>) {
-        if self.writing != writing {
+        // What is read aloud is all there is for now.
+        let reads = self.home.read(cx).shown.knows.reads.is_some();
+        if self.writing != writing && !(writing && reads) {
             self.writing = writing;
             self.keyboard = Some(writing);
             self.keyed = false;
@@ -1494,6 +1530,12 @@ labelled("shows", words::show_me(language), ButtonVariant::Secondary)
                 .on_click(on_one(one, |pill, one, cx| {
                     pill.did(cx);
                     pill.home.read(cx).tell(Command::Undo(one));
+                }))
+                .into_any_element(),
+            End::WasMe(_) => labelled("was-me", language.pick("It was me", "C'était moi"), ButtonVariant::Ghost)
+                .on_click(on(|pill, cx| {
+                    pill.did(cx);
+                    pill.home.read(cx).tell(Command::WasMe);
                 }))
                 .into_any_element(),
             End::Open => apart(
@@ -1891,8 +1933,8 @@ impl Render for Pill {
                 let high_of = |is: fn(&Card) -> bool| {
                     there.clone().find(|(piece, _)| is(&piece.card)).map(|(_, high)| *high)
                 };
-                let asks = high_of(|card| matches!(card, Card::Approval(_)));
-                let card = high_of(|card| !matches!(card, Card::Approval(_) | Card::One(_)));
+                let asks = high_of(|card| matches!(card, Card::Approval(_) | Card::Reads(_)));
+                let card = high_of(|card| !matches!(card, Card::Approval(_) | Card::Reads(_) | Card::One(_)));
                 // On whole pixels, for the lines between them to be sharp.
                 let sharp = window.scale_factor();
                 let high: Vec<f32> = parts

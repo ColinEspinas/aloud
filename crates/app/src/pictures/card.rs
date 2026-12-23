@@ -5,7 +5,7 @@ use super::film::{self, HIGH, Part, Scene, Step, Tells, WIDE, scene, sheet, step
 use agents::Ask;
 use conversation::{
     Status,
-    engine::Shown,
+    engine::{Knows, Reads, Shown},
     library::{Entry, Of},
     settings::Place,
     under_way::{News, Notes, Peek, Said, Stands, Then, UnderWay, What},
@@ -13,7 +13,7 @@ use conversation::{
 use fndn::Mode;
 use gpui::AsyncApp;
 use serde_json::json;
-use speech::Language;
+use speech::{Language, models::Model};
 use std::{
     path::Path,
     time::{Duration, SystemTime},
@@ -227,6 +227,52 @@ impl Goes {
                 self.says("Start again to see your screen?", "Redémarrer pour voir votre écran ?"),
                 self.says("macOS shows it to me only after that.", "macOS ne me le montre qu'après."),
             )),
+        ]
+    }
+
+    /// The user's voice, from the question to what is left alone of the others.
+    fn learnt(&self) -> Vec<(&'static str, Shown)> {
+        let comes = |far, shown: Shown| Shown {
+            missing: vec![Model::Recogniser],
+            coming: vec![Model::Recogniser],
+            downloading: Some(far),
+            ..shown
+        };
+        let learns = json!({
+            "question": self.says(
+                "Can I learn your voice? Then I leave alone what others say. I keep a print of it on this computer, never the sound.",
+                "Je peux apprendre votre voix ? Je laisse alors de côté ce que disent les autres. Je garde une empreinte de votre voix sur cet ordinateur, jamais le son.",
+            ),
+            "why": self.says(
+                "Then I leave alone what others say. I keep a print of it on this computer, never the sound.",
+                "Je laisse alors de côté ce que disent les autres. Je garde une empreinte de votre voix sur cet ordinateur, jamais le son.",
+            ),
+            "learns": true,
+        });
+        let asks = Shown { under_way: Vec::new(), asks_for: None, peek: None, ..self.asks(learns) };
+        let reads = |at, again, text: &str| {
+            let reads = Some(Reads { text: text.into(), at, of: 3, again });
+            Shown { knows: Knows { reads, ..Knows::default() }, ..self.calm() }
+        };
+        let first = self.says(
+            "On Sunday we walked along the river, and the children counted eleven boats.",
+            "Dimanche, nous avons longé la rivière, et les enfants ont compté onze bateaux.",
+        );
+        let second = self.says(
+            "The train was late, so I bought two coffees and a paper.",
+            "Le train avait du retard, alors j'ai pris deux cafés et un journal.",
+        );
+        let known = self.tells(self.says("I know your voice", "Je connais votre voix"), Then::Undo);
+        vec![
+            ("asks", comes(0.24, asks.clone())),
+            ("asks later", asks),
+            ("reads", comes(0.41, reads(1, false, first))),
+            ("again", comes(0.58, reads(2, true, second))),
+            ("reads later", reads(2, false, second)),
+            ("knows", comes(0.87, known)),
+            ("comes", comes(0.91, self.calm())),
+            ("another", self.tells(self.says("That wasn't you", "Ce n'était pas vous"), Then::WasMe)),
+            ("looks up", Shown { left_alone: 1, ..self.calm() }),
         ]
     }
 
@@ -521,12 +567,20 @@ const LOOKS: [(&str, Language, Mode, f32); 4] = [
 pub async fn questions(folder: &Path, cx: &mut AsyncApp) -> anyhow::Result<()> {
     for (name, language, mode, scale) in LOOKS {
         let goes = Goes(Tells(language));
-        let needs = goes.needs().into_iter().map(|(name, shown)| (name, shown, None)).collect();
-        for (of, all, columns, high) in [("questions", goes.questions(), 3, 310.), ("needs", needs, 2, 150.)] {
+        let alone = |all: Vec<(&'static str, Shown)>| all.into_iter().map(|(name, shown)| (name, shown, None)).collect();
+        for (of, all, columns, high) in [
+            ("questions", goes.questions(), 3, 310.),
+            ("needs", alone(goes.needs()), 2, 150.),
+            ("voice", alone(goes.learnt()), 3, 170.),
+        ] {
             let mut pictures = Vec::new();
             for (name, shown, writing) in all {
-                let step = Step { writing, ..step(0, shown) };
-                let mut scene = scene(name, vec![step], vec![1600]);
+                // What someone else says comes once the ball is there.
+                let mut steps = vec![Step { writing, ..step(0, shown.clone()) }];
+                if shown.left_alone > 0 {
+                    steps = vec![step(0, goes.calm()), step(1000, shown)];
+                }
+                let mut scene = scene(name, steps, vec![1600]);
                 scene.scale = Some(scale);
                 pictures.extend(film::play(&scene, language, mode, (300., 0., 440., high), cx).await?);
             }

@@ -5,7 +5,9 @@ use crate::{
     deciphering::{self, Deciphering, Earlier, Recogniser, Saying, samples},
     ending::{Ending, worded},
     models::{Model, Models},
+    prints::Print,
     turns::{Patience, Turn, Turns},
+    whose::{Is as Who, Over, Whose, Yours},
 };
 use sherpa_onnx::{SileroVadModelConfig, VadModelConfig, VoiceActivityDetector};
 use std::{
@@ -70,6 +72,11 @@ pub enum Listen {
     Asked(Option<Asked>),
     /// The user's key: it is listened to whatever was told here.
     Key(Key),
+    /// The user's voice, for what others say to be left alone, or nobody's:
+    /// everyone is listened to.
+    Yours(Option<Yours>),
+    /// Whether what the voice is known by is told of what is said.
+    Learns(bool),
 }
 
 /// Tells whether words are all of an answer.
@@ -123,6 +130,12 @@ pub enum Heard {
     Partly(String),
     /// What the user said. Empty when it was no words.
     Said { text: String, deciphered_in: Duration },
+    /// Someone else said that, and what their voice is known by. Whoever was
+    /// told to have started has said nothing by then.
+    Another { text: String, print: Option<Print> },
+    /// What the voice of who said the last thing is known by: it is told
+    /// while it is learnt.
+    Voice(Print),
     /// Its models are missing or can't be read.
     Failed,
 }
@@ -168,7 +181,7 @@ pub fn start(
 }
 
 /// What tells speech from any other sound, a [`WINDOW`] at a time.
-trait Detector: Send {
+pub(crate) trait Detector: Send {
     fn hears(&mut self, sound: &[f32]) -> bool;
     fn reset(&mut self);
 }
@@ -206,6 +219,12 @@ pub struct Hearing {
     calls: Option<Called>,
     /// What is being said is for it: that they speak was told.
     told: bool,
+    /// Tells the user from the others.
+    whose: Whose,
+    /// Someone else is speaking: nobody is told what they say.
+    leaves: bool,
+    /// What was said so far, until it is known by whom.
+    held_back: Option<String>,
     turns: Turns,
     waiting: Clean,
     /// The last of the sound, each sample for the voice and for the words.
@@ -278,6 +297,9 @@ impl Hearing {
             called: None,
             calls: None,
             told: false,
+            whose: Whose::new(models.clone()),
+            leaves: false,
+            held_back: None,
             turns: Turns::default(),
             waiting: Clean::default(),
             before: VecDeque::new(),
@@ -310,6 +332,8 @@ impl Hearing {
             Listen::Called(called) => self.called = called,
             Listen::Asked(asked) => self.asked = asked,
             Listen::Key(key) => self.key(key, answering, heard),
+            Listen::Yours(yours) => self.whose.knows(yours),
+            Listen::Learns(learns) => self.whose.learns(learns),
             Listen::Sound(_) if self.muted && self.key == Is::Up => {}
             Listen::Sound(sound) => {
                 self.waiting.voice.extend(sound.voice);
@@ -379,6 +403,8 @@ impl Hearing {
             };
             self.begins(words, true, heard);
         }
+        // Whoever holds it is listened to.
+        self.whose.is_them();
         self.turns.begins();
         self.waiting(answering, heard);
     }
@@ -407,7 +433,17 @@ impl Hearing {
         self.turns.reset();
         self.detector.reset();
         self.over = None;
-        if self.saying.take().is_some() && std::mem::take(&mut self.told) {
+        self.whose.forgets();
+        if self.saying.take().is_some() {
+            self.lets_go_back(heard);
+        }
+    }
+
+    /// Nothing was said to it after all: if it was told that they speak, it
+    /// goes back to what it was doing.
+    fn lets_go_back(&mut self, heard: &dyn Fn(Heard)) {
+        self.held_back = None;
+        if std::mem::take(&mut self.told) {
             heard(Heard::Said {
                 text: String::new(),
                 deciphered_in: Duration::ZERO,
@@ -417,6 +453,13 @@ impl Hearing {
 
     /// Someone speaks, from `words` on: to it when that is `known`.
     fn begins(&mut self, words: Vec<f32>, known: bool, heard: &dyn Fn(Heard)) {
+        self.whose.begins(&words, known);
+        self.says(words, known, heard);
+    }
+
+    /// What is said begins with `words`, whoever says it.
+    fn says(&mut self, words: Vec<f32>, known: bool, heard: &dyn Fn(Heard)) {
+        (self.leaves, self.held_back) = (false, None);
         let earlier = self.earlier.as_ref().or(self.language.as_ref());
         let mut saying = Saying::new(words, earlier.cloned());
         self.calls = self.called.clone().filter(|_| !known);
@@ -446,6 +489,40 @@ impl Hearing {
         }
     }
 
+    /// Follows who speaks, as far as it is known now.
+    fn follows(&mut self, who: Who, heard: &dyn Fn(Heard)) {
+        match who {
+            Who::Another if !self.leaves => {
+                self.leaves = true;
+                if let Some(saying) = &mut self.saying {
+                    saying.doubted = true;
+                }
+                self.lets_go_back(heard);
+            }
+            // The user speaks after someone else: what that one said isn't
+            // for it.
+            Who::Them if self.leaves => {
+                let words = self.saying.take().map(|saying| saying.last(self.whose.since()));
+                self.over = None;
+                self.says(words.unwrap_or_default(), false, heard);
+            }
+            Who::Another => {}
+            Who::Them | Who::Likely | Who::Maybe => {
+                let shown = |text: &String| who != Who::Maybe || self.answers(text);
+                if self.held_back.as_ref().is_some_and(shown)
+                    && let Some(text) = self.held_back.take()
+                {
+                    heard(Heard::Partly(text));
+                }
+            }
+        }
+    }
+
+    /// Whether `text` is all of an answer to what the user is asked.
+    fn answers(&self, text: &str) -> bool {
+        self.asked.as_ref().is_some_and(|asked| (asked.answers)(text))
+    }
+
     /// What was being said is over: says what it was, if it was for it. It
     /// was `waited` for already.
     fn ends(&mut self, waited: Duration, heard: &dyn Fn(Heard)) {
@@ -466,10 +543,26 @@ impl Hearing {
         if !worded(&text) {
             text.clear();
         }
+        let Over { is: who, print } = self.whose.ends();
+        (self.leaves, self.held_back) = (false, None);
+        // An answer to what is asked counts whoever it seems to be from: it is
+        // the user who is asked, and a voice is no proof of anything.
+        if who == Who::Another && !self.answers(&text) {
+            self.lets_go_back(heard);
+            let text = self.calls.take().map_or(Some(text.clone()), |calls| calls(&text));
+            if let Some(text) = text.filter(|text| worded(text)) {
+                heard(Heard::Another { text, print });
+            }
+            return;
+        }
         let Some(text) = self.is_for_it(text, heard) else {
             return;
         };
-        self.told = false;
+        // It had let go of it.
+        if !std::mem::take(&mut self.told) {
+            heard(Heard::Started);
+        }
+        let print = print.filter(|_| alone && worded(&text) && self.whose.is_learning());
         // Otherwise some of the other voice is in it.
         if alone {
             self.earlier = earlier.or(self.earlier.take());
@@ -478,6 +571,9 @@ impl Hearing {
             text,
             deciphered_in: waited + at.elapsed(),
         });
+        if let Some(print) = print {
+            heard(Heard::Voice(print));
+        }
     }
 
     fn window(&mut self, voice: &[f32], words: &[f32], answering: bool, heard: &dyn Fn(Heard)) {
@@ -518,20 +614,25 @@ impl Hearing {
             }
             let pause = if saying.brief() { BRIEF_PAUSE } else { PAUSE };
             let pausing = self.turns.silent() >= pause.min(patience.silence / 2);
-            if let Some(text) = saying.hear(words, voiced, pausing, &mut self.deciphering) {
+            let who = self.whose.hears(words, voiced, pausing);
+            let text = saying.hear(words, voiced, pausing, &mut self.deciphering);
+            // What someone else says stays with what is being said: it may
+            // be the user after all.
+            if let Some(text) = text.filter(|_| !self.leaves) {
                 let text = self.is_for_it(text, heard);
                 if let Some(saying) = &mut self.saying {
                     match text {
                         Some(text) => {
                             saying.doubted = false;
                             if worded(&text) {
-                                heard(Heard::Partly(text));
+                                self.held_back = Some(text);
                             }
                         }
                         None => saying.forget(),
                     }
                 }
             }
+            self.follows(who, heard);
         } else {
             self.before
                 .extend(voice.iter().copied().zip(words.iter().copied()));
@@ -562,11 +663,13 @@ impl Hearing {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::deciphering::Understood;
+    use crate::{deciphering::Understood, prints::tests::voice};
     use std::{cell::RefCell, thread::sleep};
 
     /// What each sound is, by how loud it is: nothing is silence.
-    const WORDS: [&str; 7] = ["", "Aloud,", "open", "it.", "please.", "they", "say"];
+    const WORDS: [&str; 8] = ["", "Aloud,", "open", "it.", "please.", "they", "say", "Aloud,"];
+    /// The first that someone else says: those before are the user's.
+    const THEIRS: usize = 5;
 
     struct Loud;
 
@@ -603,6 +706,20 @@ mod tests {
                 news: RefCell::default(),
                 answering: false,
             }
+        }
+
+        /// It knows the user's voice.
+        fn knowing() -> Self {
+            let mut tried = Self::new();
+            tried.hearing.whose = Whose::with(|| {
+                Some(Box::new(|sound: &[f32]| {
+                    let whose = |sample: &f32| voice(usize::from(*sample as usize >= THEIRS), 0.03);
+                    let all: Vec<Print> = sound.iter().step_by(WINDOW / 2).map(whose).collect();
+                    Print::of_all(&all)
+                }))
+            });
+            tried.told(Listen::Yours(Some(Yours { print: voice(0, 30.0), stricter: 0.0 })));
+            tried
         }
 
         /// It only wakes at its name.
@@ -644,6 +761,8 @@ mod tests {
                 .filter_map(|heard| match heard {
                     Heard::Started => Some("(".into()),
                     Heard::Said { text, .. } => Some(format!("{text})")),
+                    Heard::Another { text, .. } => Some(format!("not them: {text}")),
+                    Heard::Voice(_) => Some("a voice".into()),
                     _ => None,
                 })
                 .collect()
@@ -866,5 +985,124 @@ mod tests {
         tried.says(&[2]);
         tried.hears(0, 600);
         assert_eq!(tried.news(), [""; 0]);
+    }
+
+    #[test]
+    fn what_someone_else_says_is_let_be_as_soon_as_it_is_known() {
+        let mut tried = Tried::knowing();
+        tried.says(&[5, 6, 5, 6]);
+        // It was told that they speak, and that it was nothing.
+        assert_eq!(tried.news(), ["(", ")"]);
+        tried.says(&[5]);
+        tried.hears(0, 1800);
+        assert_eq!(tried.news(), ["not them: they say they say they"]);
+        assert!(tried.hearing.saying.is_none());
+        // None of it was shown.
+        tried.says(&[5, 6, 5, 6]);
+        tried.hears(0, 1800);
+        assert!(!tried.news.take().iter().any(|heard| matches!(heard, Heard::Partly(_))));
+    }
+
+    #[test]
+    fn the_user_is_told_as_before_and_no_later() {
+        let mut tried = Tried::knowing();
+        tried.says(&[2, 3, 2, 3]);
+        tried.hears(0, 500);
+        let news = tried.news.take();
+        assert!(matches!(&news[..], [Heard::Started, Heard::Partly(_), .., Heard::Said { text, .. }] if text == "open it. open it."), "{news:?}");
+    }
+
+    #[test]
+    fn little_said_by_anyone_counts() {
+        let mut tried = Tried::knowing();
+        tried.says(&[5, 6]);
+        tried.hears(0, 1600);
+        assert_eq!(tried.news(), ["(", "they say)"]);
+    }
+
+    #[test]
+    fn who_answers_what_is_asked_is_listened_to_whoever_they_seem_to_be() {
+        let mut tried = Tried::knowing();
+        let answers = Arc::new(|text: &str| text == "they say they say");
+        tried.told(Listen::Asked(Some(Asked { answers, silence: Duration::from_millis(250) })));
+        tried.says(&[5, 6, 5, 6]);
+        tried.hears(0, 400);
+        assert_eq!(tried.news(), ["(", ")", "(", "they say they say)"]);
+        // And nothing else is.
+        tried.says(&[5, 6, 5, 6, 5]);
+        tried.hears(0, 1800);
+        assert_eq!(tried.news(), ["(", ")", "not them: they say they say they"]);
+    }
+
+    #[test]
+    fn the_key_takes_everything_whoever_holds_it() {
+        let mut tried = Tried::knowing();
+        tried.told(Listen::Key(Key::Down));
+        tried.told(Listen::Key(Key::Held));
+        tried.says(&[5, 6, 5, 6]);
+        tried.told(Listen::Key(Key::LetGo));
+        tried.hears(0, 200);
+        assert_eq!(tried.news(), ["(", "they say they say)"]);
+        // Held while they speak: what is said since is for it.
+        tried.says(&[5, 6, 5, 6]);
+        tried.told(Listen::Key(Key::Down));
+        tried.told(Listen::Key(Key::Held));
+        tried.says(&[6, 5, 6, 5]);
+        tried.told(Listen::Key(Key::LetGo));
+        tried.hears(0, 200);
+        assert_eq!(tried.news(), ["(", ")", "(", "say they say they)"]);
+    }
+
+    #[test]
+    fn who_speaks_right_after_someone_else_is_heard_without_what_that_one_said() {
+        let mut tried = Tried::knowing();
+        tried.says(&[5, 6, 5, 6, 5, 6]);
+        tried.says(&[2, 3, 2, 3, 2, 3, 2]);
+        assert_eq!(tried.news()[..3], ["(", ")", "("]);
+        tried.says(&[4]);
+        tried.hears(0, 600);
+        let said = tried.news().pop().expect("said");
+        assert!(said.ends_with("open it. open it. open please.)"), "{said}");
+        assert!(said.matches("they").count() + said.matches("say").count() <= 4, "{said}");
+    }
+
+    #[test]
+    fn someone_else_who_calls_it_by_its_name_wakes_nobody() {
+        let mut tried = Tried::knowing();
+        let calls = |text: &str| text.strip_prefix("Aloud,").map(|rest| rest.trim().to_string());
+        tried.told(Listen::Called(Some(Arc::new(calls))));
+        tried.says(&[7, 5, 6, 5, 6, 5, 6]);
+        tried.hears(0, 1800);
+        assert_eq!(tried.news(), ["not them: they say they say they say"]);
+        tried.says(&[5, 6, 5, 6, 5, 6]);
+        tried.hears(0, 1800);
+        assert_eq!(tried.news(), [""; 0], "they speak to one another");
+        tried.says(&[1, 2, 3, 4]);
+        tried.hears(0, 600);
+        assert_eq!(tried.news(), ["(", "open it. please.)"]);
+    }
+
+    #[test]
+    fn what_a_voice_is_known_by_is_told_only_while_it_is_learnt() {
+        let mut tried = Tried::knowing();
+        // Everyone is listened to meanwhile.
+        tried.told(Listen::Learns(true));
+        tried.told(Listen::Yours(None));
+        tried.says(&[2, 3, 2, 3]);
+        tried.hears(0, 600);
+        let news = tried.news();
+        assert_eq!(news[..2], ["(", "open it. open it.)"]);
+        assert_eq!(news[2..], ["a voice"]);
+        tried.told(Listen::Key(Key::Down));
+        tried.told(Listen::Key(Key::Held));
+        tried.says(&[2, 3, 2, 3, 4]);
+        tried.hears(0, 200);
+        tried.told(Listen::Key(Key::LetGo));
+        tried.hears(0, 200);
+        assert_eq!(tried.news()[1..], ["open it. open it. please.)", "a voice"]);
+        tried.told(Listen::Learns(false));
+        tried.says(&[5, 6, 5, 6]);
+        tried.hears(0, 1800);
+        assert_eq!(tried.news(), ["(", "they say they say)"]);
     }
 }

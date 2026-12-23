@@ -111,6 +111,10 @@ impl Running {
     pub(super) fn does_itself(&mut self, asked: Asked) {
         let done = match asked {
             Asked::Private => self.keeps_private(),
+            Asked::Voice(said) => {
+                self.says_of_voice(said, Instant::now());
+                Ok(())
+            }
             Asked::Writes(text) => {
                 match &self.doer {
                     Some(doer) if self.acting() => doer.writes(text),

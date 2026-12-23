@@ -123,6 +123,9 @@ impl Running {
             return;
         }
         self.next.muted = muted;
+        if muted {
+            self.reads_no_more();
+        }
         self.talk.muted(muted);
         self.hear(Listen::Muted(self.is_deaf()));
         self.attending.by_itself = false;
@@ -145,6 +148,9 @@ impl Running {
 
     /// The key is held, or let go of.
     pub(super) fn holds(&mut self, held: bool) {
+        if held {
+            self.reads_no_more();
+        }
         self.next.held = held && self.hears();
         self.hear(Listen::Key(if held { Key::Held } else { Key::LetGo }));
         self.talks_aside(held, if held { Duration::ZERO } else { LAST_WORD });

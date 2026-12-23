@@ -64,8 +64,9 @@ pub(super) fn listen(
             Ok(samples) => {
                 last = Instant::now();
                 heard(Sound::Apart(match &bring {
-                    Some(bring) => bring.resample(&samples, false),
-                    None => samples,
+                    // Nothing at first makes it say anything at all afterwards.
+                    Some(bring) if !samples.is_empty() => bring.resample(&samples, false),
+                    _ => samples,
                 }));
             }
             Err(RecvTimeoutError::Timeout) if last.elapsed() < NOTHING => {}

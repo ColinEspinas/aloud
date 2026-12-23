@@ -12,6 +12,9 @@ futures.workspace = true
 # The day and the hour where the user is. GPUI brings it already.
 jiff = "0.2"
 log.workspace = true
+# What the user's voice is known by is written so that only this application
+# reads it. The downloads bring it already.
+ring = "0.17"
 screen.workspace = true
 serde.workspace = true
 serde_json.workspace = true

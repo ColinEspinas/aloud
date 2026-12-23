@@ -566,7 +566,7 @@ fn runs(arguments: &[String]) {
         home: home.join("profile"),
         models: home.join("models"),
         agents: agents.into(),
-        resumes: None,
+        ..Places::default()
     };
     for folder in [&places.home, &places.models] {
         fs::create_dir_all(folder).expect("a folder");

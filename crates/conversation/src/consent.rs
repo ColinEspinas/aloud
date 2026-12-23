@@ -69,6 +69,10 @@ pub fn weighs(question: &Question, ask: &Ask) -> Weight {
     if acting::is_sure(question) || acting::is_for_notes(question) || acting::is_beside(question).is_some() {
         return Weight::Grave;
     }
+    // A voice is only learnt once they know that they said yes to that.
+    if acting::is_to_learn(question) {
+        return Weight::Grave;
+    }
     // The system asks them too: they are to know what for.
     if given(acting::NEEDS).is_some() {
         return Weight::Grave;

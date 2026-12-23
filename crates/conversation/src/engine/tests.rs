@@ -14,6 +14,7 @@ mod allowing;
 mod attending;
 mod aside;
 mod lesson;
+mod voices;
 mod waiting;
 
 /// What the fake agent does with a line it is written.
@@ -142,7 +143,7 @@ impl Tried {
     ) -> Self {
         let folder = tempfile::tempdir().expect("a folder");
         let resumes = before(folder.path());
-        let places = Places { home: folder.path().into(), models: folder.path().into(), agents: folder.path().into(), resumes };
+        let places = Places { home: folder.path().into(), models: folder.path().into(), agents: folder.path().into(), resumes, ..Places::default() };
         let answers: Answers = Box::new(move |program, line| match line["method"].as_str() {
             Some("session/prompt") => prompted(program, line),
             _ => {

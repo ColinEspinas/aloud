@@ -302,6 +302,8 @@ enum Look {
     /// What it remembers, with a secret written over a line.
     Secret(&'static str),
     Voices,
+    /// Those it knows, the user's or not yet.
+    Yours(bool),
     /// The settings, with the rest unfolded, that far down.
     More(f32),
     Unfolded,
@@ -358,6 +360,8 @@ pub async fn all(folder: &Path, cx: &mut AsyncApp) -> anyhow::Result<()> {
         ),
         ("agent-fr", French, Light, TALL, Look::Dialog(Which::Agent)),
         ("voices-en", English, Light, TALL, Look::Voices),
+        ("yours-en", English, Light, USUAL, Look::Yours(true)),
+        ("yours-fr-dark", French, Dark, USUAL, Look::Yours(false)),
         ("empty-en", English, Light, USUAL, Look::Empty),
         // Half of a screen at 100 %, then one at 200 %.
         (
@@ -484,6 +488,7 @@ async fn one(
     let (mut settings, mut shown) = (settings(language, mode), shown(language));
     match &look {
         Look::Empty => shown.under_way.clear(),
+        Look::Yours(true) => shown.knows.how = Some(conversation::voice::How::Talking),
         Look::Page(Page::UnderWay(_)) => shown.peek = Some(peek()),
         // The name it wakes at is beside the choice.
         Look::More(_) if language == Language::English => settings.listens = Listens::Named,
@@ -515,7 +520,7 @@ async fn one(
     let page = match &look {
         Look::Page(page) => page.clone(),
         Look::Said(id) | Look::Deletes(id) => Page::Entry((*id).into()),
-        Look::Dialog(_) | Look::Secret(_) | Look::Voices | Look::More(_) => Page::Settings,
+        Look::Dialog(_) | Look::Secret(_) | Look::Voices | Look::Yours(_) | Look::More(_) => Page::Settings,
         Look::Notes => Page::UnderWay(1),
         Look::Finds(_) | Look::Unfolded | Look::Empty => Page::Left,
     };
@@ -558,6 +563,9 @@ async fn one(
             main.settings.update(cx, |settings, cx| {
                 settings.still(Some(Which::Remembers), cx)
             });
+        }
+        Look::Yours(_) => {
+            main.settings.update(cx, |settings, cx| settings.still_at_voices(true, cx));
         }
         Look::Voices => {
             let picker = main.settings.read(cx).picker.clone();

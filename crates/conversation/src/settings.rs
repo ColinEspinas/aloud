@@ -57,6 +57,27 @@ pub enum Listens {
     Held,
 }
 
+/// What is done of what others say near it, once the user's voice is known.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Others {
+    #[default]
+    Alone,
+    Heard,
+}
+
+/// Whether the user was offered to have their voice learnt.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Offered {
+    #[default]
+    NotYet,
+    /// They said neither yes nor no: they are once more, when it matters.
+    Unanswered,
+    /// They answered, or were twice.
+    Over,
+}
+
 /// How long the answers are.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -170,6 +191,12 @@ pub struct Settings {
     pub private: Vec<String>,
     /// The user was told, once, that who is written down must know of it.
     pub told_others: bool,
+    pub others: Others,
+    /// Whether they were offered to have their voice learnt.
+    pub learns: Offered,
+    /// How many times they were told that someone else's words were left
+    /// alone: after a few, they know.
+    pub left_alone: u8,
     /// `light`, `dark`, or the system's.
     pub theme: String,
 }
@@ -213,6 +240,9 @@ impl Default for Settings {
             key: if cfg!(target_os = "macos") { "right-option" } else { "right-ctrl" }.into(),
             private: Vec::new(),
             told_others: false,
+            others: Others::default(),
+            learns: Offered::default(),
+            left_alone: 0,
             theme: "system".into(),
         }
     }

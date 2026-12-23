@@ -5,6 +5,7 @@ pub mod companion;
 pub mod dialogs;
 pub mod picker;
 pub mod row;
+mod voices;
 
 use crate::{
     home::Home,
@@ -25,7 +26,7 @@ use fndn::{
     tokens,
 };
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _,
+    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable as _, InteractiveElement as _,
     IntoElement, KeyDownEvent, ParentElement as _, PathPromptOptions, Render, Role, ScrollHandle,
     SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div,
     prelude::FluentBuilder as _, px,
@@ -122,6 +123,9 @@ pub struct Preferences {
     microphones: Vec<Device>,
     speakers: Vec<Device>,
     scroll: ScrollHandle,
+    /// The voices it knows are looked at, instead of the rest.
+    at_voices: bool,
+    page: FocusHandle,
 }
 
 impl Preferences {
@@ -187,6 +191,8 @@ impl Preferences {
             microphones: Vec::new(),
             speakers: Vec::new(),
             scroll: ScrollHandle::new(),
+            at_voices: false,
+            page: cx.focus_handle(),
         }
     }
 
@@ -240,6 +246,13 @@ impl Preferences {
     pub fn still(&mut self, dialog: Option<dialogs::Which>, cx: &mut Context<Self>) {
         self.dialogs
             .update(cx, |dialogs, cx| dialogs.still(dialog, cx));
+    }
+
+    /// Opens the voices it knows, as the user would.
+    #[cfg(feature = "pictures")]
+    pub fn still_at_voices(&mut self, at: bool, cx: &mut Context<Self>) {
+        self.at_voices = at;
+        cx.notify();
     }
 
     /// Writes over a line of what it remembers, as the user would.
@@ -332,6 +345,7 @@ impl Preferences {
         let home = self.home.read(cx);
         let l = home.language();
         let settings = home.settings.clone();
+        let knows = home.shown.knows.clone();
         let answers = self.segments(
             "writes",
             &[
@@ -403,8 +417,21 @@ impl Preferences {
             SettingRow::named(l.pick("It answers", "Aloud répond"), answers),
             SettingRow::new(
                 listening,
-                l.pick("In a call, it goes quiet by itself.", "Pendant un appel, Aloud se tait de lui-même."),
-                div().flex().items_center().gap(px(6.)).children(called).child(listens.named(listening)),
+                if voices::is_alone(&knows, &settings) {
+                    l.pick(
+                        "To you. In a call, it goes quiet by itself.",
+                        "Vous seul. Pendant un appel, Aloud se tait de lui-même.",
+                    )
+                } else {
+                    l.pick("In a call, it goes quiet by itself.", "Pendant un appel, Aloud se tait de lui-même.")
+                },
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(Self::voices_button(l, cx))
+                    .children(called)
+                    .child(listens.named(listening)),
             ),
             SettingRow::new(
                 l.pick("Key", "Touche"),
@@ -993,16 +1020,22 @@ impl Render for Preferences {
                 .when_some(problem, |page, problem| {
                     page.child(Alert::new(AlertTone::Orange).title(problem))
                 })
-                .child(self.you_and_it(window, cx))
-                .child(self.what_it_may_do(window, cx))
-                .child(self.looks(cx))
-                .child(self.more(cx))
+                .map(|page| {
+                    if self.at_voices {
+                        return page.child(self.voices(cx));
+                    }
+                    page.child(self.you_and_it(window, cx))
+                        .child(self.what_it_may_do(window, cx))
+                        .child(self.looks(cx))
+                        .child(self.more(cx))
+                })
                 .child(focus::keep_in_view(&self.scroll)),
         );
         div()
             .id("settings")
             .role(Role::Group)
             .aria_label(self.home.read(cx).language().pick("Settings", "Réglages"))
+            .track_focus(&self.page)
             .size_full()
             .bg(colors.inset)
             .font_family(cx.theme().font_family())

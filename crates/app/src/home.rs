@@ -26,6 +26,7 @@ use std::{
     cell::RefCell,
     path::{Path, PathBuf},
     rc::Rc,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -100,6 +101,16 @@ pub fn settings(folder: &Path) -> Settings {
     settings
 }
 
+/// The languages the computer is set to, among those it speaks.
+fn languages() -> Vec<Language> {
+    let of = |locale: String| match locale.get(..2) {
+        Some("en") => Some(Language::English),
+        Some("fr") => Some(Language::French),
+        _ => None,
+    };
+    sys_locale::get_locales().filter_map(of).collect()
+}
+
 pub fn apply_theme(settings: &Settings, cx: &mut App) {
     let mode = match settings.theme.as_str() {
         "light" => Mode::Light,
@@ -125,9 +136,7 @@ impl Home {
         cx: &mut App,
     ) -> anyhow::Result<Entity<Self>> {
         let file = start.folder.join(SETTINGS);
-        let secret = Secret {
-            kept: !start.trying,
-        };
+        let secret = Secret::key(!start.trying);
         let key = secret.read();
         let (changed, mut changes) = unbounded();
         let engine = Engine::start(
@@ -138,6 +147,8 @@ impl Home {
                 models: start.folder.join("models"),
                 agents: start.folder.join("agents"),
                 resumes: start.resumes.clone(),
+                voice: (!start.trying).then(|| Arc::new(Secret::voice()) as Arc<_>),
+                languages: languages(),
             },
             !start.silent,
             screen::this_computer(),
@@ -253,7 +264,7 @@ impl Home {
         let mut home = Self::with(
             settings,
             None,
-            Secret { kept: false },
+            Secret::key(false),
             String::new(),
             PathBuf::new(),
             None,

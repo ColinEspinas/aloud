@@ -863,6 +863,7 @@ dependencies = [
  "image",
  "jiff",
  "log",
+ "ring",
  "screen",
  "serde",
  "serde_json",

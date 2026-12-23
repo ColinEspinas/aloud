@@ -230,9 +230,11 @@ fn models(shown: &Shown, settings: &Settings) -> Option<Step> {
     if missing.is_empty() {
         return None;
     }
-    let bytes = missing.iter().map(|model| model.size()).sum();
     // It hears already: only the voice chosen is to come.
     let voice = !missing.contains(&Model::Recogniser);
+    // What tells a voice from another comes with what hears.
+    let speaker = (!voice && !shown.there.contains(&Model::Speaker)).then_some(Model::Speaker);
+    let bytes = missing.iter().chain(&speaker).map(|model| model.size()).sum();
     Some(Step {
         title: match (voice, offers) {
             (true, true) => language.pick("The voice you chose", "La voix choisie"),

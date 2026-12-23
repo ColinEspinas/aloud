@@ -72,6 +72,17 @@ https://huggingface.co/moondream/parakeet-ultra and
 https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3. It is downloaded as
 exported to ONNX and quantised by the authors of sherpa-onnx.
 
+CAM++, by the 3D-Speaker team of Alibaba, tells the user's voice from others. It
+is under the Apache License 2.0 (https://www.apache.org/licenses/LICENSE-2.0):
+https://modelscope.cn/models/iic/speech_campplus_sv_zh_en_16k-common_advanced
+and https://github.com/modelscope/3D-Speaker. It is downloaded as exported to
+ONNX by the authors of sherpa-onnx. The averages in `crates/speech/src/places.rs`
+were worked out with it from recordings of LibriSpeech, of Multilingual
+LibriSpeech and of the AMI Meeting Corpus, all under CC BY 4.0
+(https://creativecommons.org/licenses/by/4.0/): https://www.openslr.org/12,
+https://www.openslr.org/94 and https://groups.inf.ed.ac.uk/ami/corpus/. Each is
+that of 50 people or more, and no recording is part of this repository.
+
 Supertonic 3, Copyright (c) 2026 Supertone Inc., says the answers. Its weights
 are under the BigScience Open RAIL-M license, whose use restrictions
 (paragraph 5 and Attachment A) apply to everyone who uses them: among others,

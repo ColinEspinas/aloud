@@ -10,6 +10,9 @@
 //! - [`hearing`] turns the microphone into what the user said, a turn at a
 //!   time;
 //! - [`deciphering`] finds the words in it, while the user speaks;
+//! - [`prints`] is what a voice is known by, and [`whose`] tells the user's
+//!   from the others' with it, as they speak;
+//! - [`learning`] learns the user's from sentences they read aloud;
 //! - [`ending`] tells a sentence from the beginning of one, for the user not
 //!   to be cut while they look for a word;
 //! - [`pieces`] cuts an answer, as it is written, into what is said at once;
@@ -31,12 +34,16 @@ pub mod computer;
 pub mod deciphering;
 pub mod ending;
 pub mod hearing;
+pub mod learning;
 pub mod models;
 pub mod pieces;
+mod places;
+pub mod prints;
 pub mod samples;
 pub mod scribe;
 pub mod turns;
 pub mod voices;
+pub mod whose;
 
 use serde::{Deserialize, Serialize};
 

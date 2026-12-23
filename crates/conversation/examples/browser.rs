@@ -62,6 +62,7 @@ fn tried(arguments: std::iter::Skip<std::env::Args>) {
         models: next().into(),
         agents: next().into(),
         resumes: std::env::var("RESUMES").ok(),
+        ..Places::default()
     };
     let page = Arc::new(Page::open(&next(), &next()));
     let mut settings = Settings {

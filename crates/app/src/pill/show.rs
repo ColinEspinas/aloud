@@ -4,6 +4,7 @@
 use super::{
     approval::{self, Approval},
     bar,
+    learns::Sentence,
     one::{self, Part},
     setup::{self, Does, Step},
     written,
@@ -60,6 +61,8 @@ pub enum End {
     Retry,
     ShowMe(u64),
     Undo(u64),
+    /// What was left alone was from the user.
+    WasMe(u64),
     /// The window, on the notes that are ready.
     Open,
     TakeNotes,
@@ -84,6 +87,8 @@ pub enum Card {
     /// What waits for a yes, in the one form every question has.
     Approval(Approval),
     Step(Step),
+    /// What the user reads aloud, for their voice to be known.
+    Reads(Sentence),
     Told(String),
     Answer(String),
     /// The field to write in, and all there is behind the ball.
@@ -95,7 +100,7 @@ impl Card {
     pub fn is_as(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Step(one), Self::Step(other)) => one.title == other.title,
-            (Self::Answer(_), Self::Answer(_)) | (Self::One(_), Self::One(_)) => true,
+            (Self::Answer(_), Self::Answer(_)) | (Self::One(_), Self::One(_)) | (Self::Reads(_), Self::Reads(_)) => true,
             (Self::Approval(one), Self::Approval(other)) => one.is_as(other),
             _ => self == other,
         }
@@ -106,7 +111,7 @@ impl Card {
     /// How wide it is.
     pub fn wide(&self) -> f32 {
         match self {
-            Self::Approval(_) | Self::One(_) => bar::ONE,
+            Self::Approval(_) | Self::Reads(_) | Self::One(_) => bar::ONE,
             Self::Step(_) | Self::Told(_) | Self::Answer(_) => bar::CARD,
         }
     }
@@ -128,6 +133,7 @@ impl Card {
         let all = match self {
             Self::Approval(asked) => asked.read(language),
             Self::Step(step) => [step.title.as_str(), &step.why].join("\n"),
+            Self::Reads(sentence) => sentence.read(language),
             Self::Told(words) | Self::Answer(words) => words.clone(),
             // Each of its parts says what it holds. That a question came is
             // told all the same.
@@ -166,7 +172,10 @@ impl Show {
             return card.read(language).map(|words| (words, comes));
         }
         let calls = self.ends.iter().any(|end| {
-            matches!(end, End::Retry | End::ShowMe(_) | End::Undo(_) | End::Open | End::TakeNotes)
+            matches!(
+                end,
+                End::Retry | End::ShowMe(_) | End::Undo(_) | End::WasMe(_) | End::Open | End::TakeNotes
+            )
         });
         let words = match self.says.text.trim() {
             "" => words::status(status, language),
@@ -449,7 +458,7 @@ impl Past {
     fn beside(&self, seen: &Seen) -> Option<Beside> {
         let (shown, status) = (seen.shown, seen.shown.view.status);
         let language = seen.settings.manner.language;
-        if seen.hidden || shown.view.asked.is_some() || matches!(self.step(seen), Some((_, true))) {
+        if seen.hidden || shown.view.asked.is_some() || self.is_first(seen) {
             return None;
         }
         // What is heard takes its place, word by word.
@@ -460,16 +469,24 @@ impl Past {
             let ends = if key.is_empty() { Vec::new() } else { vec![End::Key] };
             return Some(Beside { quiet: true, ..Beside::new(words, Mood::Listens, ends) });
         }
+        // At the first start, what it needs isn't there yet.
+        let first = matches!(self.step(seen), Some((_, true)));
         if let Some(news) = self.news(seen)
-            && (calm(status) || status == Status::Speaking)
+            && (calm(status) || status == Status::Speaking || first)
         {
             let ends = match news.then {
                 Then::Nothing => Vec::new(),
                 Then::ShowMe => vec![End::ShowMe(news.id)],
                 Then::Undo => vec![End::Undo(news.id)],
                 Then::Open => vec![End::Open],
+                // It goes on as it was: it is said in passing.
+                Then::WasMe => {
+                    let ends = vec![End::WasMe(news.id)];
+                    let mood = if calm(status) { Mood::Waits } else { Mood::Speaks };
+                    return Some(Beside { quiet: true, ..Beside::new(news.text.clone(), mood, ends) });
+                }
             };
-            let mood = if calm(status) { Mood::Pleased } else { Mood::Speaks };
+            let mood = if status == Status::Speaking { Mood::Speaks } else { Mood::Pleased };
             return Some(Beside::new(news.text.clone(), mood, ends));
         }
         if !calm(status) || self.changed.is_some() || self.said.is_some() {
@@ -559,7 +576,7 @@ impl Past {
             Card::Told(_) => self.told = None,
             Card::Answer(answer) => self.read = Some(answer.clone()),
             Card::Step(step) => self.declined = Some(step.title.clone()),
-            Card::Approval(_) | Card::One(_) => {}
+            Card::Approval(_) | Card::Reads(_) | Card::One(_) => {}
         }
     }
 
@@ -590,10 +607,24 @@ impl Past {
         (step.1 || self.declined.as_ref() != Some(&step.0.title)).then_some(step)
     }
 
+    /// Whether what is missing stands before all that is told. What it did of
+    /// the user's voice is told while the rest downloads.
+    fn is_first(&self, seen: &Seen) -> bool {
+        match self.step(seen) {
+            Some((step, true)) => step.progress.is_none() || self.news(seen).is_none(),
+            _ => false,
+        }
+    }
+
     /// The card there is, whatever the words.
     fn card(&self, seen: &Seen) -> Option<Card> {
         let status = seen.shown.view.status;
         let asked = Approval::of(seen.shown, seen.settings);
+        if asked.is_none()
+            && let Some(sentence) = Sentence::of(seen.shown)
+        {
+            return Some(Card::Reads(sentence));
+        }
         if seen.writing {
             let language = seen.settings.manner.language;
             let parts = one::parts(seen.shown, seen.opened, seen.clock, language);
@@ -602,7 +633,9 @@ impl Past {
         if let Some(asked) = asked {
             return Some(Card::Approval(asked));
         }
-        if let Some((step, true)) = self.step(seen) {
+        if self.is_first(seen)
+            && let Some((step, _)) = self.step(seen)
+        {
             // What comes can wait for what is told to be read.
             return match &self.told {
                 Some((told, _)) if step.progress.is_some() => Some(Card::Told(told.clone())),
@@ -642,9 +675,12 @@ impl Past {
         if shown.view.asked.is_some() {
             return Mood::Asks;
         }
+        if shown.knows.reads.is_some() {
+            return Mood::Listens;
+        }
         let status = shown.view.status;
         match self.step(seen) {
-            Some((step, first)) if first || calm(status) => {
+            Some((step, first)) if first && self.is_first(seen) || !first && calm(status) => {
                 if step.wrong {
                     return Mood::Wrong;
                 }
@@ -862,6 +898,7 @@ impl Past {
             needed: seen.hidden
                 || seen.writing
                 || shown.view.asked.is_some()
+                || shown.knows.reads.is_some()
                 || self.told.is_some()
                 || self
                     .step(seen)
@@ -1379,6 +1416,62 @@ mod tests {
             past.is_done(Some(&news));
             assert_eq!(past.shows(&seen(&told, &settings), Instant::now()).says.text, "");
         }
+    }
+
+    #[test]
+    fn what_wasn_t_the_user_is_told_in_passing() {
+        let mut told = shown(Status::Listening, Vec::new());
+        told.news = Some(News { id: 7, text: "That wasn't you".into(), then: Then::WasMe });
+        let calm = show(&told);
+        assert_eq!((calm.says.text.as_str(), calm.quiet, calm.mood), ("That wasn't you", true, Mood::Waits));
+        assert_eq!(calm.ends, [End::WasMe(7)]);
+        assert!(calm.read(Status::Listening, Language::English).expect("words").1, "it is said as it comes");
+        // What it was saying goes on.
+        told.view.status = Status::Speaking;
+        assert_eq!(show(&told).mood, Mood::Speaks);
+    }
+
+    #[test]
+    fn a_voice_is_learnt_while_the_rest_downloads() {
+        use conversation::engine::{Knows, Reads};
+        let settings = Settings::default();
+        let mut first = shown(Status::Starting, Vec::new());
+        first.missing = vec![Model::Recogniser];
+        first.coming = first.missing.clone();
+        first.downloading = Some(0.24);
+        assert!(matches!(show(&first).card, Some(Card::Step(_))));
+        // What it asks stands before the download, which goes on under it.
+        let mut asks = first.clone();
+        let ask = json!({ "question": "Can I learn your voice? Never the sound.", "why": "Never the sound.", "learns": true });
+        asks.view.asked = Some((Ask { tool: String::new(), input: ask, kind: String::new(), name: String::new() }, false));
+        let asked = Approval::of(&asks, &settings).expect("a question");
+        assert_eq!(asked.comes, Some(Some(0.24)));
+        asks.downloading = Some(0.3);
+        let further = Approval::of(&asks, &settings).expect("a question");
+        assert!(asked.is_as(&further) && asked != further, "it stays as it is, and the bar goes on");
+        assert_eq!(show(&asks).card, Some(Card::Approval(further)));
+        // Then what is read, whatever else is open.
+        let reads = |at| Some(Reads { text: "The train was late.".into(), at, of: 3, again: false });
+        let mut read = first.clone();
+        read.knows = Knows { reads: reads(1), ..Knows::default() };
+        let one = show(&read);
+        let card = one.card.expect("a card");
+        assert_eq!((one.mood, card.wide()), (Mood::Listens, bar::ONE));
+        assert!(card.read(Language::English).expect("words").contains("The train was late."));
+        let mut writing = seen(&read, &settings);
+        writing.writing = true;
+        assert_eq!(Past::default().shows(&writing, Instant::now()).card, Some(card.clone()));
+        let mut next = read.clone();
+        next.knows.reads = reads(2);
+        assert!(card.is_as(&show(&next).card.expect("a card")), "the card stays, and its sentence goes");
+        // It is known: that is told before the download is seen again.
+        let mut knows = first.clone();
+        knows.news = Some(News { id: 3, text: "I know your voice".into(), then: Then::Undo });
+        let told = show(&knows);
+        assert_eq!((told.card, told.ends, told.mood), (None, vec![End::Undo(3)], Mood::Pleased));
+        // What is still to be answered comes first.
+        knows.coming.clear();
+        assert!(matches!(show(&knows).card, Some(Card::Step(_))));
     }
 
     #[test]

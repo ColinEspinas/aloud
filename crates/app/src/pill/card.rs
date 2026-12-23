@@ -210,6 +210,7 @@ impl Pill {
                 let inside = match &card {
                     Card::Approval(asked) => self.question(asked, &pops, cx),
                     Card::Step(step) => self.step(step, &pops, cx),
+                    Card::Reads(sentence) => self.sentence(sentence, &pops, cx),
                     Card::Told(told) => self.told(told, &pops, cx),
                     Card::Answer(answer) => self.answered(answer, &pops, cx),
                     // It is drawn part by part.
@@ -221,7 +222,7 @@ impl Pill {
                     .relative()
                     .w(px(card.wide()))
                     // The ball is at its corner.
-                    .when(!matches!(card, Card::Approval(_)), |card| card.pl(px(28.)))
+                    .when(!matches!(card, Card::Approval(_) | Card::Reads(_)), |card| card.pl(px(28.)))
                     .opacity(shown)
                     .child(inside)
                     .children(corner.map(|corner| {
@@ -249,7 +250,7 @@ impl Pill {
                     && (step.action.is_some() || step.wrong)
                     && super::setup::hears(&self.home.read(cx).shown)
             }
-            Card::Approval(_) | Card::One(_) => return None,
+            Card::Approval(_) | Card::Reads(_) | Card::One(_) => return None,
             _ => true,
         };
         let stops = self.busy(cx);

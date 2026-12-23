@@ -79,6 +79,8 @@ pub enum Then {
     ShowMe,
     /// `Command::Undo`, with its number.
     Undo,
+    /// `Command::WasMe`: what was left alone was from the user.
+    WasMe,
     /// The window opens on the last meeting of [`Shown::earlier`]: its notes
     /// are ready.
     ///

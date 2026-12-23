@@ -2,7 +2,7 @@
 //! its two answers are the first line, always in the same place, and what
 //! there is to read before answering unfolds under it.
 
-use super::{Pill, bar, card::Pops, first, one::tall};
+use super::{Pill, bar, card::Pops, first, learns, one::tall};
 use crate::{legible, words};
 use agents::{Answer, Ask};
 use conversation::{Command, Settings, engine::Shown, talk::QUESTION, under_way::Peek};
@@ -30,6 +30,8 @@ const UNREAD: Duration = Duration::from_millis(400);
 /// be brought to the front, or notes to be taken for the first time.
 const FRONT: &str = "front";
 const NOTES: &str = "notes";
+/// The user's voice may be learnt: what downloads meanwhile is under it.
+const LEARNS: &str = "learns";
 /// What it is for, which the words said out loud end with.
 const WHY: &str = "why";
 
@@ -125,12 +127,14 @@ pub struct Approval {
     peek: Option<Peek>,
     /// Who asks, for who doesn't see that something waits.
     who: String,
+    /// What it waits with, and how much of that is there.
+    pub comes: Option<Option<f32>>,
 }
 
 impl Approval {
     /// Whether it is the same one, seen a moment later.
     pub fn is_as(&self, other: &Self) -> bool {
-        let bare = |one: &Self| Self { peek: None, ..one.clone() };
+        let bare = |one: &Self| Self { peek: None, comes: None, ..one.clone() };
         bare(self) == bare(other)
     }
 
@@ -200,6 +204,7 @@ impl Approval {
         // Yes shows the window already.
         let by = shown.asks_for.filter(|_| !front);
         Some(Self {
+            comes: ask.input.get(LEARNS).and_then(|_| learns::comes(shown)),
             gone: is_gone(ask, &title),
             // A question mark is never alone on its line.
             title: title.replace(" ?", "\u{a0}?"),
@@ -290,6 +295,7 @@ impl Pill {
                     .child(div().flex_none().child(pops.pressed(1, answers))),
             )
             .when(asked.reads(), |all| all.child(self.reads(asked, pops, cx)))
+            .when_some(asked.comes, |all, comes| all.child(self.comes(comes, 3, pops, cx)))
             .into_any_element()
     }
 

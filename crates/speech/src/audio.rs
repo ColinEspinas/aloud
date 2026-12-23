@@ -1142,6 +1142,8 @@ impl Stage {
 
     fn frames(&mut self, samples: &[f32]) -> Vec<Vec<f32>> {
         match &self.resampler {
+            // Nothing at first makes it say anything at all afterwards.
+            Some(_) if samples.is_empty() => {}
             Some(resampler) => self.waiting.extend(resampler.resample(samples, false)),
             None => self.waiting.extend(samples),
         }
@@ -1263,10 +1265,12 @@ impl Cleaner {
                 words.extend_from_slice(packet.payload().samples());
             }
         }
-        Clean {
-            voice: self.down.resample(&voice, false),
-            words,
+        // The first sound of a microphone at another rate isn't a whole frame:
+        // nothing at first makes the resampler say anything at all afterwards.
+        if !voice.is_empty() {
+            voice = self.down.resample(&voice, false);
         }
+        Clean { voice, words }
     }
 }
 
@@ -1287,6 +1291,21 @@ mod tests {
                 noise * swell * 0.3
             })
             .collect()
+    }
+
+    #[test]
+    fn a_microphone_begins_without_a_burst() {
+        for rate in [16_000, 44_100, RATE] {
+            for round in 0..60 {
+                // What was in memory before would be heard.
+                drop((0..60).map(|at| vec![1e30_f32; (round * 37 + at * 211) % 6_000 + 4]).collect::<Vec<_>>());
+                let mut cleaner = Cleaner::new(rate, rate).expect("a cleaner");
+                for heard in vec![0.01; rate as usize / 20].chunks(rate as usize / 100) {
+                    let clean = cleaner.heard(heard);
+                    assert!(clean.voice.iter().chain(&clean.words).all(|sample| sample.abs() <= 1.0), "at {rate}");
+                }
+            }
+        }
     }
 
     #[test]

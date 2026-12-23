@@ -14,6 +14,7 @@ use crate::{
     library::{Entry, Finder, Meant},
     talk::{Act, Status, Talk, View},
     under_way::{News, Notes, Peek, UnderWay},
+    voice::Keeps,
 };
 use agents::{
     AgentKind, Answer, Ask, ConfigOption, Event, Login, Message, Past, Question, Runner, Said,
@@ -38,6 +39,7 @@ use speech::{
     models::{Model, Models},
     turns::Patience,
     voices::{Failure, Floor, Say, Spoken, elevenlabs, local, natural},
+    whose::Yours,
 };
 use std::{
     collections::VecDeque,
@@ -49,6 +51,8 @@ use std::{
     },
     time::{Duration, Instant, SystemTime},
 };
+
+pub use voices::{Knows, Reads};
 
 /// What the window asks for.
 pub enum Command {
@@ -112,6 +116,13 @@ pub enum Command {
     Remembers(Vec<String>),
     /// Does the step a lesson is at instead of the user, by its number.
     DoIt(u64),
+    /// Learns the user's voice from sentences they read, shown in
+    /// [`Shown::knows`], and goes on to the next of them.
+    LearnVoice,
+    SkipSentence,
+    ForgetVoice,
+    /// What was left alone, as told in [`Shown::news`], was from the user.
+    WasMe,
 }
 
 /// How far the agent is from being talked to.
@@ -216,6 +227,10 @@ pub struct Shown {
     pub by_hand: bool,
     /// The application is to start again, for what the user allowed to count.
     pub starts_again: bool,
+    /// The user's voice, as far as it is known.
+    pub knows: Knows,
+    /// How many times what someone else said was left alone.
+    pub left_alone: u64,
 }
 
 impl Shown {
@@ -227,7 +242,7 @@ impl Shown {
 }
 
 /// Where the engine keeps what it downloads, and where it left off.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Places {
     /// The folder of the application: what was said before is in it, and what
     /// it remembers.
@@ -237,6 +252,11 @@ pub struct Places {
     /// The conversation it begins with, by the id the agent gave it: a new
     /// one when `None`.
     pub resumes: Option<String>,
+    /// Who keeps the secret that the user's voice is written with: it is
+    /// forgotten with the end of the program when `None`.
+    pub voice: Option<Arc<dyn Keeps>>,
+    /// The languages the computer is set to.
+    pub languages: Vec<speech::Language>,
 }
 
 enum Input {
@@ -265,6 +285,7 @@ enum Input {
     /// The conversation the user means.
     Found(Box<Finder>, Meant),
     Noting(noting::Happened),
+    Voices(voices::Happened),
 }
 
 /// The conversation, from the window.
@@ -300,11 +321,17 @@ impl Engine {
         let (told, receiver) = channel();
         let shown = Arc::new(Mutex::new(Shown::default()));
         let listen: Arc<Mutex<Option<Sender<Listen>>>> = Arc::default();
+        let reads: Arc<Mutex<Option<Sender<Clean>>>> = Arc::default();
         let audio = if sound {
-            let (listen, told) = (listen.clone(), told.clone());
+            let (listen, reads, told) = (listen.clone(), reads.clone(), told.clone());
             Some(Arc::new(Audio::open(
                 Chosen { deaf: !allowing::may_hear(machine.as_deref()), ..chosen(&settings) },
                 move |sound| {
+                    // What they read aloud isn't for the conversation.
+                    if let Some(reads) = reads.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                        let _ = reads.send(sound);
+                        return;
+                    }
                     if let Some(listen) = listen.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
                     {
                         let _ = listen.send(Listen::Sound(sound));
@@ -340,6 +367,7 @@ impl Engine {
                     audio: playing,
                     key,
                     listen,
+                    reads,
                     answering,
                     doer,
                     machine,
@@ -458,6 +486,8 @@ struct Running {
     key: String,
     floor: Floor,
     listen: Arc<Mutex<Option<Sender<Listen>>>>,
+    /// Who has the sound instead while the user reads aloud.
+    reads: Arc<Mutex<Option<Sender<Clean>>>>,
     answering: Arc<AtomicBool>,
     local: Option<Sender<Say>>,
     natural: Option<natural::Natural>,
@@ -533,6 +563,7 @@ struct Running {
     /// What it does by itself.
     own: own::Own,
     noting: noting::Noting,
+    voices: voices::Voices,
     /// How it stands with the microphone.
     ear: allowing::Ear,
     /// What waited for the application to start again, and whether it is only
@@ -555,6 +586,7 @@ impl Running {
         let own = own::Own::new(&places, resumes.as_deref());
         Self {
             noting: noting::Noting::new(own.library.clone()),
+            voices: voices::Voices::new(&places, &told),
             own,
             told,
             shown: Arc::default(),
@@ -568,6 +600,7 @@ impl Running {
             key: String::new(),
             floor: Floor::default(),
             listen: Arc::default(),
+            reads: Arc::default(),
             answering: Arc::default(),
             local: None,
             natural: None,
@@ -658,7 +691,8 @@ impl Running {
                 Duration::from_millis(40)
             } else {
                 let now = Instant::now();
-                let due = self.talk.due().into_iter().chain(self.own.due()).chain(self.attends_at(now)).min();
+                let due = self.talk.due().into_iter().chain(self.own.due()).chain(self.attends_at(now));
+                let due = due.chain(self.voices.due()).min();
                 due.map_or(longest, |due| {
                     due.saturating_duration_since(now).min(longest)
                 })
@@ -680,6 +714,7 @@ impl Running {
             self.goes_on_aside(Instant::now());
             self.goes_on_noting(Instant::now());
             self.notices_ear(Instant::now());
+            self.goes_on_with_voices(Instant::now());
             self.tidy();
             self.attends(Instant::now());
             self.rests(Instant::now());
@@ -957,6 +992,7 @@ impl Running {
         self.hear(Listen::Language(self.settings.manner.language));
         self.hear(Listen::Muted(self.is_deaf()));
         self.hear(Listen::Called(self.called()));
+        self.tell_voice();
     }
 
     fn start_voices(&mut self) {
@@ -1204,6 +1240,14 @@ impl Running {
         let now = Instant::now();
         let acts = match input {
             Input::Command(command) => self.command(command, now),
+            Input::Heard(Heard::Another { text, print }) => {
+                self.leaves_alone(text, print, now);
+                Vec::new()
+            }
+            Input::Heard(Heard::Voice(print)) => {
+                self.learns_from(print);
+                Vec::new()
+            }
             Input::Heard(heard) => {
                 self.attending.heard(&heard, now);
                 // The user is let speak before anything else is done.
@@ -1265,6 +1309,10 @@ impl Running {
                 self.notes_happened(happened);
                 Vec::new()
             }
+            Input::Voices(happened) => {
+                self.voice_happened(happened);
+                Vec::new()
+            }
             Input::Spoken(spoken) => self.spoken(spoken, now),
             Input::Agent(run, _) if run != self.runs => Vec::new(),
             Input::Agent(_, agents::Heard::Line(line)) => self.agent_said(&line, now),
@@ -1296,7 +1344,10 @@ impl Running {
                 self.next.downloading = None;
                 self.next.missing = self.missing();
                 self.see_there();
-                let coming = std::mem::take(&mut self.next.coming);
+                let mut coming = std::mem::take(&mut self.next.coming);
+                // It is only tried again if the user has their voice learnt.
+                coming.retain(|model| *model != Model::Speaker);
+                self.has_downloaded(downloaded.is_ok());
                 match downloaded {
                     // What was asked for since comes next.
                     Ok(()) => self.fetch(coming),
@@ -1891,6 +1942,19 @@ impl Running {
                 self.does_step(id);
                 Vec::new()
             }
+            Command::LearnVoice => {
+                self.reads_aloud();
+                Vec::new()
+            }
+            Command::SkipSentence => {
+                self.skips();
+                Vec::new()
+            }
+            Command::ForgetVoice => {
+                self.forgets_voice();
+                Vec::new()
+            }
+            Command::WasMe => self.was_me(false, now),
             Command::Undo(id) => {
                 self.undoes(Some(id));
                 Vec::new()
@@ -2227,6 +2291,11 @@ impl Running {
                     self.asks_next(Instant::now());
                     Ok(())
                 }
+                Act::Answer(question, answer) if acting::is_to_learn(&question) => {
+                    self.may_learn(answer != Answer::Deny);
+                    self.asks_next(Instant::now());
+                    Ok(())
+                }
                 Act::Answer(question, answer) if acting::is_own(&question) => {
                     self.is_allowed(answer != Answer::Deny);
                     if let Some(doer) = &self.doer {
@@ -2350,7 +2419,14 @@ impl Running {
     /// Downloads what is missing, after what is being downloaded already.
     fn download(&mut self) {
         self.next.missing = self.missing();
-        let asked = self.next.missing.clone();
+        let mut asked = self.next.missing.clone();
+        // Before the rest, for the user's voice to be learnt while it comes.
+        // Nothing waits for it, and it isn't told as missing.
+        let first = asked.contains(&Model::Recogniser);
+        if first && !self.models.has(Model::Speaker) {
+            let at = usize::from(asked.first() == Some(&Model::Activity));
+            asked.insert(at, Model::Speaker);
+        }
         if self.next.downloading.is_some() {
             self.next.coming.extend(
                 asked
@@ -2361,12 +2437,18 @@ impl Running {
         } else {
             self.fetch(asked);
         }
+        if first && self.audio.is_some() {
+            self.offers_to_learn(false, Instant::now());
+        }
     }
 
     /// Downloads those of `asked` that are still needed.
     fn fetch(&mut self, mut asked: Vec<Model>) {
         let getting = self.next.getting.clone().unwrap_or_default().models;
-        asked.retain(|model| self.next.missing.contains(model) && !getting.contains(model));
+        let needed = |model: &Model| {
+            self.next.missing.contains(model) || *model == Model::Speaker && !self.models.has(*model)
+        };
+        asked.retain(|model| needed(model) && !getting.contains(model));
         if asked.is_empty() {
             return;
         }
@@ -2416,6 +2498,7 @@ impl Running {
         let (models, told) = (self.models.clone(), self.told.clone());
         std::thread::spawn(move || {
             let whole: u64 = missing.iter().map(|model| model.size()).sum();
+            let others = missing.iter().any(|model| *model != Model::Speaker);
             let mut before = 0;
             let mut downloaded = Ok(());
             for model in missing {
@@ -2430,9 +2513,16 @@ impl Running {
                         }
                     })
                 };
-                downloaded = models.download(model, fetch);
-                if downloaded.is_err() {
-                    break;
+                match models.download(model, fetch) {
+                    // The user is heard and answered all the same.
+                    Err(why) if model == Model::Speaker && others => {
+                        log::warn!("voice: what it takes couldn't be downloaded: {why}");
+                    }
+                    Err(why) => {
+                        downloaded = Err(why);
+                        break;
+                    }
+                    Ok(()) => {}
                 }
                 before += model.size();
             }
@@ -2494,6 +2584,7 @@ pub fn elevenlabs_voices(
 mod allowing;
 mod attending;
 mod aside;
+mod voices;
 mod lesson;
 mod noting;
 mod own;

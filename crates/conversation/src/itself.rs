@@ -10,6 +10,19 @@ pub enum Asked {
     Private,
     /// To write this where their cursor is, as they said it.
     Writes(String),
+    /// Something of their voice.
+    Voice(Voice),
+}
+
+/// What they say of their voice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Voice {
+    /// What it left alone was from them.
+    WasMe,
+    /// What it is answering wasn't.
+    WasNotMe,
+    Forget,
+    Learn,
 }
 
 /// What `said` asks for, when it is all that it does.
@@ -17,8 +30,59 @@ pub fn asked(said: &str) -> Option<Asked> {
     if is_private(&plain(said)) {
         return Some(Asked::Private);
     }
+    if let Some(of) = of_voice(&plain(said)) {
+        return Some(Asked::Voice(of));
+    }
     written(said).map(|text| Asked::Writes(text.into()))
 }
+
+/// How what is said of their voice is said. What they say of anyone else's is
+/// for the agent.
+const WAS_ME: [&str; 12] = [
+    "that was me", "it was me", "this was me", "that s me", "it s me", "that was me talking",
+    "that was me speaking", "c était moi", "c est moi", "ça c était moi", "c était moi qui parlais",
+    "c est moi qui parlais",
+];
+const WAS_NOT_ME: [&str; 17] = [
+    "that wasn t me", "that was not me", "it wasn t me", "it was not me", "this wasn t me", "wasn t me",
+    "that s not me", "that isn t me", "it s not me", "ce n était pas moi", "c était pas moi",
+    "ce n est pas moi", "c est pas moi", "ça n était pas moi", "ça c était pas moi", "ce n était pas moi qui parlais",
+    "c était pas moi qui parlais",
+];
+const FORGETS: [&str; 12] = [
+    "forget", "delete", "erase", "oublie", "efface", "supprime", "oubliez", "effacez", "supprimez", "oublier",
+    "effacer", "supprimer",
+];
+const LEARNS: [&str; 14] = [
+    "learn", "recognize", "recognise", "learn to recognize", "learn to recognise", "get to know", "apprends",
+    "apprenez", "apprendre", "réapprends", "réapprenez", "reconnais", "reconnaissez", "apprends à reconnaître",
+];
+const VOICE: [&str; 6] =
+    ["my voice", "my voice print", "my voiceprint", "ma voix", "l empreinte de ma voix", "mon empreinte vocale"];
+const CAN_YOU: [&str; 6] = ["can you", "could you", "will you", "peux tu", "tu peux", "pouvez vous"];
+const ONCE_MORE: [&str; 5] = ["again", "now", "encore", "à nouveau", "maintenant"];
+
+fn of_voice(said: &str) -> Option<Voice> {
+    let said = bare(said);
+    // "Yes, that was me", "no, that wasn't me".
+    let (_, after) = said.split_once(' ').filter(|(first, _)| ANSWERS.contains(first)).unwrap_or(("", said));
+    if WAS_ME.contains(&after) {
+        return Some(Voice::WasMe);
+    }
+    if WAS_NOT_ME.contains(&after) {
+        return Some(Voice::WasNotMe);
+    }
+    let said = CAN_YOU.iter().find_map(|can| said.strip_prefix(can)?.strip_prefix(' ')).unwrap_or(said);
+    let said = ONCE_MORE.iter().find_map(|more| said.strip_suffix(more)?.strip_suffix(' ')).unwrap_or(said);
+    VOICE.iter().filter_map(|voice| said.strip_suffix(voice)?.strip_suffix(' ')).find_map(|does| {
+        if FORGETS.contains(&does) {
+            return Some(Voice::Forget);
+        }
+        LEARNS.contains(&does).then_some(Voice::Learn)
+    })
+}
+
+const ANSWERS: [&str; 8] = ["yes", "no", "but", "hey", "oui", "si", "non", "mais"];
 
 /// How it is asked to write what comes next, and whether nothing else than
 /// words can come after it: "write Lina an answer" is for the agent.
@@ -120,6 +184,37 @@ fn is_private(said: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_said_of_their_voice_is_understood_in_both_languages() {
+        for (said, of) in [
+            ("That was me.", Voice::WasMe),
+            ("Yes, that was me!", Voice::WasMe),
+            ("Hey, it was me.", Voice::WasMe),
+            ("C'était moi.", Voice::WasMe),
+            ("Mais c'est moi !", Voice::WasMe),
+            ("That wasn't me.", Voice::WasNotMe),
+            ("No, it wasn’t me.", Voice::WasNotMe),
+            ("Ce n'était pas moi.", Voice::WasNotMe),
+            ("Non, c'était pas moi !", Voice::WasNotMe),
+            ("Forget my voice.", Voice::Forget),
+            ("Can you delete my voice print, please?", Voice::Forget),
+            ("Oublie ma voix.", Voice::Forget),
+            ("Peux-tu effacer l'empreinte de ma voix ?", Voice::Forget),
+            ("Learn my voice.", Voice::Learn),
+            ("Please learn my voice again.", Voice::Learn),
+            ("Apprends ma voix, s'il te plaît.", Voice::Learn),
+        ] {
+            assert_eq!(asked(said), Some(Asked::Voice(of)), "{said}");
+        }
+        for said in [
+            "That was me who sent it to Lina, last week.", "It was mean.", "Was that me?", "Forget it.",
+            "Forget my voice mail.", "Learn my name.", "Raise my voice.", "That wasn't meant for you.",
+            "C'est moi qui l'ai envoyé.", "Oublie ma question.", "Baisse ta voix.", "It wasn't me who broke it.",
+        ] {
+            assert_eq!(asked(said), None, "{said}");
+        }
+    }
 
     #[test]
     fn what_comes_after_type_is_written_as_it_was_said() {

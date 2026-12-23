@@ -22,6 +22,9 @@ const SURE: &str = "setting";
 const NOTES: &str = "notes";
 /// The same of the one before the microphone is opened.
 const HEARS: &str = "hears";
+/// The same of the one before the user's voice is learnt, and what the window
+/// knows it by.
+const LEARNS: &str = "learns";
 
 /// Before what the user said, when it cut the agent in the middle of what it
 /// was doing.
@@ -262,6 +265,21 @@ fn needs(need: Need, program: &str, language: Language) -> Ask {
 
 fn needing(what: &str, words: &str, why: &str) -> Ask {
     ask(json!({ QUESTION: format!("{words} {why}"), WHY: why, NEEDS: what }))
+}
+
+/// The question before the user's voice is learnt.
+pub fn asked_to_learn(language: Language) -> (Question, Ask) {
+    let words = language.pick("Can I learn your voice?", "Je peux apprendre votre voix ?");
+    let why = language.pick(
+        "Then I leave alone what others say. I keep a print of it on this computer, never the sound.",
+        "Je laisse alors de côté ce que disent les autres. Je garde une empreinte de votre voix sur cet ordinateur, jamais le son.",
+    );
+    (asks_as(json!(LEARNS)), ask(json!({ QUESTION: format!("{words} {why}"), WHY: why, LEARNS: true })))
+}
+
+/// Whether `question` is that one.
+pub fn is_to_learn(question: &Question) -> bool {
+    question.id == LEARNS
 }
 
 /// The question before the microphone is opened for the first time.

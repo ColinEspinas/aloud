@@ -64,6 +64,8 @@ pub(super) enum Back {
     /// The conversation there was, if it is kept, and whether the user asked
     /// for this one in words: they are the first said in it.
     Goes(Option<String>, bool),
+    /// What was known of their voice, if it was.
+    Voice(Option<Box<crate::voice::Voice>>),
 }
 
 pub(super) struct Own {
@@ -667,7 +669,7 @@ impl Running {
     }
 
     /// The window has these settings follow.
-    fn tells_settings(&mut self, values: Map<String, Value>) {
+    pub(super) fn tells_settings(&mut self, values: Map<String, Value>) {
         let number = self.next.set.last().map_or(0, |(number, _)| *number) + 1;
         self.next.set.push((number, values));
         let old = self.next.set.len().saturating_sub(CHANGES);
@@ -739,6 +741,7 @@ impl Running {
                 self.own.since.push(UNDONE);
             }
             Back::Remembers(lines) => self.corrects(&lines),
+            Back::Voice(before) => self.voice_was(before.map(|voice| *voice)),
             Back::Replaced(replaced) => {
                 if let Some(doer) = &self.doer {
                     doer.put_back(replaced);

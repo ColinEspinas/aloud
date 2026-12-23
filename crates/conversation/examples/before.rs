@@ -55,6 +55,7 @@ fn main() {
         agents: home.join("agents"),
         resumes: std::env::var("RESUMES").ok(),
         home,
+        ..Places::default()
     };
     let (changed, changes) = std::sync::mpsc::channel();
     let engine = Engine::start(settings, String::new(), places, false, None, move || {

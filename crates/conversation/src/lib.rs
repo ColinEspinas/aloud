@@ -25,6 +25,7 @@ pub mod settings;
 mod subtitles;
 pub mod talk;
 pub mod under_way;
+pub mod voice;
 pub mod writing;
 
 pub use engine::{Command, Engine};

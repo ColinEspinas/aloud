@@ -250,6 +250,8 @@ pub struct Talk {
     pub undoes: bool,
     /// Notes are being taken.
     pub noting: bool,
+    /// Something was just heard and left alone, as not from the user.
+    pub refused: bool,
 }
 
 impl Default for Talk {
@@ -300,6 +302,7 @@ impl Default for Talk {
             behind: 0,
             undoes: false,
             noting: false,
+            refused: false,
         }
     }
 }
@@ -492,6 +495,8 @@ impl Talk {
                 ));
                 Vec::new()
             }
+            // Nobody spoke to it: that is for who runs it.
+            Heard::Another { .. } | Heard::Voice(_) => Vec::new(),
             Heard::Started => {
                 self.line(By::User, "", true);
                 self.hearing = true;
@@ -556,6 +561,20 @@ impl Talk {
     /// is an answer.
     fn goes_along(&self) -> bool {
         self.listens() || self.speaking && self.sounded && self.last_question().is_none()
+    }
+
+    /// Whether `asked` is for the application: who it was is an answer when
+    /// the agent asks them, and otherwise is about what was just heard.
+    fn is_for_itself(&self, asked: &itself::Asked) -> bool {
+        use itself::{Asked, Voice};
+        match asked {
+            Asked::Voice(Voice::WasMe) => self.refused,
+            Asked::Voice(Voice::WasNotMe) => {
+                let said = self.lines.iter().any(|line| line.by == By::User);
+                said && self.question.is_none() && self.last_question().is_none()
+            }
+            _ => true,
+        }
     }
 
     /// What the voice was given and hasn't said, from the piece it is in.
@@ -646,7 +665,7 @@ impl Talk {
             acts.extend(self.writes(writes));
             return acts;
         }
-        if let Some(asked) = itself::asked(&text) {
+        if let Some(asked) = itself::asked(&text).filter(|asked| self.is_for_itself(asked)) {
             self.line(By::User, text, false);
             return vec![Act::Itself(asked)];
         }
@@ -702,7 +721,9 @@ impl Talk {
         // turn, and can be asked for again.
         let beside = self.question().and_then(acting::is_beside);
         // Who writes needs no microphone to be.
-        let waits = |question: &Question| acting::is_for_notes(question) || acting::is_to_hear(question);
+        let waits = |question: &Question| {
+            acting::is_for_notes(question) || acting::is_to_hear(question) || acting::is_to_learn(question)
+        };
         if beside.is_some() || self.question().is_some_and(waits) {
             self.close_question();
         }
@@ -1075,6 +1096,11 @@ impl Talk {
         self.question.take().map(|(question, _)| question)
     }
 
+    /// What the user is asked can't wait for them any more.
+    pub fn puts_off(&mut self) {
+        self.close_question();
+    }
+
     /// Whether the user is being asked something.
     pub fn asks(&self) -> bool {
         self.question.is_some()
@@ -1330,7 +1356,10 @@ impl Talk {
         self.acting = false;
         self.yielding = false;
         self.teaching = false;
-        let of_the_agent = |question| acting::is_beside(question).is_none() && !acting::is_for_notes(question);
+        let of_the_agent = |question| {
+            let others = acting::is_for_notes(question) || acting::is_to_learn(question);
+            acting::is_beside(question).is_none() && !others
+        };
         if self.question().is_some_and(of_the_agent) {
             self.close_question();
         }

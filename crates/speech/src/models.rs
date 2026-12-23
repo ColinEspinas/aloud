@@ -34,6 +34,8 @@ pub enum Model {
     French,
     /// Tells speech from other sounds.
     Activity,
+    /// Tells one voice from another, for the user's to be known.
+    Speaker,
     /// Speaks both languages as their own, on a graphics card.
     Natural,
     /// Turns what [`Model::Natural`] makes into sound.
@@ -43,11 +45,12 @@ pub enum Model {
 }
 
 impl Model {
-    pub const ALL: [Model; 7] = [
+    pub const ALL: [Model; 8] = [
         Model::Recogniser,
         Model::Voice,
         Model::French,
         Model::Activity,
+        Model::Speaker,
         Model::Natural,
         Model::NaturalCodec,
         Model::NaturalProgram,
@@ -69,6 +72,7 @@ impl Model {
             Model::Voice => "sherpa-onnx-supertonic-3-tts-int8-2026-05-11",
             Model::French => "pocket-french-int8",
             Model::Activity => "silero_vad.onnx",
+            Model::Speaker => "3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx",
             Model::Natural => "qwen-talker-1.7b-base-Q8_0.gguf",
             Model::NaturalCodec => "qwen-tokenizer-12hz-Q8_0.gguf",
             Model::NaturalProgram => "natural",
@@ -86,6 +90,8 @@ impl Model {
                 self.name()
             ),
             Model::Activity => format!("{RELEASES}/asr-models/{}", self.name()),
+            // The name is misspelt there.
+            Model::Speaker => format!("{RELEASES}/speaker-recongition-models/{}", self.name()),
             Model::Natural | Model::NaturalCodec => format!("{QWEN}/{}", self.name()),
             Model::NaturalProgram => PROGRAM.map(|(address, ..)| address).unwrap_or_default().into(),
         }
@@ -98,7 +104,7 @@ impl Model {
 
     /// Whether it comes in an archive.
     pub fn archived(self) -> bool {
-        !matches!(self, Model::Activity | Model::Natural | Model::NaturalCodec)
+        !matches!(self, Model::Activity | Model::Speaker | Model::Natural | Model::NaturalCodec)
     }
 
     /// The SHA-256 of what is downloaded: what its publisher gives, or what
@@ -109,6 +115,7 @@ impl Model {
             Model::Voice => "82fa96f91c4ef8abaae3a14a3f4153facf88bed821d1f7331cec2700f432c427",
             Model::French => "e8ade9d1043dfec6e5d0e85770171cf5363d2def53196e9c19dbb1624095f9ef",
             Model::Activity => "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6",
+            Model::Speaker => "53cab20ba8f2eb2f6e2d89ecc18e88ef3222169b61b4419cbc13666744a4574b",
             Model::Natural => "4b9a33a236908dd9435a42f7a396e38038329d053b704342a6413c08544c4fda",
             Model::NaturalCodec => "1883beeed99348fc35e23dd225e9082f93f6f8c109330a33d935baa8acdbfd94",
             Model::NaturalProgram => PROGRAM.map(|(_, sha256, _)| sha256).unwrap_or_default(),
@@ -122,6 +129,7 @@ impl Model {
             Model::Voice => 128_774_318,
             Model::French => 85_977_560,
             Model::Activity => 643_854,
+            Model::Speaker => 28_281_165,
             Model::Natural => 2_079_448_256,
             Model::NaturalCodec => 291_150_624,
             Model::NaturalProgram => PROGRAM.map(|(.., size)| size).unwrap_or_default(),
@@ -157,7 +165,7 @@ impl Model {
                 "voices/estelle.wav",
                 "voices/fabien.wav",
             ],
-            Model::Activity | Model::Natural | Model::NaturalCodec => &[],
+            Model::Activity | Model::Speaker | Model::Natural | Model::NaturalCodec => &[],
             Model::NaturalProgram => &[SERVER],
         }
     }
