@@ -1,26 +1,103 @@
-# Aloud
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/hero-dark.webp">
+    <img alt="Aloud. Talk with an agent that sees your screen and acts on it." src="assets/readme/hero-light.webp" width="100%">
+  </picture>
+</h1>
 
-Talk with an agent that sees your screen and acts on it. A small pill stays
-over your other windows: it listens, presses, types and draws for you, and
-answers out loud. *Aloud is a working name, and this is an early version.*
+<p align="center">
+  <a href="https://github.com/ColinEspinas/aloud/actions/workflows/build.yml"><img alt="Build" src="https://github.com/ColinEspinas/aloud/actions/workflows/build.yml/badge.svg?branch=main"></a>
+  <a href="#license"><img alt="License: GPL-3.0 or later" src="https://img.shields.io/badge/license-GPL--3.0-ff4f79"></a>
+</p>
 
-- **Any agent.** It speaks the [Agent Client Protocol](https://agentclientprotocol.com):
-  made with Claude first, with Codex, Gemini CLI and OpenCode in the same
-  settings, not much tried yet. Each uses the account you sign in to it with.
-- **On your screen.** It works in your own windows, and circles, points at or
-  writes what it wants to show you. Where a program says little of what is in
-  it, the words are read in the picture, on your computer. Your hands come first: it waits while you
-  use the mouse or the keyboard, and Escape pressed twice stops it. Speaking
-  while it works doesn't stop it, unless what you say does.
-- **It asks when it matters.** It does what you ask, and asks before it pays,
-  deletes for good, or sends something you didn't ask it to send.
-- **Your voice for it.** Voices that run on your computer, in English and
-  French, more natural ones if it has a graphics card with 6 GB of memory
-  (Windows), or any voice of your ElevenLabs account. Or none: it can answer in
-  large words on the screen, and in notes beside what it speaks of.
-- **Your voice stays here.** Speech is understood on your computer. Your words
-  go to your agent, with pictures of your screen while it works on it, and the
-  answers go to ElevenLabs only if you choose it.
+<p align="center">
+  <a href="#what-it-does">What it does</a> ·
+  <a href="#build-and-run-it">Build and run it</a> ·
+  <a href="#on-a-mac">On a Mac</a> ·
+  <a href="#how-it-is-made">How it is made</a>
+</p>
+
+A small pill stays over your other windows. It listens, presses, types and draws
+for you, and answers out loud. *Aloud is a working name, and this is an early
+version.*
+
+<sub>In these pictures, the pill, the orb, the pointer and the drawings are Aloud's
+own. The desktop around them is made up, and the waits are shortened.</sub>
+
+## What it does
+
+### It shows you
+
+Ask where something is. It circles it, points at it, or writes beside it, right
+on your screen. Where a program says little of what is in it, the words are read
+in the picture, on your computer.
+
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="assets/readme/see-light.webp">
+  <img alt="Asked “Where do I turn on dark mode?”, Aloud circles the setting. Asked to turn it on, it presses it, and the desktop turns dark." src="assets/readme/shows.webp" width="100%">
+</picture>
+
+### It does it for you
+
+It presses, types and scrolls in your own windows. Your hands come first: it
+waits while you use the mouse or the keyboard, and Escape pressed twice stops
+it. Speaking while it works doesn't stop it, unless what you say does.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/readme/act-dark.webp">
+  <img alt="Aloud's pointer, labelled “Writing to Lina”, types a message in a chat window." src="assets/readme/act-light.webp" width="100%">
+</picture>
+
+### It asks when it matters
+
+It does what you ask, and asks before it pays, deletes for good, or sends
+something you didn't ask it to send. Answer aloud, or press.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/readme/ask-dark.webp">
+  <img alt="Six drafts are selected in a mail window. Aloud asks: “Delete these six drafts for good?”" src="assets/readme/ask-light.webp" width="100%">
+</picture>
+
+### It can answer in writing
+
+In large words on the screen, and in notes beside what it speaks of.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/readme/write-dark.webp">
+  <img alt="Beside a calendar, Aloud writes “Three things tomorrow, then your afternoon is free from 1:30”, with notes next to two of the events." src="assets/readme/write-light.webp" width="100%">
+</picture>
+
+### It has the voice you choose
+
+Voices that run on your computer, in English and French, more natural ones if it
+has a graphics card with 6 GB of memory (Windows), or any voice of your
+ElevenLabs account.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/readme/voices-dark.webp">
+  <img alt="The list of voices in Aloud's settings, each with a button to hear it." src="assets/readme/voices-light.webp" width="100%">
+</picture>
+
+### And the face you choose
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/readme/orbs-dark.webp">
+  <img alt="The four orbs: Drop, Veil, Mochi and Nebula." src="assets/readme/orbs-light.webp" width="100%">
+</picture>
+
+### Any agent
+
+It speaks the [Agent Client Protocol](https://agentclientprotocol.com): made with
+Claude first, with Codex, Gemini CLI and OpenCode in the same settings, not much
+tried yet. Each uses the account you sign in to it with.
+
+### Your voice stays here
+
+Speech is understood on your computer. Your words go to your agent, with pictures
+of your screen while it works on it, and the answers go to ElevenLabs only if you
+choose it.
+
+## Where it works
 
 | System | State |
 | --- | --- |
