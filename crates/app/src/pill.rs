@@ -37,7 +37,7 @@ use self::{
     show::{Card, End, Mark, Past, Seen, Show},
 };
 use crate::{
-    awake::Frames,
+    awake::{Coming, Frames, over_the_others},
     ball::{Calls, Spot},
     home::Home,
     legible,
@@ -49,10 +49,10 @@ use crate::{
     words,
 };
 use agents::Answer;
-use conversation::{Command, Settings, Status, library::Of, settings::Place, under_way::{Peek, What}};
+use conversation::{Command, Settings, Status, library::Of, settings::Place, talk::By, under_way::{Peek, What}};
 use fndn::{
     ActiveTheme as _, Button, ButtonSize, ButtonVariant, Elevated as _, Icon, IconName, Kbd,
-    TextArea, TextAreaEvent, Theme, elevation, focus, tokens,
+    TextArea, TextAreaEvent, Theme, elevation, focus, motion::mix, tokens,
 };
 use futures::{
     FutureExt as _, StreamExt as _,
@@ -65,7 +65,7 @@ use gpui::{
     KeyDownEvent, MouseButton, MouseDownEvent, MouseUpEvent, ParentElement as _, Pixels,
     PlatformInput, Render, RenderImage, RenderOnce, Role, ScrollHandle, Size, accesskit::Live,
     StatefulInteractiveElement as _, Styled as _, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, canvas, div, point,
+    WindowBounds, WindowOptions, canvas, div, point,
     fill, prelude::FluentBuilder as _, px, size,
 };
 use screen::{
@@ -155,17 +155,9 @@ pub fn open(home: Entity<Home>, cx: &mut App) {
     );
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(place, whole))),
-        titlebar: None,
-        kind: WindowKind::PopUp,
-        focus: false,
         // Shown once it is without a frame.
         show: !cfg!(any(windows, target_os = "macos")),
-        is_resizable: false,
-        is_minimizable: false,
-        window_background: WindowBackgroundAppearance::Transparent,
-        // It is never the active window, and moves as smoothly as one.
-        inactive_frame_interval: None,
-        ..Default::default()
+        ..over_the_others()
     };
     let opening = cx.open_window(options, |window, cx| {
         window.set_window_title(words::NAME);
@@ -184,7 +176,7 @@ pub fn open(home: Entity<Home>, cx: &mut App) {
             Ok(opened) => opened,
             Err(error) => {
                 log::error!("the pill could not be opened: {error:#}");
-                cx.update(|cx| cx.quit());
+                cx.update(|cx| native::ends("its window couldn't be opened", cx));
                 return;
             }
         };
@@ -309,6 +301,8 @@ struct Face {
     /// from one side to the other unseen.
     above: bool,
     beside: Value,
+    /// How much the bar is under the pointer, while a press there opens it.
+    pointed: Value,
     /// What it shows, as last drawn: the rest lets the pointer through. The
     /// bar is the first.
     shapes: Vec<Bounds<Pixels>>,
@@ -348,6 +342,8 @@ impl Goes {
 
 pub struct Pill {
     rate: Frames,
+    /// How its words come.
+    coming: Coming,
     home: Entity<Home>,
     composer: Entity<TextArea>,
     /// Of the command asked for, and of an answer.
@@ -368,6 +364,10 @@ pub struct Pill {
     /// is under way.
     writing: bool,
     opened: Option<u64>,
+    /// How much the user said, and whether something is asked of them, as last
+    /// seen.
+    spoken: usize,
+    asks: bool,
     /// What sees them press the ball in it, which closes it.
     on_ball: bool,
     /// What work behind sees of its window, as it is drawn.
@@ -475,6 +475,7 @@ impl Pill {
         let place = home.read(cx).settings.place;
         Self {
             rate: Frames::of("pill"),
+            coming: Coming::of("pill"),
             home,
             composer,
             reading: ScrollHandle::new(),
@@ -489,6 +490,7 @@ impl Pill {
                 notes: Vec::new(),
                 above: place::part(place).1 == 1.,
                 beside: Value::new(1.),
+                pointed: Value::new(0.),
                 shapes: Vec::new(),
             })),
             past: Past::default(),
@@ -500,6 +502,8 @@ impl Pill {
             left: None,
             writing: false,
             opened: None,
+            spoken: 0,
+            asks: false,
             on_ball: false,
             peeked: None,
             keyboard: None,
@@ -657,8 +661,23 @@ impl Pill {
         if self.opened.is_some_and(|id| !is_there(id)) {
             self.opens(None, cx);
         }
+        self.gives_room(cx);
         self.sees(self.now(), cx);
         cx.notify();
+    }
+
+    /// The card closes once the user said something with it open, or something
+    /// is asked of them: neither the answer nor the question would be seen
+    /// behind it. What they write in it keeps it.
+    fn gives_room(&mut self, cx: &mut Context<Self>) {
+        let view = &self.home.read(cx).shown.view;
+        let spoken = view.lines.iter().filter(|line| line.by == By::User).count();
+        let asks = view.asked.is_some();
+        let comes = spoken > self.spoken || asks && !self.asks;
+        (self.spoken, self.asks) = (spoken, asks);
+        if comes && self.writing && self.composer.read(cx).text().trim().is_empty() {
+            self.write(false, cx);
+        }
     }
 
     /// Works out what there is to show, and where the ball is wanted.
@@ -725,6 +744,7 @@ impl Pill {
         self.looks = self.looks.wrapping_add(1);
         let now = self.now();
         self.home.update(cx, |home, cx| home.leaves(now, cx));
+        self.coming.tells(now, cx);
         if self.looks.is_multiple_of(SCREENS) {
             // The user may change it at any time.
             Theme::set_reduced_motion(native::reduces_motion(), cx);
@@ -1424,6 +1444,24 @@ impl Pill {
                 .tooltip(language.pick("Stop", "Arrêter"), None::<String>)
                 .on_click(on_one(one, |pill, one, cx| pill.home.read(cx).tell(Command::End(one))))
                 .into_any_element(),
+            End::Microphone => {
+                let muted = home.shown.muted;
+                let icon = if muted { IconName::MicrophoneSlash } else { IconName::Microphone };
+                legible::quiet(Self::button("microphone", icon), theme)
+                    .open(muted)
+                    .tooltip(
+                        if muted {
+                            language.pick("Turn the microphone on", "Activer le micro")
+                        } else {
+                            language.pick("Turn the microphone off", "Couper le micro")
+                        },
+                        home.one_key(),
+                    )
+                    .on_click(on(|pill, cx| {
+                        pill.home.update(cx, |home, _| home.toggle_microphone());
+                    }))
+                    .into_any_element()
+            }
             End::Retry => apart(
 labelled("retry", language.pick("Try again", "Réessayer"), ButtonVariant::Secondary)
                 .icon(IconName::ArrowClockwise)
@@ -1704,6 +1742,7 @@ impl Render for Pill {
             self.rate.drawn(Instant::now());
             ball.begins(crate::ball::Window::Bar, self.now())
         };
+        let (coming, began) = (self.coming.clone(), Instant::now());
         self.sees(now, cx);
         if self.keyed && !self.keys.contains_focused(window, cx) {
             // What had them is gone.
@@ -1822,6 +1861,12 @@ impl Render for Pill {
         let write = language.pick("Write, or see what is under way", "Écrire, ou voir ce qui est en cours");
         let red = Hsla::from(colors.red);
         let read = show.read(self.home.read(cx).shown.view.status, language);
+        let pointed = {
+            let mut face = self.face.borrow_mut();
+            let to = if writes_here && self.over && !carried { 1. } else { 0. };
+            if still { face.pointed.set(to) } else { face.pointed.go(to, How::SHOW, now) }
+            face.pointed.value(now)
+        };
         let (face, painted) = (self.face.clone(), self.face.clone());
         let painted_ball = ball.clone();
 
@@ -1899,7 +1944,8 @@ impl Render for Pill {
                     })
                     .size_full()
                     .rounded(radius)
-                    .bg(colors.surface)
+                    .bg(mix(colors.surface, colors.hover, pointed))
+                    .when(writes_here, |bar| bar.cursor_pointer())
                     .opacity(shape.opacity)
                     .map(|bar| {
                         if native.is_some() {
@@ -2115,6 +2161,7 @@ impl Render for Pill {
                 }
                 let moves = travels
                     || face.beside.moves()
+                    || face.pointed.moves()
                     || lively && ball.is_in_bar()
                     || ball.moves()
                     || face.bar.moves()
@@ -2128,6 +2175,9 @@ impl Render for Pill {
                         .notes
                         .iter()
                         .any(|note| note.gone || note.shown.moves() || note.under.moves());
+                if face.words.goes() {
+                    coming.drew(began, cx);
+                }
                 if moves {
                     window.request_animation_frame();
                 }

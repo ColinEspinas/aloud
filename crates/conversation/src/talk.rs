@@ -19,6 +19,7 @@
 use crate::{
     acting,
     approval::{self, Verdict},
+    consent::{self, Weight},
     french,
     itself,
     library::{self, Who},
@@ -188,8 +189,9 @@ pub struct Talk {
     /// The rest of what is written is there for the asking.
     offers: bool,
     /// What the voice was saying when the user started to speak: what is
-    /// left of it in the microphone may be taken for the user's words.
-    overlapped: String,
+    /// left of it in the microphone may be taken for the user's words. Then the
+    /// same with the sentences around: where it is isn't known to the word.
+    overlapped: (String, String),
     /// The turn made a sound.
     sounded: bool,
     ended: bool,
@@ -227,10 +229,12 @@ pub struct Talk {
     /// It is the user who does something: what they are shown.
     teaching: bool,
     question: Option<(Question, Ask)>,
-    /// When the question came, and whether the user spoke once they could
-    /// know of it.
+    /// When the question came.
     question_at: Option<Instant>,
-    knowing: bool,
+    /// When what the user says, or said last, began.
+    began: Option<Instant>,
+    /// Their yes to nothing that was asked yet.
+    agreed: Option<Agreed>,
     asked_at: Option<Instant>,
     /// What the user's last request completes.
     follows: Follows,
@@ -261,7 +265,7 @@ impl Default for Talk {
             left: Default::default(),
             writing: Writing::default(),
             offers: false,
-            overlapped: String::new(),
+            overlapped: Default::default(),
             sounded: false,
             ended: false,
             ready: false,
@@ -284,7 +288,8 @@ impl Default for Talk {
             teaching: false,
             question: None,
             question_at: None,
-            knowing: false,
+            began: None,
+            agreed: None,
             asked_at: None,
             follows: Follows::default(),
             timing: Timing::default(),
@@ -303,9 +308,21 @@ impl Default for Talk {
 const MOST_LINES: usize = 200;
 /// The most characters of its own answer the agent is told again.
 const MOST_TOLD: usize = 600;
-/// The least time a user takes to know they are asked something: what they
-/// say sooner answers something else.
-const NOTICED: Duration = Duration::from_millis(600);
+/// The least time a user takes to know they are asked something. A yes that
+/// began sooner is one all the same, but to what can't be undone.
+const NOTICED: Duration = Duration::from_millis(300);
+/// How long before a question a yes to what the agent said it would do is one
+/// to that question too.
+const EARLY: Duration = Duration::from_secs(2);
+
+/// A yes that came before the question.
+#[derive(Clone, Copy, Debug)]
+struct Agreed {
+    at: Instant,
+    /// The agent had asked it in its own words. Otherwise it only said what it
+    /// would do.
+    asked: bool,
+}
 /// The longest a compaction is believed to last. It takes a minute or two:
 /// one that isn't over by then is one whose end was never told.
 const LONGEST_COMPACTION: Duration = Duration::from_secs(300);
@@ -480,11 +497,18 @@ impl Talk {
                 self.hearing = true;
                 self.unsaid = None;
                 self.left = Default::default();
-                self.knowing = self.noticed(now);
+                self.began = Some(now);
+                // Only what it is saying now can be heard again: an "OK" it
+                // said three sentences ago isn't in the user's.
                 self.overlapped = if self.speaking && self.sounded {
-                    approval::plain(&self.said.join(" "))
+                    let last = self.said.len().saturating_sub(1);
+                    let at = self.reached.min(last);
+                    let pieces = |from: usize, to: usize| {
+                        approval::plain(&self.said.get(from..=to).unwrap_or_default().join(" "))
+                    };
+                    (pieces(at, at), pieces(at.saturating_sub(1), (at + 1).min(last)))
                 } else {
-                    String::new()
+                    Default::default()
                 };
                 // It may be a cough: the voice goes on after it.
                 vec![Act::Pause, Act::Warm]
@@ -512,8 +536,7 @@ impl Talk {
                 self.hearing = false;
                 self.lines.retain(|line| !(line.by == By::User && line.going));
                 let mut acts = if worded(&text) {
-                    let knowing = self.knowing;
-                    self.take(text, knowing, now)
+                    self.take(text, now)
                 } else {
                     // What waited for them to be done, and what was cut for
                     // nothing.
@@ -561,10 +584,38 @@ impl Talk {
         acts
     }
 
-    /// Whether the user can know that they are asked something.
-    fn noticed(&self, now: Instant) -> bool {
-        self.question_at
-            .is_some_and(|asked| now.saturating_duration_since(asked) >= NOTICED)
+    /// Whether `text` may be what the voice was saying; with `around`, or was
+    /// about to say or had just said.
+    fn is_echo(&self, text: &str, around: bool) -> bool {
+        let said = if around { &self.overlapped.1 } else { &self.overlapped.0 };
+        format!(" {said} ").contains(&format!(" {} ", approval::plain(text)))
+    }
+
+    /// Whether a yes that began when the last one did is one to `question`: to
+    /// what can't be undone, only once the user could know they were asked.
+    fn may_allow(&self, question: &Question, ask: &Ask) -> bool {
+        consent::weighs(question, ask) != Weight::Grave
+            || self.question_at.zip(self.began).is_some_and(|(asked, began)| {
+                began.saturating_duration_since(asked) >= NOTICED
+            })
+    }
+
+    /// Whether the user said yes to this before it was asked: to the agent's
+    /// own words for it, or just now to what it said it would do. It is one
+    /// yes, for one thing.
+    pub fn agreed_before(&mut self, question: &Question, ask: &Ask, now: Instant) -> bool {
+        let Some(agreed) = self.agreed.filter(|_| self.approves_aloud && !self.hearing) else {
+            return false;
+        };
+        let agrees = match consent::weighs(question, ask) {
+            Weight::Light => agreed.asked || now.saturating_duration_since(agreed.at) <= EARLY,
+            Weight::Matters => agreed.asked,
+            Weight::Grave => false,
+        };
+        if agrees {
+            self.agreed = None;
+        }
+        agrees
     }
 
     fn user_line(&mut self) -> Option<&mut Line> {
@@ -576,14 +627,14 @@ impl Talk {
 
     /// Takes in a message the user typed.
     pub fn told(&mut self, text: String, now: Instant) -> Vec<Act> {
-        self.overlapped.clear();
-        let knowing = self.noticed(now);
-        self.take(text, knowing, now)
+        self.overlapped = Default::default();
+        self.began = Some(now);
+        self.take(text, now)
     }
 
-    /// Takes in a message of the user's, who was `knowing` of the question
-    /// when they began it.
-    fn take(&mut self, text: String, knowing: bool, now: Instant) -> Vec<Act> {
+    /// Takes in a message of the user's.
+    fn take(&mut self, text: String, now: Instant) -> Vec<Act> {
+        let agreed = self.agreed.take();
         // These are for the application itself.
         if self.undoes && self.question.is_none() && approval::undoes(&text, self.listens()) {
             return vec![Act::Undo];
@@ -612,15 +663,17 @@ impl Talk {
         let another = self.question.as_ref().is_some_and(|(_, ask)| {
             approval::is_of_another(&text, &format!("{} {}", asking(ask, self.language), ask.name))
         });
-        let verdict = approval::verdict(&text).filter(|_| !approval::stops(&text) && !another);
-        if let (Some((_, ask)), Some(verdict), true) =
+        let verdict = match &self.question {
+            Some((_, ask)) => approval::answers(&text, &asking(ask, self.language)),
+            None => approval::verdict(&text),
+        };
+        let verdict = verdict.filter(|_| !approval::stops(&text) && !another);
+        if let (Some((asked, ask)), Some(verdict), true) =
             (&self.question, verdict, self.approves_aloud)
         {
             // What the voice itself was saying allows nothing.
-            let echo = verdict == Verdict::Allow
-                && format!(" {} ", self.overlapped)
-                    .contains(&format!(" {} ", approval::plain(&text)));
-            if knowing && !echo {
+            let echo = self.is_echo(&text, consent::weighs(asked, ask) == Weight::Grave);
+            if verdict == Verdict::Deny || !echo && self.may_allow(asked, ask) {
                 return self.answer(match verdict {
                     Verdict::Allow => Answer::Allow,
                     Verdict::Deny => Answer::Deny,
@@ -634,6 +687,15 @@ impl Talk {
                 acts.extend(self.said_all());
             }
             return acts;
+        }
+        // What it is a yes to may be asked next.
+        if verdict == Some(Verdict::Allow) && self.question.is_none() {
+            let echo = self.is_echo(&text, true);
+            let before = self.lines.iter().rev().skip(1);
+            let said = before.take_while(|line| line.by != By::User).any(|line| line.by == By::Agent);
+            self.agreed = (!echo && (question.is_some() || said && self.listens()))
+                .then_some(Agreed { at: now, asked: question.is_some() })
+                .or(agreed.filter(|_| approval::goes_along(&text)));
         }
         // Whoever asks beside the conversation asks again, once what they say
         // instead is answered; the one before notes are taken waits for no
@@ -1008,7 +1070,6 @@ impl Talk {
 
     fn close_question(&mut self) -> Option<Question> {
         self.question_at = None;
-        self.knowing = false;
         self.question.take().map(|(question, _)| question)
     }
 
@@ -1020,6 +1081,13 @@ impl Talk {
     /// Whether what it said last ends with a question to the user.
     pub fn asked_last(&self) -> bool {
         self.last_question().is_some()
+    }
+
+    /// How an answer to what they are asked out loud is known, and whether it
+    /// can be taken at once.
+    pub fn awaits(&self) -> Option<(String, bool)> {
+        let (question, ask) = self.question.as_ref().filter(|_| self.approves_aloud)?;
+        Some((asking(ask, self.language), consent::weighs(question, ask) != Weight::Grave))
     }
 
     /// What they are asked.
@@ -1255,6 +1323,7 @@ impl Talk {
             return Vec::new();
         }
         self.working = false;
+        self.agreed = None;
         self.at_steps = false;
         self.acting = false;
         self.yielding = false;

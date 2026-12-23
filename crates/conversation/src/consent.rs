@@ -4,7 +4,8 @@
 //! the rest of the task, as far as it is no worse; what they asked for in
 //! their own words needs none.
 
-use agents::Ask;
+use crate::{acting, talk::QUESTION};
+use agents::{Ask, Question};
 use screen::{
     command::{self, Does, Kind, Shell},
     leave, risk,
@@ -38,6 +39,51 @@ pub fn does(ask: &Ask) -> Vec<Does> {
         "other" | "" => named(ask).unwrap_or_else(grave),
         _ => grave(),
     }
+}
+
+/// What a yes to it that was meant for something else would cost.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Weight {
+    /// The user's own files are changed, or a window is shown: it can be put
+    /// right.
+    Light,
+    /// Something goes out, runs, ends, or is installed.
+    Matters,
+    /// It is gone, costs, or changes what protects the user; or it isn't known
+    /// what it does.
+    Grave,
+}
+
+/// How much what is asked weighs.
+pub fn weighs(question: &Question, ask: &Ask) -> Weight {
+    let given = |name: &str| ask.input.get(name).and_then(Value::as_str);
+    // Asked by what goes on beside the conversation, a yes is easily one to
+    // the conversation.
+    if acting::is_sure(question) || acting::is_for_notes(question) || acting::is_beside(question).is_some() {
+        return Weight::Grave;
+    }
+    if given(acting::FRONT).is_some() {
+        return Weight::Light;
+    }
+    if let Some(words) = given(QUESTION) {
+        const GONE: [&str; 7] =
+            ["delet", "remov", "eras", "supprim", "effac", "password", "passe"];
+        let gone = risk::words(words).iter().any(|word| GONE.iter().any(|begins| word.starts_with(begins)));
+        return if gone || risk::always_asked(words) || ask.input.get(acting::WARNS).is_some() {
+            Weight::Grave
+        } else {
+            Weight::Matters
+        };
+    }
+    does(ask)
+        .iter()
+        .map(|does| match does.kind {
+            Kind::Deletes | Kind::DeletesFolder | Kind::Grave => Weight::Grave,
+            Kind::Changes | Kind::Builds => Weight::Light,
+            Kind::Sends | Kind::Runs | Kind::Stops | Kind::Installs => Weight::Matters,
+        })
+        .max()
+        .unwrap_or(Weight::Light)
 }
 
 /// The line `ask` would run, and for which shell.
@@ -250,6 +296,38 @@ fn asks_for(said: &str, does: &Does) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_asked_is_weighed() {
+        use screen::risk::Question as Of;
+        use speech::Language::{English, French};
+        let screen = |question: Of, language| {
+            let (question, ask) = acting::asked(question, language);
+            weighs(&question, &ask)
+        };
+        for language in [English, French] {
+            assert_eq!(screen(Of::Front("Mail".into()), language), Weight::Light);
+            assert_eq!(screen(Of::Send("Slack".into()), language), Weight::Matters);
+            assert_eq!(screen(Of::Press("Register".into(), "The form".into()), language), Weight::Matters);
+            for grave in [
+                Of::DeleteForGood,
+                Of::Password,
+                Of::Agree("OK".into(), "All will be lost.".into()),
+                Of::Beside("Total 49.99".into(), "shop".into()),
+                Of::Press("Pay now".into(), "shop".into()),
+                Of::Press("Supprimer".into(), String::new()),
+                Of::Said("Delete the three drafts?".into()),
+                Of::Command("rm -rf notes".into()),
+            ] {
+                assert_eq!(screen(grave.clone(), language), Weight::Grave, "{grave:?}");
+            }
+            // Beside the conversation, and what protects the user.
+            let (question, ask) = acting::asked_beside(3, "The form", Of::Send("Slack".into()), language);
+            assert_eq!(weighs(&question, &ask), Weight::Grave);
+            let (question, ask) = acting::sure("Never ask again?".into());
+            assert_eq!(weighs(&question, &ask), Weight::Grave);
+        }
+    }
     use serde_json::json;
 
     fn ask(name: &str, kind: &str, input: Value) -> Ask {

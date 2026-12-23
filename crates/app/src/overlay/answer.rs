@@ -22,6 +22,7 @@ use crate::{
     motion::{How, Value},
     native::{self, Key, Screen},
     pill,
+    saying::drawn as letter,
 };
 use ::screen::machine::Point as Pixel;
 use conversation::{Command, Status};
@@ -455,6 +456,12 @@ impl Answer {
     /// The nearest place that is on whole pixels.
     fn on_pixels(&self, at: f32) -> f32 {
         (at * self.screen.scale).round() / self.screen.scale
+    }
+
+    /// Whether words are on their way.
+    pub fn words_come(&self) -> bool {
+        let comes = |shown: &Shown| shown.there.moves() || shown.away.moves();
+        self.written.iter().any(|written| written.shown.iter().any(comes))
     }
 
     /// `V` is the sheet: what is pressed is told to it.
@@ -1119,6 +1126,13 @@ fn light(
     )
 }
 
+/// Where something is that rests at `place`, and is `away` from it for now, on
+/// a screen of that scale: it comes to rest on a whole pixel, without a last
+/// step.
+fn stands(place: f32, away: f32, scale: f32) -> f32 {
+    (place * scale).round() / scale + away
+}
+
 /// A word to paint: its letters, from there, in that color.
 struct Ink {
     layout: Arc<LineLayout>,
@@ -1132,19 +1146,26 @@ struct Ink {
 impl Ink {
     fn paint(&self, window: &mut Window) {
         let mut count = 0;
+        let scale = window.scale_factor();
+        let told = |painted: anyhow::Result<()>| {
+            if let Err(error) = painted {
+                log::debug!("answer: a letter isn't drawn: {error}");
+            }
+        };
         for run in &self.layout.runs {
             for glyph in run.glyphs.iter() {
                 let at = self.at + glyph.position + point(px(count as f32 * self.tight), px(0.));
                 count += 1;
                 let (font, id): (_, GlyphId) = (run.font_id, glyph.id);
-                let painted = if glyph.is_emoji {
-                    window.paint_emoji(at, font, id, self.layout.font_size)
-                } else {
-                    window.paint_glyph(at, font, id, self.layout.font_size, self.color)
-                };
-                if let Err(error) = painted {
-                    log::debug!("answer: a letter isn't drawn: {error}");
+                let large = self.layout.font_size;
+                if glyph.is_emoji {
+                    told(window.paint_emoji(at, font, id, large));
+                    continue;
                 }
+                letter(at, self.color.a, 0., scale, |at, alpha| {
+                    let color = Hsla { a: alpha, ..self.color };
+                    told(window.paint_glyph(at, font, id, large, color));
+                });
             }
         }
         if let Some(long) = self.under {
@@ -1199,7 +1220,10 @@ impl Written {
     ) -> AnyElement {
         let (palette, shadows, _) = colors(&self.seat, cx);
         let bare = self.seat.under.is_some();
+        // Where it is, and where it goes: what moves isn't on whole pixels.
+        let rests = self.seat.y - self.lift.target();
         let top = self.seat.y - self.lift.value(now);
+        let rising = top - rests;
         let left = self.seat.x;
         let (right, bottom) = self.extent(now);
         let scale = window.scale_factor();
@@ -1294,7 +1318,7 @@ impl Written {
                     continue;
                 };
                 let x = left + placed.x;
-                let y = snapped(top + placed.y) + away;
+                let y = stands(rests + placed.y, rising + away, scale);
                 if let Some(halo) = halo {
                     let lit = Lit::of(halo, point(px(snapped(x)), px(y)));
                     if there >= 1. {
@@ -1324,7 +1348,10 @@ impl Written {
                 let long = next.map_or(placed.width, |next| next.x - placed.x);
                 inks.push(Ink {
                     layout: layout.clone(),
-                    at: point(px(x), px(y + baseline(layout, hand.line))),
+                    at: point(
+                        px(x),
+                        px(stands(rests + placed.y + baseline(layout, hand.line), rising + away, scale)),
+                    ),
                     tight: tight(&placed.word, hand),
                     color: Hsla::from(mix(ink, tint, tint_left)).opacity(there),
                     under: placed.word.link.is_some().then_some(px(long)),
@@ -1527,5 +1554,35 @@ impl Written {
                     .on_click(move |_, _, _| close.borrow_mut().push(Pressed::Close)),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_word_goes_to_its_place_without_steps() {
+        let start = Instant::now();
+        for (scale, every) in [(2., 8.33), (2., 16.67), (1.25, 6.06)] {
+            // Its line is between two pixels.
+            let line = 100. + 0.4 / scale;
+            let mut away = Value::new(1.);
+            away.go(0., How::WORD_IN, start);
+            for frame in 1..90u16 {
+                let now = start + Duration::from_secs_f32(f32::from(frame) * every / 1000.);
+                let from = away.value(now) * RISE * LARGE.letters;
+                let (mut sum, mut row) = (0., 0.);
+                letter(point(px(0.), px(stands(line, from, scale))), 1., 0., scale, |at, alpha| {
+                    // GPUI puts it on a whole one.
+                    row += alpha * (f32::from(at.y) * scale).round();
+                    sum += alpha;
+                });
+                let should = (line * scale).round() + from * scale;
+                let off = (row / sum - should).abs();
+                // Half a pixel from it, it would go by steps.
+                assert!(off < 0.2, "at {scale}, frame {frame}: {off} px from its place");
+            }
+        }
     }
 }

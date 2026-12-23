@@ -945,7 +945,7 @@ impl Preferences {
             ),
             SettingRow::named(
                 words::NAME,
-                small("quit", l.pick("Quit", "Quitter")).on_click(|_, _, cx| cx.quit()),
+                small("quit", l.pick("Quit", "Quitter")).on_click(|_, _, cx| crate::native::ends("the settings", cx)),
             ),
         ];
         rows_of(Card::new(), rows)

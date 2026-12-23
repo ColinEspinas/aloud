@@ -11,7 +11,7 @@ use objc2_app_kit::{
     NSColor, NSEvent, NSPopUpMenuWindowLevel, NSScreen, NSView, NSWindow, NSWindowAnimationBehavior,
     NSWindowCollectionBehavior, NSWindowOrderingMode, NSWindowStyleMask, NSWorkspace,
 };
-use objc2_foundation::{NSPoint, NSRect, NSSize};
+use objc2_foundation::{NSPoint, NSRect, NSSize, NSUserDefaults, ns_string};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use screen::machine::{Area, Point};
 use std::cell::RefCell;
@@ -218,6 +218,15 @@ pub fn is_down(key: Key) -> bool {
     unsafe { CGEventSourceKeyState(HARDWARE, key) }
 }
 
+/// Has the letters of the application keep their weight as their color
+/// changes, before any is drawn. macOS makes them thicker by how light they
+/// are, in five steps: a word that goes from a tint to its color gets thinner
+/// under the eye. Without it they are as fndn has them everywhere else.
+pub fn keeps_letters_even() {
+    // Of the application's own, and nobody else's.
+    NSUserDefaults::standardUserDefaults().setInteger_forKey(0, ns_string!("AppleFontSmoothing"));
+}
+
 /// macOS starts no second copy: it tells the first one.
 pub fn lets_another_answer() {}
 
@@ -256,6 +265,30 @@ pub fn screens() -> Vec<Screen> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFPreferencesCurrentApplication: *const std::ffi::c_void;
+        fn CFPreferencesGetAppIntegerValue(
+            key: *const std::ffi::c_void,
+            of: *const std::ffi::c_void,
+            is: *mut u8,
+        ) -> isize;
+    }
+
+    #[test]
+    fn letters_have_one_weight_whatever_their_color() {
+        keeps_letters_even();
+        // As GPUI asks for it.
+        let key = ns_string!("AppleFontSmoothing");
+        let mut is = 0;
+        // SAFETY: a string of Foundation's is one of Core Foundation's.
+        let kept = unsafe {
+            let key = std::ptr::from_ref(key).cast();
+            CFPreferencesGetAppIntegerValue(key, kCFPreferencesCurrentApplication, &raw mut is)
+        };
+        assert_eq!((is, kept), (1, 0));
+    }
 
     #[test]
     fn the_notch_is_never_free() {

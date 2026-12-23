@@ -11,13 +11,14 @@ pub enum Verdict {
 }
 
 /// Each of these allows by itself.
-const ALLOW: [&str; 44] = [
+const ALLOW: [&str; 54] = [
     "yes", "yeah", "yep", "yup", "sure", "sure thing", "ok", "okay", "allow", "allow it", "approve",
     "approved", "go ahead", "go for it", "do it", "of course", "absolutely", "certainly", "you can",
     "you may", "i confirm", "perfect", "oui", "ouais", "d accord", "vas y", "allez y", "autorise",
     "accepte", "fais le", "faites le", "c est bon", "bien sûr", "bien entendu", "absolument",
     "tout à fait", "tu peux", "vous pouvez", "je confirme", "parfait", "ça marche", "ça me va",
-    "volontiers", "pas de problème",
+    "volontiers", "pas de problème", "that s all right", "it s all right", "that s ok", "that s okay", "it s ok",
+    "it s okay", "ça me convient", "cela me convient", "c est ok", "allez",
 ];
 
 /// These are said with one of them, and allow nothing alone.
@@ -102,6 +103,34 @@ pub fn verdict(said: &str) -> Option<Verdict> {
     }
 }
 
+/// The same, to what was `asked`: a yes may say again what it is to, and
+/// nothing else. "Yes, delete it", when asked to delete.
+pub fn answers(said: &str, asked: &str) -> Option<Verdict> {
+    /// What stands for a thing that was named.
+    const IT: [&str; 22] = [
+        "it", "this", "that", "them", "these", "those", "the", "a", "to", "you", "can", "for", "in", "le", "la",
+        "les", "l", "ça", "cela", "ceci", "tu", "vous",
+    ];
+    if let Some(verdict) = verdict(said) {
+        return Some(verdict);
+    }
+    let said = plain(said);
+    let asked = plain(asked);
+    let asked: Vec<&str> = asked.split(' ').collect();
+    // The same word, whatever its end: "supprime" and "supprimer".
+    let same = |one: &str, other: &str| {
+        let long = one.chars().zip(other.chars()).take_while(|(one, other)| one == other).count();
+        one == other || long >= 4 && one.chars().count().max(other.chars().count()) - long <= 3
+    };
+    const NOT: [&str; 9] = ["not", "don", "t", "no", "never", "pas", "ne", "non", "jamais"];
+    let again = |word: &str| !NOT.contains(&word) && (IT.contains(&word) || asked.iter().any(|one| same(one, word)));
+    let yes = ALLOW.iter().filter_map(|one| said.strip_prefix(one)).any(|rest| {
+        let rest = rest.strip_prefix(' ').unwrap_or_default();
+        !rest.is_empty() && rest.split(' ').all(again)
+    });
+    yes.then_some(Verdict::Allow)
+}
+
 /// Whether `said` names a step that isn't the one `asked`: a yes to something
 /// else.
 pub fn is_of_another(said: &str, asked: &str) -> bool {
@@ -177,6 +206,32 @@ mod tests {
         assert!(!is_of_another("Oui, envoie-le.", "Je peux l'envoyer, dans Slack ?"));
         assert!(!is_of_another("Yes, send it.", "Can I reply to Nora?"));
         assert!(!is_of_another("Oui, vas-y.", "Je peux supprimer ceci définitivement ?"));
+    }
+
+    #[test]
+    fn a_yes_may_say_again_what_it_is_to() {
+        for (said, asked) in [
+            ("Yes, delete it.", "Can I delete this for good?"),
+            ("Oui, supprime-le.", "Je peux supprimer ceci définitivement ?"),
+            ("Yes, you can send it in Slack.", "Can I send it, in Slack?"),
+            ("OK, envoie-le.", "Je peux l'envoyer, dans Slack ?"),
+            ("Yes, that's all right.", "I need your permission. Is that all right?"),
+            ("Oui, ça me convient.", "Cela vous convient ?"),
+        ] {
+            assert_eq!(answers(said, asked), Some(Verdict::Allow), "{said}");
+        }
+        for (said, asked) in [
+            ("Yes, send it to Marc.", "Can I send it, in Slack?"),
+            ("Yes, but not that.", "Can I delete that, but not this?"),
+            ("Yes, don't delete it.", "Can I delete this for good?"),
+            ("Oui, ne le supprime pas.", "Je peux supprimer ceci ?"),
+            ("Delete it.", "Can I delete this for good?"),
+            ("Yes, delete the other one.", "Can I delete this for good?"),
+            ("Can you delete it?", "Can I delete this for good?"),
+        ] {
+            assert_eq!(answers(said, asked), None, "{said}");
+        }
+        assert_eq!(answers("No.", "Can I delete this?"), Some(Verdict::Deny));
     }
 
     #[test]

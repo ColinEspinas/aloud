@@ -363,7 +363,7 @@ async fn presses(folder: &Path, cx: &mut AsyncApp) -> anyhow::Result<()> {
         any.update(cx, |_, window, cx| window.draw(cx).clear(cx))
     };
     for _ in 0..60 {
-        draws(true, None, cx)?;
+        draws(false, None, cx)?;
         cx.background_executor()
             .timer(Duration::from_millis(16))
             .await;
@@ -405,6 +405,34 @@ async fn presses(folder: &Path, cx: &mut AsyncApp) -> anyhow::Result<()> {
     };
     // The ball, alone, opens the one card, and closes it.
     let opens = |cx: &mut AsyncApp| bar.update(cx, |pill, _, cx| pill.state(cx).1);
+    let rests = async |over: bool, writing: Option<&'static str>, cx: &mut AsyncApp| -> anyhow::Result<()> {
+        for _ in 0..60 {
+            draws(over, writing, cx)?;
+            cx.background_executor().timer(Duration::from_millis(16)).await;
+        }
+        Ok(())
+    };
+    // Under the pointer the microphone is beside it, and is a button of its own.
+    rests(true, None, cx).await?;
+    let held = press(534., 42., cx)?;
+    anyhow::ensure!(!held && !opens(cx)?, "the microphone isn't where it is seen");
+    // The card gives room to what answers the user, but not while they write.
+    let says = |cx: &mut AsyncApp| {
+        home.update(cx, |home, cx| {
+            home.shown.view.lines.push(Line::new(By::User, "And tomorrow?"));
+            cx.notify();
+        });
+    };
+    rests(false, Some("Half a"), cx).await?;
+    says(cx);
+    anyhow::ensure!(opens(cx)?, "the card closes on what the user writes");
+    bar.update(cx, |pill, _, cx| pill.stands(Instant::now(), false, Some(""), None, screen, cx))?;
+    rests(false, Some(""), cx).await?;
+    anyhow::ensure!(opens(cx)?, "the card isn't open");
+    says(cx);
+    anyhow::ensure!(!opens(cx)?, "the answer is behind the card");
+    home.update(cx, |home, _| home.shown = Tells::is(Status::Listening));
+    rests(false, None, cx).await?;
     let held = press(520., 42., cx)?;
     anyhow::ensure!(held && opens(cx)?, "the ball doesn't open the card");
     for _ in 0..60 {

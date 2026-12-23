@@ -151,7 +151,7 @@ pub fn open(folder: PathBuf, language: Language, begins: Option<Begins>, cx: &mu
         if !running {
             // Nothing else is open: with it goes the application.
             window.on_window_should_close(cx, |_, cx| {
-                cx.quit();
+                native::ends("the window of the permissions was closed", cx);
                 true
             });
         }
@@ -162,7 +162,7 @@ pub fn open(folder: PathBuf, language: Language, begins: Option<Begins>, cx: &mu
         Err(error) => {
             log::error!("the window of the permissions couldn't be opened: {error:#}");
             if !running {
-                cx.update(|cx| cx.quit());
+                cx.update(|cx| native::ends("the window of the permissions couldn't be opened", cx));
             }
         }
     })

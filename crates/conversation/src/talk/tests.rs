@@ -302,11 +302,114 @@ fn a_yes_said_before_the_question_was_heard_allows_nothing() {
     assert!(allows(&told.talk.told("yes".into(), told.now)));
 }
 
+/// The agent asks to run `line`.
+fn runs(line: &str) -> Event {
+    let Event::Asked(question, _) = asks() else { unreachable!() };
+    let input = json!({ "command": line });
+    Event::Asked(question, Ask { tool: line.into(), input, kind: "execute".into(), name: "Bash".into() })
+}
+
+#[test]
+fn the_first_yes_counts_however_early_but_to_what_can_t_be_undone() {
+    for (line, early) in [("mkdir notes", true), ("git push", true), ("rm -rf notes", false)] {
+        for said_as in ["Yes.", "OK", "Oui,"] {
+            let mut told = Told::new();
+            told.answered("Do it all.", "I am on it.");
+            // They were saying it already when the question came.
+            told.heard(Heard::Started);
+            told.agent(runs(line));
+            told.now += Duration::from_millis(300);
+            assert_eq!(allows(&told.heard(said(said_as))), early, "{line}: {said_as}");
+            // Or said it at the very moment it came.
+            told.agent(runs(line));
+            told.heard(Heard::Started);
+            assert_eq!(allows(&told.heard(said(said_as))), early, "{line}: {said_as}");
+            // Once they could know of it, always.
+            told.agent(runs(line));
+            told.now += NOTICED;
+            told.heard(Heard::Started);
+            assert!(allows(&told.heard(said(said_as))), "{line}: {said_as}");
+        }
+    }
+    // A no is one whenever it is said.
+    let mut told = Told::new();
+    told.answered("Do it all.", "I am on it.");
+    told.heard(Heard::Started);
+    told.agent(runs("rm -rf notes"));
+    let acts = told.heard(said("No."));
+    assert!(acts.iter().any(|act| matches!(act, Act::Answer(_, Answer::Deny))));
+}
+
+#[test]
+fn a_yes_before_the_question_is_one_to_it_once() {
+    let agreed = |told: &mut Told, line: &str| {
+        let Event::Asked(question, ask) = runs(line) else { unreachable!() };
+        told.talk.agreed_before(&question, &ask, told.now)
+    };
+    // To what the agent said it would do: only to what can be put right, and
+    // not for long.
+    let mut told = Told::new();
+    told.answered("Do it all.", "I will make a folder for them.");
+    told.heard(Heard::Started);
+    told.heard(said("OK."));
+    assert!(!agreed(&mut told, "git push") && !agreed(&mut told, "rm -rf notes"));
+    assert!(agreed(&mut told, "mkdir notes") && !agreed(&mut told, "mkdir notes"));
+    told.heard(Heard::Started);
+    told.heard(said("OK."));
+    told.now += EARLY * 2;
+    assert!(!agreed(&mut told, "mkdir notes"));
+    // To what it asked in its own words, whatever it takes to begin.
+    let mut told = Told::new();
+    told.answered("Do it all.", "Shall I push it?");
+    told.agent(ended());
+    told.talk.quiet();
+    told.heard(Heard::Started);
+    told.heard(said("Yes."));
+    told.now += EARLY * 3;
+    assert!(!agreed(&mut told, "rm -rf notes"));
+    assert!(agreed(&mut told, "git push") && !agreed(&mut told, "git push"));
+    // They said something else since.
+    let mut told = Told::new();
+    told.answered("Do it all.", "I will make a folder for them.");
+    told.heard(Heard::Started);
+    told.heard(said("OK."));
+    told.heard(Heard::Started);
+    told.heard(said("Call it todo."));
+    assert!(!agreed(&mut told, "mkdir notes"));
+    // Nor is it one before the agent said anything, nor once it is done.
+    let mut told = Told::new();
+    told.heard(Heard::Started);
+    told.heard(said("Do it all."));
+    told.heard(Heard::Started);
+    told.heard(said("OK."));
+    assert!(!agreed(&mut told, "mkdir notes"));
+}
+
+#[test]
+fn an_ok_the_voice_said_before_isn_t_heard_in_the_user_s() {
+    let mut told = Told::new();
+    told.answered("Do it all.", "OK, I will do it. Let me see. ");
+    told.agent(runs("mkdir notes"));
+    // The voice is at the question, two sentences later.
+    told.talk.reaches(2);
+    told.now += NOTICED;
+    told.heard(Heard::Started);
+    assert!(allows(&told.heard(said("OK."))));
+    // What it is saying may be.
+    told.answered("Do it all.", "OK, I will do it. Let me see. ");
+    told.agent(runs("mkdir notes"));
+    told.talk.reaches(0);
+    told.now += NOTICED;
+    told.heard(Heard::Started);
+    assert!(!allows(&told.heard(said("OK."))));
+}
+
 #[test]
 fn what_the_voice_says_itself_allows_nothing() {
     let mut told = Told::new();
     told.answered("Note it all.", "Shall I do it? Yes, go ahead. ");
     told.agent(asks());
+    told.talk.reaches(0);
     told.now += NOTICED;
     told.heard(Heard::Started);
     assert!(!allows(&told.heard(said("Yes, go ahead."))));

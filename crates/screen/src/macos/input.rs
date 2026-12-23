@@ -7,7 +7,7 @@ use crate::{
     Borrowed, dragging,
     machine::{Button, Chord, Done, Key, Modifier, Point, Trouble},
 };
-use objc2_app_kit::{NSApplication, NSWindow};
+use objc2_app_kit::{NSApplication, NSNormalWindowLevel, NSWindow, NSWindowOrderingMode};
 use objc2_core_foundation::{CFData, CFRetained};
 use objc2_core_graphics::{
     CGEvent, CGEventField, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventTapLocation,
@@ -31,10 +31,13 @@ const PRESSED_RIGHT: Duration = Duration::from_millis(160);
 /// How long the application's own windows are given to let the pointer
 /// through.
 const LETS_THROUGH: Duration = Duration::from_millis(250);
+const STEPS_BEHIND: Duration = Duration::from_millis(900);
 /// The lines a notch of a wheel goes by.
 const NOTCH: i32 = 3;
-/// The characters written at once: macOS keeps no more of a key.
-const RUN: usize = 16;
+/// How long a letter is given before the next. Each is a key of its own:
+/// several at once can be, and those who only read the first, as many do of
+/// one that begins with a space, lose the others.
+const LETTER: Duration = Duration::from_millis(2);
 
 /// What the presses come from: they are marked, and don't mix with what the
 /// user holds down.
@@ -102,9 +105,18 @@ fn is_menu_bar(at: Point) -> bool {
         .any(|screen| screen.area.has(at) && at.y < screen.area.y + TALL)
 }
 
-/// Whether one of the application's own windows would take a press at `at`.
-/// `None` when nothing says so.
-fn in_the_way(at: Point) -> Option<bool> {
+/// What of the application's own would take a press at `at`.
+#[derive(Clone, Copy, PartialEq)]
+enum Ours {
+    /// What stays over the others: it lets the pointer through once that is
+    /// borrowed.
+    Over,
+    /// A window like those of any other, by its number.
+    Window(isize),
+}
+
+/// `None` when nothing says that one of its own is in the way.
+fn in_the_way(at: Point) -> Option<Ours> {
     on_main(move |main| {
         let tall = objc2_app_kit::NSScreen::screens(main).iter().next()?.frame().size.height;
         let there = NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(
@@ -113,9 +125,47 @@ fn in_the_way(at: Point) -> Option<bool> {
             0,
             main,
         );
-        Some(NSApplication::sharedApplication(main).windowWithWindowNumber(there).is_some())
+        let window = NSApplication::sharedApplication(main).windowWithWindowNumber(there)?;
+        Some(if window.level() == NSNormalWindowLevel { Ours::Window(there) } else { Ours::Over })
     })
     .flatten()
+}
+
+/// Puts the application's own window `ours` right behind what the agent saw at
+/// `at`: it never sees that one, and couldn't know why nothing is reached.
+fn steps_behind(ours: isize, at: Point) {
+    let there = frames::under(at).filter(|there| there.layer == 0).map(|there| there.id as isize);
+    log::info!("screen: the application's own window steps behind");
+    on_main(move |main| {
+        let window = NSApplication::sharedApplication(main).windowWithWindowNumber(ours)?;
+        match there {
+            Some(there) => window.orderWindow_relativeTo(NSWindowOrderingMode::Below, there),
+            // Nothing is behind what is on the desktop.
+            None => window.miniaturize(None),
+        }
+        Some(())
+    });
+}
+
+/// Waits for none of the application's own windows to be in the way at `at`.
+fn clears(at: Point) -> Done {
+    let mut until = Instant::now() + LETS_THROUGH;
+    let mut stepped = false;
+    while let Some(ours) = in_the_way(at) {
+        if let Ours::Window(ours) = ours
+            && !stepped
+        {
+            steps_behind(ours, at);
+            // It may have to go to the Dock.
+            (stepped, until) = (true, Instant::now() + STEPS_BEHIND);
+        } else if Instant::now() >= until {
+            return Err(Trouble(
+                "The application's own window is over it. The user has to move it.".into(),
+            ));
+        }
+        sleep(Duration::from_millis(8));
+    }
+    Ok(())
 }
 
 /// Borrows the pointer to do something at `at`: once none of the
@@ -124,15 +174,7 @@ fn in_the_way(at: Point) -> Option<bool> {
 fn borrowed(at: Point) -> Done<Borrowed> {
     allowed()?;
     let borrowed = Borrowed::new();
-    let until = Instant::now() + LETS_THROUGH;
-    while in_the_way(at) == Some(true) {
-        if Instant::now() >= until {
-            return Err(Trouble(
-                "The application's own window is over it. The user has to move it.".into(),
-            ));
-        }
-        sleep(Duration::from_millis(8));
-    }
+    clears(at)?;
     if let Some(there) = frames::under(at)
         && there.layer == 0
     {
@@ -204,6 +246,10 @@ pub fn hover(at: Point) -> Done {
 }
 
 pub fn drag(from: Point, to: Point, goes: &dyn Fn() -> bool) -> Done {
+    let _borrowed = Borrowed::new();
+    allowed()?;
+    // Before what is dragged is brought in front, that is over all then.
+    clears(to)?;
     let _borrowed = borrowed(from)?;
     let source = source()?;
     let before = pointer();
@@ -278,6 +324,7 @@ pub fn scroll(at: Point, right: i32, down: i32, goes: &dyn Fn() -> bool) -> Done
 
 const RETURN: u16 = 36;
 const TAB: u16 = 48;
+const SPACE: u16 = 49;
 const COMMAND: u16 = 55;
 
 /// Presses the key of this number, or lets go of it.
@@ -292,50 +339,61 @@ fn tap(source: &CGEventSource, key: u16, down: bool, held: CGEventFlags) -> Done
     give(event)
 }
 
+/// The key `letter` is written with, and whether with Shift: its own where the
+/// user's `keyboard` has it, for the programs that go by the keys. One that
+/// may be the accent of the next is only told as what it writes.
+fn typed(letter: char, keyboard: &[(String, u16, Vec<Modifier>)]) -> (u16, bool) {
+    if letter == ' ' {
+        return (SPACE, false);
+    }
+    if !letter.is_ascii_alphanumeric() {
+        return (0, false);
+    }
+    let mut units = [0; 4];
+    let letter = &*letter.encode_utf8(&mut units);
+    let with = |held: &[Modifier]| keyboard.iter().find(|(text, _, with)| text == letter && with == held);
+    match (with(&[]), with(&[Modifier::Shift])) {
+        (Some((_, key, _)), _) => (*key, false),
+        (_, Some((_, key, _))) => (*key, true),
+        _ => (0, false),
+    }
+}
+
 pub fn write(text: &str) -> Done {
     allowed()?;
     let source = source()?;
     let none = CGEventFlags::empty();
-    let mut run: Vec<u16> = Vec::new();
-    let flush = |run: &mut Vec<u16>| -> Done {
-        if run.is_empty() {
-            return Ok(());
+    let keyboard = keyboard();
+    for letter in text.replace("\r\n", "\n").chars() {
+        let lone = match letter {
+            '\n' | '\r' => Some(RETURN),
+            '\t' => Some(TAB),
+            _ => None,
+        };
+        if let Some(key) = lone {
+            tap(&source, key, true, none)?;
+            tap(&source, key, false, none)?;
+            sleep(Duration::from_millis(8));
+            continue;
         }
+        let (key, shift) = typed(letter, &keyboard);
+        let held = if shift { CGEventFlags::MaskShift } else { none };
+        let mut units = [0; 2];
+        let units = letter.encode_utf16(&mut units);
         for down in [true, false] {
-            let event = CGEvent::new_keyboard_event(Some(&source), 0, down);
+            let event = CGEvent::new_keyboard_event(Some(&source), key, down);
             if let Some(event) = &event {
-                CGEvent::set_flags(Some(event), none);
-                // SAFETY: the letters are read during the call.
+                CGEvent::set_flags(Some(event), held);
+                // SAFETY: the letter is read during the call.
                 unsafe {
-                    CGEvent::keyboard_set_unicode_string(Some(event), run.len() as _, run.as_ptr());
+                    CGEvent::keyboard_set_unicode_string(Some(event), units.len() as _, units.as_ptr());
                 }
             }
             give(event)?;
         }
-        run.clear();
-        sleep(Duration::from_millis(6));
-        Ok(())
-    };
-    for letter in text.replace("\r\n", "\n").chars() {
-        let key = match letter {
-            '\n' | '\r' => RETURN,
-            '\t' => TAB,
-            letter => {
-                let mut units = [0; 2];
-                let units = letter.encode_utf16(&mut units);
-                if run.len() + units.len() > RUN {
-                    flush(&mut run)?;
-                }
-                run.extend_from_slice(units);
-                continue;
-            }
-        };
-        flush(&mut run)?;
-        tap(&source, key, true, none)?;
-        tap(&source, key, false, none)?;
-        sleep(Duration::from_millis(8));
+        sleep(LETTER);
     }
-    flush(&mut run)
+    Ok(())
 }
 
 #[link(name = "Carbon", kind = "framework")]
@@ -462,7 +520,7 @@ pub fn key(chord: &Chord) -> Done {
         Key::Backspace => 51,
         Key::Delete => 117,
         Key::Insert => return Err(Trouble("A Mac has no Insert key.".into())),
-        Key::Space => 49,
+        Key::Space => SPACE,
         Key::Up => 126,
         Key::Down => 125,
         Key::Left => 123,
@@ -512,6 +570,24 @@ mod tests {
         assert_eq!(writing('1'), Some((18, Vec::new())));
         assert_eq!(LETTERS[(b'q' - b'a') as usize], 12);
         assert_eq!(LETTERS[(b'v' - b'a') as usize], 9);
+    }
+
+    #[test]
+    fn each_letter_is_written_with_its_own_key() {
+        // Of a French keyboard, where the digits are held for.
+        let keyboard = [
+            ("a", 12, vec![]),
+            ("A", 12, vec![Modifier::Shift]),
+            ("&", 18, vec![]),
+            ("1", 18, vec![Modifier::Shift]),
+            ("^", 33, vec![]),
+        ]
+        .map(|(text, key, held)| (text.to_string(), key, held));
+        let typed = |letter| typed(letter, &keyboard);
+        assert_eq!([typed('a'), typed('A'), typed('1')], [(12, false), (12, true), (18, true)]);
+        // One that is only a space, for those who read nothing after it.
+        assert_eq!(typed(' '), (SPACE, false));
+        assert_eq!([typed('^'), typed('é'), typed('z')], [(0, false); 3]);
     }
 
     #[test]

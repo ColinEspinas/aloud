@@ -422,6 +422,9 @@ const LOOKED_AT: Duration = Duration::from_secs(30);
 /// How long a look taken as someone began to speak does for the next time: a
 /// room that isn't quiet doesn't have the screen looked at all along.
 const BEGAN: Duration = Duration::from_secs(2);
+/// The silence after which a yes is over: "yes, but not that one" goes on
+/// sooner.
+const AT_ONCE: Duration = Duration::from_millis(250);
 
 /// The turns of the sentences tried are far above the conversation's: the
 /// two are never taken for one another.
@@ -498,6 +501,8 @@ struct Running {
     looks: usize,
     /// When it was last looked at as they began to speak.
     began: Option<Instant>,
+    /// What the hearing knows the user is asked.
+    awaits: Option<(String, bool)>,
     /// How the agent was told to answer.
     told_how: instructions::Told,
     /// The user's hands are watched, for the agent to give way to them.
@@ -572,6 +577,7 @@ impl Running {
             asked: None,
             looks: 0,
             began: None,
+            awaits: None,
             told_how: instructions::Told::default(),
             watching: false,
             consent: Consent::default(),
@@ -742,6 +748,12 @@ impl Running {
         if self.talk.asks() {
             self.waiting.push_back((question, ask));
             return Vec::new();
+        }
+        // They said so already, and are asked nothing.
+        if self.settings.asks != Asks::Always && self.talk.agreed_before(&question, &ask, now) {
+            log::info!("asked: the user said yes just before");
+            self.question = Some((question.clone(), ask));
+            return vec![Act::Answer(question, Answer::Allow)];
         }
         self.question = Some((question.clone(), ask.clone()));
         self.talk.agent(Event::Asked(question, ask), now)
@@ -1128,7 +1140,22 @@ impl Running {
 
     fn take(&mut self, input: Input) {
         self.takes(input);
+        self.tell_asked();
         self.rests(Instant::now());
+    }
+
+    /// Has a short answer heard as soon as it is over, while the user is asked
+    /// something.
+    fn tell_asked(&mut self) {
+        let awaits = self.talk.awaits();
+        if awaits == self.awaits {
+            return;
+        }
+        self.awaits.clone_from(&awaits);
+        self.hear(Listen::Asked(awaits.map(|(asked, at_once)| hearing::Asked {
+            answers: Arc::new(move |said| approval::answers(said, &asked).is_some()),
+            silence: if at_once { AT_ONCE } else { Duration::MAX },
+        })));
     }
 
     fn takes(&mut self, input: Input) {

@@ -20,7 +20,7 @@ use self::{
     note::{Around, Note},
 };
 use crate::{
-    awake::Frames,
+    awake::{Coming, Frames, over_the_others},
     ball::{self, LIGHT, Seat, Spot as Middle},
     home::Home,
     legible,
@@ -36,8 +36,8 @@ use futures::{FutureExt as _, StreamExt as _, channel::mpsc::unbounded};
 use gpui::{
     AnyElement, App, AppContext as _, AsyncApp, Bounds, ClipboardItem, Context, Entity, Hsla,
     InteractiveElement as _, IntoElement, ParentElement as _, Path, Pixels, Point, Render,
-    StatefulInteractiveElement as _, Styled as _, Window, WindowBackgroundAppearance, WindowBounds,
-    WindowHandle, WindowKind, WindowOptions, canvas, div, px, rgb, size,
+    StatefulInteractiveElement as _, Styled as _, Window, WindowBounds,
+    WindowHandle, WindowOptions, canvas, div, px, rgb, size,
 };
 use screen::{
     machine::Area,
@@ -276,17 +276,9 @@ async fn sheet(
             Point::default(),
             size(px(320.), px(240.)),
         ))),
-        titlebar: None,
-        kind: WindowKind::PopUp,
-        focus: false,
         show: false,
         is_movable: false,
-        is_resizable: false,
-        is_minimizable: false,
-        window_background: WindowBackgroundAppearance::Transparent,
-        // It is never the active window, and moves as smoothly as one.
-        inactive_frame_interval: None,
-        ..Default::default()
+        ..over_the_others()
     };
     let (home, hand) = (home.clone(), hand.clone());
     let window = cx
@@ -340,6 +332,8 @@ pub struct Overlay {
     /// When it was last drawn.
     drawn: Option<Instant>,
     frames: Frames,
+    /// How the words of an answer come.
+    coming: Coming,
     /// Until when it stays though nothing is on it any more: it is drawn once
     /// more, for its last picture not to be what it shows first the next time.
     ends: Option<Instant>,
@@ -361,6 +355,7 @@ impl Overlay {
             moved: false,
             drawn: None,
             frames: Frames::of("overlay"),
+            coming: Coming::of("overlay"),
             ends: None,
             clock: None,
         }
@@ -396,6 +391,7 @@ impl Overlay {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Looked {
+        self.coming.tells(Instant::now(), cx);
         // The notes keep out of what is written: it is known first.
         let wants = self.answer.look(self.home.read(cx), told.user, now);
         let user = told.user.map(|at| here(&self.screen, at));
@@ -853,7 +849,8 @@ impl Render for Overlay {
         };
         let out = self.leads(now, cx);
         self.drawn = Some(now);
-        self.frames.drawn(Instant::now());
+        let began = Instant::now();
+        self.frames.drawn(began);
         let hand_moves = {
             let hand = self.hand.borrow();
             hand.is_on(&self.screen, now) && hand.moves(now)
@@ -867,6 +864,7 @@ impl Render for Overlay {
             held.extend(self.hold(at, now, cx));
         }
         let answer = self.answer.render(&self.home.clone(), now, window, cx);
+        let coming = self.answer.words_come().then(|| self.coming.clone());
         let this = cx.entity();
         let painted = |paint: fn(&mut Self, Instant, &mut Window, &mut App)| {
             let this = this.clone();
@@ -890,6 +888,7 @@ impl Render for Overlay {
             .children(held)
             .children(answer)
             .child(painted(Self::paint_above))
+            .children(coming.map(|coming| canvas(|_, _, _| {}, move |_, (), _, cx| coming.drew(began, cx))))
     }
 }
 

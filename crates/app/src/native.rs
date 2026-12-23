@@ -20,6 +20,8 @@ use gpui::App;
 use screen::machine::{Area, Point};
 use std::path::Path;
 pub use system::{Native, drawn_for, lets_another_answer, reduces_motion, screens};
+#[cfg(target_os = "macos")]
+pub use system::keeps_letters_even;
 
 /// Whether a window between two screens is seen on both. On macOS, where each
 /// has its own spaces, it is on the one that has most of it.
@@ -44,6 +46,13 @@ pub fn is_an_application(program: &Path) -> bool {
 /// becomes the one that follows.
 #[cfg(any(target_os = "macos", all(test, unix)))]
 const AFTER: &str = r#"while kill -0 "$0" 2> /dev/null; do sleep 0.1; done; exec "$@""#;
+
+/// Ends the application, and has the log say what asked for it: when nothing
+/// did, it was the system.
+pub fn ends(asked: &str, cx: &App) {
+    log::info!("it is asked to end: {asked}");
+    cx.quit();
+}
 
 /// Ends the application and starts it again, as it was started.
 pub fn starts_again(cx: &mut App) {

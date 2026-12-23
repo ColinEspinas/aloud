@@ -70,6 +70,8 @@ pub enum End {
     TakeNotes,
     /// The step a lesson is at is done for the user.
     DoIt(u64),
+    /// Turns the microphone off, or on again.
+    Microphone,
 }
 
 /// What is beside the ball, before the words.
@@ -791,6 +793,10 @@ impl Past {
             _ if seen.over && busy(status) => ends.push(End::Stop),
             _ => {}
         }
+        // Beside another, it would have that one move away from the pointer.
+        if seen.over && ends.is_empty() && calm(status) {
+            ends.push(End::Microphone);
+        }
         ends
     }
 
@@ -1160,7 +1166,7 @@ mod tests {
     }
 
     #[test]
-    fn stop_is_there_while_it_works_and_nothing_else_comes_under_the_pointer() {
+    fn stop_is_there_while_it_works_and_the_microphone_comes_under_the_pointer_when_it_rests() {
         let settings = Settings::default();
         let past = Past::default();
         let mut works = shown(Status::Working, Vec::new());
@@ -1180,7 +1186,7 @@ mod tests {
         assert_eq!((ends(&works, false, false), ends(&works, true, false)), (vec![], vec![End::Stop]));
         for status in [Status::Listening, Status::Muted] {
             works.view.status = status;
-            assert_eq!(ends(&works, true, false), []);
+            assert_eq!((ends(&works, false, false), ends(&works, true, false)), (vec![], vec![End::Microphone]));
         }
         assert_eq!(show(&works).says.text, "Quiet");
     }

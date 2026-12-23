@@ -87,6 +87,9 @@ fn main() -> ExitCode {
         log::set_max_level(level);
     }
 
+    #[cfg(target_os = "macos")]
+    native::keeps_letters_even();
+
     #[cfg(feature = "pictures")]
     if let Some(folder) = after("--pictures") {
         let _ = fs::create_dir_all(&folder);

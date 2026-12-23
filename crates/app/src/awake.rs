@@ -1,11 +1,29 @@
 //! What keeps it going on a Mac, where no window of it is ever in front and
 //! one of them always moves a little.
 
-use gpui::{ActivityGuard, App, Global};
+use gpui::{ActivityGuard, App, Global, WindowBackgroundAppearance, WindowKind, WindowOptions};
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
+    rc::Rc,
     time::{Duration, Instant},
 };
+
+/// A clear window over the others. It is never the active one, and moves as
+/// smoothly as one: GPUI would draw it 30 times a second at most, and all of
+/// them too where a computer saves its battery.
+pub fn over_the_others() -> WindowOptions {
+    WindowOptions {
+        titlebar: None,
+        kind: WindowKind::PopUp,
+        focus: false,
+        is_resizable: false,
+        is_minimizable: false,
+        window_background: WindowBackgroundAppearance::Transparent,
+        inactive_frame_interval: None,
+        low_power_frame_interval: Some(Duration::from_micros(16_667)),
+        ..Default::default()
+    }
+}
 
 /// Held for as long as it runs.
 struct Awake {
@@ -84,6 +102,92 @@ mod queue {
     }
 }
 
+/// How smoothly the words of a window came: told in the log once they are
+/// there, without what they are.
+#[derive(Clone)]
+pub struct Coming {
+    name: &'static str,
+    run: Rc<RefCell<Option<Run>>>,
+}
+
+#[derive(Debug, PartialEq)]
+struct Run {
+    since: Instant,
+    last: Instant,
+    frames: u32,
+    /// The longest from a frame to the next, to draw one, and to wait for the
+    /// screen to take it.
+    apart: Duration,
+    drawing: Duration,
+    waiting: Duration,
+}
+
+impl Coming {
+    /// Without a frame for this long, they are there.
+    const OVER: Duration = Duration::from_millis(250);
+
+    pub fn of(name: &'static str) -> Self {
+        Self { name, run: Rc::default() }
+    }
+
+    /// A frame where words are on their way was drawn, from `began` to now.
+    pub fn drew(&self, began: Instant, cx: &mut App) {
+        let drawn = Instant::now();
+        self.counts(began, drawn);
+        let run = self.run.clone();
+        // Once the window has given it to the screen.
+        cx.defer(move |_| {
+            if let Some(run) = &mut *run.borrow_mut() {
+                run.waiting = run.waiting.max(drawn.elapsed());
+            }
+        });
+    }
+
+    fn counts(&self, began: Instant, drawn: Instant) {
+        let mut run = self.run.borrow_mut();
+        let run = run.get_or_insert(Run {
+            since: began,
+            last: began,
+            frames: 0,
+            apart: Duration::ZERO,
+            drawing: Duration::ZERO,
+            waiting: Duration::ZERO,
+        });
+        run.frames += 1;
+        run.apart = run.apart.max(began.saturating_duration_since(run.last));
+        run.drawing = run.drawing.max(drawn.saturating_duration_since(began));
+        run.last = began;
+    }
+
+    /// Tells of it once they are there.
+    pub fn tells(&self, now: Instant, cx: &App) {
+        if let Some(told) = self.told(now) {
+            log::info!("{told}, power {:?}, heat {:?}", cx.power_mode(), cx.thermal_state());
+        }
+    }
+
+    fn told(&self, now: Instant) -> Option<String> {
+        let mut run = self.run.borrow_mut();
+        let Run { since, last, frames, apart, drawing, waiting } =
+            run.take_if(|run| now.saturating_duration_since(run.last) >= Self::OVER)?;
+        let lasted = last.saturating_duration_since(since);
+        // A word alone says nothing.
+        (frames > 8).then(|| {
+            let millis = |long: Duration| long.as_secs_f32() * 1000.;
+            format!(
+                "{}: words came for {:.0} ms in {frames} frames, {:.1} ms apart, {:.1} at the most, \
+                 drawn in {:.1} ms and waited for in {:.1} at the most",
+                self.name,
+                millis(lasted),
+                millis(lasted) / (frames - 1) as f32,
+                millis(apart),
+                millis(drawing),
+                millis(waiting),
+            )
+        })
+    }
+}
+
 /// Counts the frames of a window, told once a second while it draws: for
 /// what isn't smooth to be found in the log.
 pub struct Frames {
@@ -139,5 +243,36 @@ impl Frames {
             self.longest.set(Duration::ZERO);
             self.since.set(Some(now));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nothing_over_the_others_is_drawn_under_60_times_a_second() {
+        let options = over_the_others();
+        let limits =
+            [options.inactive_frame_interval, options.low_power_frame_interval, options.thermal_frame_interval];
+        for limit in limits.into_iter().flatten() {
+            assert!(limit <= Duration::from_micros(16_667), "{limit:?}");
+        }
+    }
+
+    #[test]
+    fn how_the_words_came_is_told_once_they_are_there() {
+        let start = Instant::now();
+        let later = |millis: u64| start + Duration::from_millis(millis);
+        let coming = Coming::of("pill");
+        for frame in 0..20 {
+            // One of them came late.
+            let began = later(frame * 8 + if frame >= 10 { 30 } else { 0 });
+            coming.counts(began, began + Duration::from_millis(2));
+            assert_eq!(coming.told(began), None);
+        }
+        let told = coming.told(later(182 + 250)).expect("it is over");
+        assert!(told.contains("182 ms in 20 frames") && told.contains("38.0 at the most"), "{told}");
+        assert_eq!(coming.told(later(900)), None);
     }
 }

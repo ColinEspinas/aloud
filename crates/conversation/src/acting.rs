@@ -112,6 +112,7 @@ pub fn caption(doing: &Doing, language: Language) -> Option<String> {
 /// The question to the user before a step.
 pub fn asked(question: risk::Question, language: Language) -> (Question, Ask) {
     use risk::Question as Of;
+    let warns = matches!(question, Of::Beside(..) | Of::Agree(..) | Of::DeleteForGood | Of::Password);
     let words = match question {
         Of::Command(command) => {
             // Shown, and not read.
@@ -167,7 +168,11 @@ pub fn asked(question: risk::Question, language: Language) -> (Question, Ask) {
             language.pick(format!("Can I run {name}?"), format!("Je peux lancer {name} ?"))
         }
     };
-    (own(), ask(json!({ QUESTION: words })))
+    let mut ask = ask(json!({ QUESTION: words }));
+    if warns {
+        ask.input[WARNS] = json!(true);
+    }
+    (own(), ask)
 }
 
 /// The same of what goes on beside the conversation, under this number: it
@@ -247,6 +252,8 @@ pub fn is_beside(question: &Question) -> Option<u64> {
 /// What is asked for a window to be brought to the front, by its title: the
 /// other answer is "later", not no.
 pub const FRONT: &str = "front";
+/// What is given with a question about what is gone, costs or is secret.
+pub const WARNS: &str = "warns";
 
 #[cfg(test)]
 mod tests {

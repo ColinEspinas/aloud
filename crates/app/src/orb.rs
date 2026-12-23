@@ -642,4 +642,25 @@ mod pictures {
             }
         }
     }
+
+    #[test]
+    #[ignore = "it measures time"]
+    fn a_frame_of_it_takes_a_part_of_a_millisecond() {
+        let start = Instant::now();
+        for kind in [Kind::Drop, Kind::Veil, Kind::Mochi, Kind::Nebula] {
+            for scale in [1.25, 2.] {
+                let mut orb = Orb::new(kind);
+                orb.feels(Mood::Speaks);
+                orb.lives(start);
+                orb.lives(start + Duration::from_secs(3));
+                let radius = 17. * scale;
+                let (_, _, sheet) = orb.sheet((100., 100.), radius, 1., false);
+                let since = Instant::now();
+                for _ in 0..100 {
+                    assert!(!orb.drawn(&sheet, 1.).is_empty());
+                }
+                println!("{kind:?} at {scale}: {:?}", since.elapsed() / 100);
+            }
+        }
+    }
 }

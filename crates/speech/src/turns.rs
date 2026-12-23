@@ -10,6 +10,8 @@ pub struct Patience {
     /// The silence after which the user is taken to be done, when what they
     /// said is a whole sentence.
     pub silence: Duration,
+    /// What is waited more when it is one, and nothing shorter was asked for.
+    pub whole: Duration,
     /// What is waited more when it may be only the beginning of one, and
     /// when it is: see [`Ending`](crate::ending::Ending).
     pub open: Duration,
@@ -25,17 +27,41 @@ impl Patience {
     /// What is waited, past the usual silence, for the rest of what ends so.
     pub fn more(&self, ending: Ending) -> Duration {
         match ending {
-            Ending::Whole => Duration::ZERO,
+            Ending::Answer => Duration::ZERO,
+            Ending::Whole => self.whole,
             Ending::Open => self.open,
             Ending::Hanging => self.hanging,
         }
     }
 }
 
+impl Patience {
+    /// The same, while the user is asked something: a yes or a no is over
+    /// after `silence`, and heard over the voice that still asks. Anything
+    /// else is waited for as usual.
+    pub fn asked(self, silence: Duration) -> Self {
+        let silence = silence.min(self.silence);
+        let more = self.silence - silence;
+        Self {
+            silence,
+            whole: self.whole.saturating_add(more),
+            open: self.open.saturating_add(more),
+            hanging: self.hanging.saturating_add(more),
+            // Unless it isn't to be interrupted at all.
+            interrupt: if self.interrupt == Duration::MAX { Duration::MAX } else { self.interrupt.min(BRIEF) },
+            ..self
+        }
+    }
+}
+
+/// How long a "yes" lasts at the least, over the voice.
+const BRIEF: Duration = Duration::from_millis(120);
+
 impl Default for Patience {
     fn default() -> Self {
         Self {
             silence: Duration::from_millis(400),
+            whole: Duration::ZERO,
             open: Duration::from_millis(900),
             hanging: Duration::from_millis(1600),
             start: Duration::from_millis(60),
@@ -192,6 +218,28 @@ mod tests {
             let heard = follow_to(&mut turns, &frames, false, ending);
             assert_eq!(heard, [(1, Turn::Started), (3 + silence, Turn::Ended)]);
         }
+    }
+
+    #[test]
+    fn a_yes_to_what_is_asked_is_over_sooner_and_nothing_else_is() {
+        let asked = Patience::default().asked(Duration::from_millis(250));
+        for (ending, silence) in [(Ending::Answer, 256), (Ending::Whole, 416), (Ending::Open, 1312)] {
+            let mut turns = Turns::default();
+            turns.begins();
+            let over = (1..100).find(|_| turns.hear(false, FRAME, false, &asked, || ending).is_some());
+            assert_eq!(over, Some(silence / 32), "{ending:?}");
+        }
+        // Over the voice, a short one is heard.
+        let starts = |patience: &Patience| {
+            let mut turns = Turns::default();
+            (0..4).any(|_| turns.hear(true, FRAME, true, patience, || Ending::Whole).is_some())
+        };
+        assert!(starts(&asked) && !starts(&Patience::default()));
+        // But by whom wants the voice not to be cut.
+        let never = Patience { interrupt: Duration::MAX, ..Patience::default() };
+        assert!(!starts(&never.asked(Duration::from_millis(250))));
+        // Who is patient with them still is.
+        assert_eq!(never.asked(Duration::MAX).silence, never.silence);
     }
 
     #[test]

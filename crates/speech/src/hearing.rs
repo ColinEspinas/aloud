@@ -66,8 +66,21 @@ pub enum Listen {
     Muted(bool),
     /// Only what is for it is told of from now on, or everything.
     Called(Option<Called>),
+    /// The user is asked something, or no longer.
+    Asked(Option<Asked>),
     /// The user's key: it is listened to whatever was told here.
     Key(Key),
+}
+
+/// Tells whether words are all of an answer.
+pub type Answers = dyn Fn(&str) -> bool + Send + Sync;
+
+/// What is known of an answer to what the user is asked.
+#[derive(Clone)]
+pub struct Asked {
+    pub answers: Arc<Answers>,
+    /// The silence after which it is over.
+    pub silence: Duration,
 }
 
 /// Tells whether words are for it, and which of them it is asked: without its
@@ -185,6 +198,8 @@ pub struct Hearing {
     patience: Patience,
     muted: bool,
     key: Is,
+    /// The user is asked something.
+    asked: Option<Asked>,
     /// Says what is for it, when not everything is.
     called: Option<Called>,
     /// The same, as it was when what is being said began.
@@ -259,6 +274,7 @@ impl Hearing {
             patience: Patience::default(),
             muted: false,
             key: Is::default(),
+            asked: None,
             called: None,
             calls: None,
             told: false,
@@ -292,6 +308,7 @@ impl Hearing {
                 }
             }
             Listen::Called(called) => self.called = called,
+            Listen::Asked(asked) => self.asked = asked,
             Listen::Key(key) => self.key(key, answering, heard),
             Listen::Sound(_) if self.muted && self.key == Is::Up => {}
             Listen::Sound(sound) => {
@@ -466,12 +483,11 @@ impl Hearing {
     fn window(&mut self, voice: &[f32], words: &[f32], answering: bool, heard: &dyn Fn(Heard)) {
         let voiced = self.detector.hears(voice);
         let lasting = Duration::from_secs_f64(WINDOW as f64 / f64::from(RATE));
+        let usual = self.asked.as_ref().map_or(self.patience, |asked| self.patience.asked(asked.silence));
         // The key says when it is over.
         let patience = match self.key {
-            Is::Held { .. } | Is::LetGo(_) => {
-                Patience { silence: Duration::MAX, ..self.patience }
-            }
-            Is::Up | Is::Down(_) => self.patience,
+            Is::Held { .. } | Is::LetGo(_) => Patience { silence: Duration::MAX, ..usual },
+            Is::Up | Is::Down(_) => usual,
         };
         if let Is::Down(since) = &mut self.key {
             *since += WINDOW;
@@ -488,7 +504,10 @@ impl Hearing {
                 let ending = self
                     .saying
                     .as_mut()
-                    .map_or(Ending::Whole, |saying| saying.ending(&mut self.deciphering));
+                    .map_or(Ending::Whole, |saying| {
+                        let answers = self.asked.as_ref().map(|asked| &*asked.answers);
+                        saying.ending(&mut self.deciphering, answers)
+                    });
                 waited = at.elapsed();
                 ending
             },
@@ -498,7 +517,7 @@ impl Hearing {
                 over.extend(voice);
             }
             let pause = if saying.brief() { BRIEF_PAUSE } else { PAUSE };
-            let pausing = self.turns.silent() >= pause.min(self.patience.silence / 2);
+            let pausing = self.turns.silent() >= pause.min(patience.silence / 2);
             if let Some(text) = saying.hear(words, voiced, pausing, &mut self.deciphering) {
                 let text = self.is_for_it(text, heard);
                 if let Some(saying) = &mut self.saying {
@@ -522,7 +541,7 @@ impl Hearing {
         match turn {
             Some(Turn::Started) => {
                 let lasted = if answering {
-                    self.patience.interrupt.saturating_add(BEFORE_OVER)
+                    patience.interrupt.saturating_add(BEFORE_OVER)
                 } else {
                     self.patience.start.saturating_add(BEFORE)
                 };
@@ -698,6 +717,27 @@ mod tests {
         assert_eq!(tried.news(), ["("]);
         tried.hearing.lets_go(Duration::MAX, &|heard| tried.news.borrow_mut().push(heard));
         assert_eq!(tried.news(), ["open)"]);
+    }
+
+    #[test]
+    fn a_yes_without_a_full_stop_is_not_waited_after_when_it_is_asked_for() {
+        let waits = |asked: bool| {
+            let mut tried = Tried::new();
+            if asked {
+                let answers = Arc::new(|text: &str| text == "open");
+                tried.told(Listen::Asked(Some(Asked { answers, silence: Duration::from_millis(250) })));
+            }
+            tried.says(&[2]);
+            let mut waited = 0;
+            while !tried.news.borrow().iter().any(|heard| matches!(heard, Heard::Said { .. })) {
+                tried.hears(0, 32);
+                waited += 32;
+                assert!(waited < 5000);
+            }
+            waited
+        };
+        let (usual, asked) = (waits(false), waits(true));
+        assert!(asked <= 350 && usual > 1000, "{asked} ms, against {usual} ms");
     }
 
     #[test]

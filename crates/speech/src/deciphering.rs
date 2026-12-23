@@ -571,9 +571,14 @@ impl Saying {
 
     /// How what they said so far ends, now that they are silent. Waits for
     /// it to be deciphered.
-    pub fn ending(&mut self, deciphering: &mut Deciphering) -> Ending {
+    /// `answers` tells what answers what they are asked, when they are.
+    pub fn ending(&mut self, deciphering: &mut Deciphering, answers: Option<&crate::hearing::Answers>) -> Ending {
         self.known(deciphering);
-        Ending::of(&self.said())
+        let said = self.said();
+        if answers.is_some_and(|answers| answers(&said)) {
+            return Ending::Answer;
+        }
+        Ending::of(&said)
     }
 
     /// Waits for all of it to be deciphered.
@@ -703,7 +708,7 @@ mod tests {
     fn a_brief_phrase_is_heard_after_what_came_before_it() {
         let (mut saying, mut deciphering) = heard_twice("Teste celle-là,", 40);
         saying.pause(&mut deciphering);
-        assert_eq!(saying.ending(&mut deciphering), Ending::Hanging);
+        assert_eq!(saying.ending(&mut deciphering, None), Ending::Hanging);
         let told = saying.hear(&[], false, false, &mut deciphering);
         assert_eq!(told.as_deref(), Some("Teste celle-là,"));
         assert_eq!(saying.end(&mut deciphering).0, "Teste celle-là,");
@@ -714,7 +719,7 @@ mod tests {
         let (mut saying, mut deciphering) = heard_twice("Teste celle-là,", 5000);
         saying.pause(&mut deciphering);
         let at = Instant::now();
-        assert_eq!(saying.ending(&mut deciphering), Ending::Whole);
+        assert_eq!(saying.ending(&mut deciphering, None), Ending::Whole);
         assert_eq!(saying.end(&mut deciphering).0, "Best seller.");
         assert!(at.elapsed() < AWAITED * 3);
     }
@@ -738,7 +743,7 @@ mod tests {
         assert_eq!(saying.asked, [(1, Why::Glance)]);
         saying.earlier = None;
         saying.pause(&mut deciphering);
-        assert_eq!(saying.ending(&mut deciphering), Ending::Whole);
+        assert_eq!(saying.ending(&mut deciphering, None), Ending::Whole);
         std::thread::sleep(Duration::from_millis(90));
         let told = saying.hear(&[], false, false, &mut deciphering);
         assert_eq!(told.as_deref(), Some("Best seller."));
@@ -778,7 +783,7 @@ mod tests {
         .expect("a thread");
         let mut saying = Saying::new(vec![1.0; SECOND], None);
         pause(&mut saying, &mut deciphering);
-        assert_eq!(saying.ending(&mut deciphering), Ending::Hanging);
+        assert_eq!(saying.ending(&mut deciphering, None), Ending::Hanging);
         // What is known then is still told.
         let told = saying.hear(&[0.0], false, true, &mut deciphering);
         assert_eq!(told.as_deref(), Some("Open the"));

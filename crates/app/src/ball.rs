@@ -90,10 +90,14 @@ const LANDS: Duration = Duration::from_millis(110);
 const NEARS: Duration = Duration::from_millis(230);
 /// What is asked this close to a frame is asked for it.
 const FRAME: Duration = Duration::from_millis(4);
-/// How long the windows take to draw a frame, one after the other, and how
-/// late one of them can be.
-const TOGETHER: Duration = Duration::from_micros(2500);
-const LATEST: Duration = Duration::from_millis(10);
+/// How far from one frame of the screen to the next a window can be, and still
+/// draw what the one before it drew: further when it did the last time, for it
+/// not to go from one to the other.
+const FOLLOWS: f32 = 0.7;
+const JOINS: f32 = 0.5;
+/// How far apart the frames of a screen are, at least and at most.
+const FASTEST: Duration = Duration::from_millis(3);
+const SLOWEST: Duration = Duration::from_millis(17);
 
 /// A window that draws it: the bar's, or the sheet over the screen that
 /// begins there.
@@ -208,8 +212,10 @@ pub struct Ball {
     /// The last instant it was drawn at, and by which windows.
     frame: Option<Instant>,
     drew: Vec<Window>,
-    /// The one that was late the last time.
-    late: Option<Window>,
+    /// When each window last drew, and whether it was what another had.
+    turns: Vec<(Window, Instant, bool)>,
+    /// How far apart the frames of the screen are, as they are seen to come.
+    every: Duration,
 }
 
 impl Ball {
@@ -234,7 +240,8 @@ impl Ball {
             put_away: false,
             frame: None,
             drew: Vec::new(),
-            late: None,
+            turns: Vec::new(),
+            every: SLOWEST,
         }
     }
 
@@ -381,22 +388,35 @@ impl Ball {
     /// The instant `by` is to be drawn at, asked each time it is. The windows
     /// draw one after the other what is seen together: it is the same for
     /// all of them, until one of them draws again.
+    ///
+    /// What moves is worked out from it: one window has it go by as much from
+    /// each of its frames to the next, however long the others take.
     pub fn begins(&mut self, by: Window, now: Instant) -> Instant {
-        let was_late = self.late.take_if(|late| *late == by).is_some();
-        if let Some(frame) = self.frame.filter(|frame| now >= *frame) {
-            let late = now - frame >= TOGETHER;
-            // Late twice, it would stay a frame behind the others.
-            let takes = now - frame < LATEST && !(late && was_late);
-            if now == frame || takes && !self.drew.contains(&by) {
-                self.late = late.then_some(by).or(self.late);
-                self.drew.push(by);
-                return frame;
+        let turn = self.turns.iter().position(|(window, ..)| *window == by);
+        let followed = turn.is_some_and(|turn| self.turns[turn].2);
+        if let Some(turn) = turn {
+            let gap = now.saturating_duration_since(self.turns[turn].1);
+            if gap >= FASTEST {
+                let gap = gap.min(SLOWEST);
+                // The closest two are: a window may leave some out.
+                self.every = if gap < self.every { gap } else { self.every + (gap - self.every) / 16 };
             }
         }
-        self.drew.clear();
+        let far = self.every.mul_f32(if followed { FOLLOWS } else { JOINS });
+        let taken = self.frame.filter(|frame| {
+            now == *frame || now > *frame && now - *frame < far && !self.drew.contains(&by)
+        });
+        if taken.is_none() {
+            self.drew.clear();
+            self.frame = Some(now);
+        }
         self.drew.push(by);
-        self.frame = Some(now);
-        now
+        let is = (by, now, taken.is_some());
+        match turn {
+            Some(turn) => self.turns[turn] = is,
+            None => self.turns.push(is),
+        }
+        taken.unwrap_or(now)
     }
 
     /// The instant of the frame that is being drawn, when one is: told of
@@ -798,6 +818,44 @@ mod tests {
         }
     }
 
+    /// How unevenly each of two windows is drawn, in milliseconds: the most
+    /// one of its instants is from being one frame of the screen after the
+    /// one before. The second is drawn `lags` after the first, more or less.
+    fn uneven(every: f32, lags: f32) -> [f32; 2] {
+        let start = Instant::now();
+        let mut ball = ball(start);
+        let windows = [Window::Bar, Window::Sheet(0, 0)];
+        let (mut was, mut most) = ([None::<Instant>; 2], [0f32; 2]);
+        let mut chance = 7u32;
+        for frame in 0..400u16 {
+            for (at, window) in windows.into_iter().enumerate() {
+                chance = chance.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                let shakes = (chance >> 16 & 0xff) as f32 / 255. * 0.4;
+                let now = later(start, f32::from(frame) * every + at as f32 * lags + shakes);
+                let drawn = ball.begins(window, now);
+                if let Some(was) = was[at].replace(drawn)
+                    && frame > 20
+                {
+                    let step = drawn.saturating_duration_since(was).as_secs_f32() * 1000.;
+                    most[at] = most[at].max((step - every).abs());
+                }
+            }
+        }
+        most
+    }
+
+    #[test]
+    fn two_windows_that_take_their_time_are_each_drawn_evenly() {
+        // Of a screen that shows 60, 120 or 165 frames a second.
+        for every in [16.67, 8.33, 6.06] {
+            for share in [0.1, 0.25, 0.4, 0.5, 0.6, 0.75, 0.9] {
+                let uneven = uneven(every, every * share);
+                let most = uneven[0].max(uneven[1]);
+                assert!(most < 0.6, "{every} ms, {:.1} apart: {uneven:?}", every * share);
+            }
+        }
+    }
+
     #[test]
     fn what_is_seen_together_is_drawn_at_one_instant() {
         let start = Instant::now();
@@ -806,17 +864,16 @@ mod tests {
         assert_eq!(ball.begins(Window::Bar, start), start);
         // The others are late, one more than the other.
         assert_eq!(ball.begins(one, later(start, 0.6)), start);
-        assert_eq!(ball.begins(other, later(start, 5.2)), start);
+        assert_eq!(ball.begins(other, later(start, 3.2)), start);
         // The first draws again: it is the next frame, for all of them.
         let next = later(start, 6.1);
         assert_eq!(ball.begins(Window::Bar, next), next);
         assert_eq!(ball.begins(one, later(start, 6.3)), next);
         let then = later(start, 12.2);
         assert_eq!(ball.begins(one, then), then);
-        // The bar comes after it: once it had what was drawn before, but it
-        // doesn't stay a frame behind.
-        assert_eq!(ball.begins(Window::Bar, later(start, 17.6)), then);
-        assert_eq!(ball.begins(one, later(start, 18.2)), later(start, 18.2));
+        // The bar comes long after it: it isn't a frame behind.
+        assert_eq!(ball.begins(Window::Bar, later(start, 17.6)), later(start, 17.6));
+        assert_eq!(ball.begins(one, later(start, 18.2)), later(start, 17.6));
         assert_eq!(ball.begins(Window::Bar, later(start, 23.7)), later(start, 23.7));
         assert_eq!(ball.begins(one, later(start, 24.3)), later(start, 23.7));
         // The bar rested meanwhile: it isn't given a frame long gone.

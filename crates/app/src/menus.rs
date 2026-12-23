@@ -1,7 +1,7 @@
 //! What a Mac shows at the top of the screen while one of the application's
 //! windows is the active one, and what its picture in the Dock does.
 
-use crate::{home::Home, window::{self, Page}, words};
+use crate::{home::Home, native, window::{self, Page}, words};
 use fndn::text_actions::{Copy, Cut, Paste, SelectAll};
 use gpui::{App, Application, Entity, Global, KeyBinding, Menu, MenuItem, OsAction, actions};
 use speech::Language;
@@ -24,7 +24,7 @@ pub fn bring_back(application: &Application) {
 
 /// The menus, before the application is allowed to start: it can be left.
 pub fn first(language: Language, cx: &mut App) {
-    cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.on_action(|_: &Quit, cx| native::ends("the menu or its keys", cx));
     cx.bind_keys([
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-,", Settings, None),

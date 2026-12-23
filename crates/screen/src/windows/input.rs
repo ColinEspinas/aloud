@@ -3,7 +3,7 @@
 //! The user's pointer is borrowed for the time of a press, and put back.
 
 use super::{
-    frames::{is_ours, reachable, window},
+    frames::{self, is_ours, reachable, window},
     hands::OURS,
     pointer,
 };
@@ -16,7 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 use windows::Win32::{
-    Foundation::POINT,
+    Foundation::{HWND, POINT},
     UI::{
         Input::KeyboardAndMouse::{
             GetKeyboardLayout, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS,
@@ -30,9 +30,11 @@ use windows::Win32::{
             VkKeyScanExW,
         },
         WindowsAndMessaging::{
-            GA_ROOT, GetAncestor, GetForegroundWindow, GetSystemMetrics, GetWindowThreadProcessId, SM_CXVIRTUALSCREEN,
-            SM_CYVIRTUALSCREEN, SM_SWAPBUTTON, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SetCursorPos,
-            WindowFromPoint,
+            GA_ROOT, GWL_EXSTYLE, GetAncestor, GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW,
+            GetWindowThreadProcessId, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_SWAPBUTTON,
+            SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_SHOWMINNOACTIVE, SWP_ASYNCWINDOWPOS,
+            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetCursorPos, SetWindowPos, ShowWindowAsync,
+            WS_EX_TOPMOST, WindowFromPoint,
         },
     },
 };
@@ -46,6 +48,7 @@ const PRESSED_RIGHT: Duration = Duration::from_millis(140);
 /// How long the application's own windows are given to let the pointer
 /// through.
 const LETS_THROUGH: Duration = Duration::from_millis(200);
+const STEPS_BEHIND: Duration = Duration::from_millis(600);
 const NOTCH: i32 = 120;
 /// The characters written at once: some applications lose those of a longer
 /// run.
@@ -120,25 +123,59 @@ fn back(before: Point, left_at: Point) {
     }
 }
 
-/// Borrows the pointer to do something at `at`: once none of the
-/// application's own windows is in the way there.
-fn borrowed(at: Point) -> Done<Borrowed> {
-    let borrowed = Borrowed::new();
-    let until = Instant::now() + LETS_THROUGH;
+/// Puts the application's own window `ours` right behind `there`, what the
+/// agent saw where that one is: it never sees that one, and couldn't know why
+/// nothing is reached. The desktop has nothing behind it.
+fn steps_behind(ours: HWND, there: Option<HWND>) {
+    // SAFETY: it only moves a window of the application's, that may be gone.
+    unsafe {
+        match there {
+            Some(there) => {
+                let stays = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+                let _ = SetWindowPos(ours, Some(there), 0, 0, 0, 0, stays);
+            }
+            None => {
+                let _ = ShowWindowAsync(ours, SW_SHOWMINNOACTIVE);
+            }
+        }
+    }
+}
+
+/// What is at `at`, once none of the application's own windows is in the way
+/// there.
+fn cleared(at: Point) -> Done<HWND> {
+    let mut until = Instant::now() + LETS_THROUGH;
+    let mut stepped = false;
     loop {
         // SAFETY: it only looks for the window there.
         let there = unsafe { WindowFromPoint(POINT { x: at.x, y: at.y }) };
         // SAFETY: the same.
-        if !is_ours(unsafe { GetAncestor(there, GA_ROOT) }) {
-            return reachable(there).map(|()| borrowed);
+        let whole = unsafe { GetAncestor(there, GA_ROOT) };
+        if !is_ours(whole) {
+            return Ok(there);
         }
-        if Instant::now() >= until {
+        // What stays over the others lets the pointer through by itself.
+        // SAFETY: it only gives a number.
+        let over = unsafe { GetWindowLongPtrW(whole, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST.0 != 0;
+        if !over && !stepped {
+            log::info!("screen: the application's own window steps behind");
+            let seen = frames::all().into_iter().find(|seen| !seen.minimised && seen.area.has(at));
+            steps_behind(whole, seen.map(|seen| window(seen.id)));
+            (stepped, until) = (true, Instant::now() + STEPS_BEHIND);
+        } else if Instant::now() >= until {
             return Err(Trouble(
                 "The application's own window is over it. The user has to move it.".into(),
             ));
         }
         sleep(Duration::from_millis(5));
     }
+}
+
+/// Borrows the pointer to do something at `at`: once none of the
+/// application's own windows is in the way there.
+fn borrowed(at: Point) -> Done<Borrowed> {
+    let borrowed = Borrowed::new();
+    cleared(at).and_then(reachable).map(|()| borrowed)
 }
 
 fn flags(button: Button) -> (MOUSE_EVENT_FLAGS, MOUSE_EVENT_FLAGS) {
@@ -184,6 +221,8 @@ pub fn hover(at: Point) -> Done {
 }
 
 pub fn drag(from: Point, to: Point, goes: &dyn Fn() -> bool) -> Done {
+    let _borrowed = Borrowed::new();
+    cleared(to)?;
     let _borrowed = borrowed(from)?;
     let before = pointer();
     let (down, up) = flags(Button::Left);
@@ -436,5 +475,42 @@ mod tests {
                 assert_eq!(given * i64::from(whole) / 65536 + i64::from(start), i64::from(at));
             }
         }
+    }
+
+    /// On a desktop of its own, that nobody sees.
+    #[test]
+    fn its_own_window_steps_right_behind_what_the_agent_saw() {
+        use windows::{
+            Win32::{
+                System::StationsAndDesktops::{CreateDesktopW, DESKTOP_CONTROL_FLAGS, SetThreadDesktop},
+                UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP, WS_VISIBLE},
+            },
+            core::{HSTRING, PCWSTR, w},
+        };
+        // SAFETY: the windows are made, looked at and destroyed on this thread.
+        let tried = std::thread::spawn(|| unsafe {
+            let name = HSTRING::from(format!("aloud-steps-{}", std::process::id()));
+            let desktop = CreateDesktopW(&name, PCWSTR::null(), None, DESKTOP_CONTROL_FLAGS(0), 0x1000_0000, None)
+                .expect("a hidden desktop");
+            SetThreadDesktop(desktop).expect("this thread there");
+            let made = |title: PCWSTR| {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0), w!("BUTTON"), title, WS_POPUP | WS_VISIBLE, 40, 40, 300, 200, None, None, None, None,
+                )
+                .expect("a window")
+            };
+            let there = || GetAncestor(WindowFromPoint(POINT { x: 100, y: 100 }), GA_ROOT);
+            let (furthest, seen, ours) = (made(w!("Furthest")), made(w!("Seen")), made(w!("Ours")));
+            let over = there() == ours;
+            steps_behind(ours, Some(seen));
+            let first = there() == seen;
+            let _ = DestroyWindow(seen);
+            let next = there() == ours;
+            for window in [ours, furthest] {
+                let _ = DestroyWindow(window);
+            }
+            (over, first, next)
+        });
+        assert_eq!(tried.join().expect("the trial"), (true, true, true));
     }
 }

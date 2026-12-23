@@ -7,6 +7,8 @@
 /// How what was said so far ends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ending {
+    /// On all that was asked of the user: a yes, or a no.
+    Answer,
     /// As a sentence does.
     Whole,
     /// With no sign of an end: perhaps in the middle of a sentence.

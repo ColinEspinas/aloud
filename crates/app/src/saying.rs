@@ -362,6 +362,11 @@ impl Saying {
             .fold(0., f32::max)
     }
 
+    /// Whether words are on their way: a light over them isn't.
+    pub fn goes(&self) -> bool {
+        self.words.iter().any(|word| word.gone || word.off.moves() || word.rise.moves() || word.shown.moves())
+    }
+
     /// Whether it has yet to be drawn again.
     pub fn moves(&self) -> bool {
         self.light.moves()
@@ -400,6 +405,9 @@ impl Saying {
         let scale = window.scale_factor();
         let cut = (seen.gone / 14.).clamp(0., 1.);
         let size = px(self.size);
+        // Where a line stands is on a whole pixel, for a word to come to rest
+        // there without a last step.
+        let on_a_pixel = |y: f32| (y * scale).round() / scale;
         window.paint_layer(|window| {
             for word in &mut self.words {
                 let shown = word.shown.value(now) * opacity;
@@ -413,8 +421,8 @@ impl Saying {
                 let soft = word.soft.value(now);
                 let base = f32::from(at.y)
                     + (self.line - f32::from(line.ascent) - f32::from(line.descent)) / 2.
-                    + f32::from(line.ascent)
-                    + word.rise.value(now);
+                    + f32::from(line.ascent);
+                let base = on_a_pixel(base) + word.rise.value(now);
                 for run in &line.runs {
                     for glyph in &run.glyphs {
                         let x = from + f32::from(glyph.position.x);
@@ -449,9 +457,13 @@ impl Saying {
     }
 }
 
+/// Under this many points soft, a letter is more and more the one in the middle:
+/// it gets sharp without a step.
+const SHARP: f32 = 1.4;
+
 /// Draws a letter `soft` points soft, and between two pixels of the height,
 /// as several of them. Where they lie over each other they make `alpha`.
-fn drawn(
+pub fn drawn(
     at: Point<Pixels>,
     alpha: f32,
     soft: f32,
@@ -462,21 +474,24 @@ fn drawn(
         return;
     }
     let share = |of: f32| 1. - (1. - alpha.min(0.985)).powf(of);
-    if soft > 0.45 {
-        for (x, y, of) in AROUND {
-            one(at + point(px(x * soft), px(y * soft)), share(of));
+    let around = (soft / SHARP).clamp(0., 1.);
+    let mut middle = 1.;
+    if around > 0.02 {
+        for (x, y, of) in &AROUND[1..] {
+            middle -= of * around;
+            one(at + point(px(x * soft), px(y * soft)), share(of * around));
         }
-        return;
     }
     let y = f32::from(at.y) * scale;
-    let (above, between) = (y.floor(), y.fract());
+    let (above, between) = (y.floor(), y - y.floor());
     // At rest it is on a pixel, as any text.
-    if alpha > 0.97 || !(0.1..=0.9).contains(&between) {
-        one(at, alpha);
+    if !(0.03..=0.97).contains(&between) {
+        let alpha = if middle < 1. { share(middle) } else { alpha };
+        one(point(at.x, px(y.round() / scale)), alpha);
         return;
     }
-    one(point(at.x, px(above / scale)), share(1. - between));
-    one(point(at.x, px((above + 1.) / scale)), share(between));
+    one(point(at.x, px(above / scale)), share(middle * (1. - between)));
+    one(point(at.x, px((above + 1.) / scale)), share(middle * between));
 }
 
 #[cfg(test)]
@@ -593,6 +608,50 @@ mod tests {
         assert_eq!(line.reach(later(start, 1700)), 0.);
     }
 
+    /// Where the eye has a letter that is drawn so, in pixels, and how much
+    /// of it is away from its middle.
+    fn seen(y: f32, alpha: f32, soft: f32, scale: f32) -> (f32, f32) {
+        let (mut sum, mut at, mut away) = (0., 0., 0.);
+        drawn(point(px(0.), px(y)), alpha, soft, scale, |place, alpha| {
+            // GPUI puts it on a whole one.
+            let row = (f32::from(place.y) * scale).round();
+            sum += alpha;
+            at += alpha * row;
+            away += if (row - y * scale).abs() > 1. || f32::from(place.x) != 0. { alpha } else { 0. };
+        });
+        (at / sum, away / sum)
+    }
+
+    #[test]
+    fn a_word_comes_to_rest_without_a_step() {
+        let start = Instant::now();
+        for (scale, every) in [(2., 8.33), (2., 16.67), (1.25, 6.06)] {
+            let mut line = line();
+            tell(&mut line, "Hello", start);
+            let mut was = None;
+            for frame in 1..120u16 {
+                let now = start + Duration::from_secs_f32(f32::from(frame) * every / 1000.);
+                let word = &mut line.words[0];
+                let (rise, shown, soft) = (word.rise.value(now), word.shown.value(now), word.soft.value(now));
+                if shown < 0.05 {
+                    continue;
+                }
+                let base = 20. / scale + rise;
+                let (at, away) = seen(base, shown, soft, scale);
+                // Once it is sharp enough to be read, it is where it should be:
+                // half a pixel from it, it would go by steps.
+                if soft < 0.45 {
+                    let off = (at - base * scale).abs();
+                    assert!(off < 0.2, "at {scale}, frame {frame}: {off} px from its place");
+                }
+                if let Some(was) = was.replace(away) {
+                    let step: f32 = was - away;
+                    assert!(step < 0.05 * every, "at {scale}, frame {frame}: {was} soft, then {away}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_letter_between_two_pixels_is_on_both() {
         let of = |y: f32, alpha: f32, soft: f32| {
@@ -603,7 +662,7 @@ mod tests {
             all
         };
         // At rest, it is any text.
-        assert_eq!(of(12.4, 1., 0.), [(12.4, 1.)]);
+        assert_eq!(of(12., 1., 0.), [(12., 1.)]);
         let two = of(12.25, 0.5, 0.);
         assert_eq!((two[0].0, two[1].0), (12., 13.));
         assert!(two[0].1 > two[1].1);

@@ -2,6 +2,7 @@
 //! place, under the one that is held.
 
 use crate::{
+    awake::over_the_others,
     motion::{How, Value},
     native::{Native, Screen},
     pill::place::Stand,
@@ -11,7 +12,7 @@ use conversation::settings::Place;
 use fndn::ActiveTheme as _;
 use gpui::{
     AppContext as _, AsyncApp, Bounds, Context, Hsla, IntoElement, ParentElement as _, Render,
-    Styled as _, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind,
+    Styled as _, Window, WindowBounds, WindowHandle,
     WindowOptions, div, point, px, size,
 };
 use screen::machine::Area;
@@ -108,16 +109,9 @@ impl Landing {
                 point(px(0.), px(0.)),
                 size(px(120.), px(40.)),
             ))),
-            titlebar: None,
-            kind: WindowKind::PopUp,
-            focus: false,
             show: false,
             is_movable: false,
-            is_resizable: false,
-            is_minimizable: false,
-            window_background: WindowBackgroundAppearance::Transparent,
-            inactive_frame_interval: None,
-            ..Default::default()
+            ..over_the_others()
         };
         let window = cx
             .update(|cx| {
