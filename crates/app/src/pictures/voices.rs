@@ -13,10 +13,11 @@ use conversation::{
     Settings,
     engine::{Getting, Shown},
 };
-use fndn::Mode;
+use fndn::{Mode, focus};
 use gpui::{
-    AppContext as _, AsyncApp, Entity, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, point, px, size,
+    AppContext as _, AsyncApp, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
+    KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement as _, PlatformInput, Render, Styled as _, Window, div, point, px, size,
 };
 use speech::{
     Language,
@@ -260,9 +261,32 @@ pub fn tried(folder: PathBuf) {
         });
 }
 
+/// The page of the settings without the window it is in, which is what gives
+/// the keyboard from a control to the next.
+struct Alone {
+    settings: Entity<Preferences>,
+    keys: FocusHandle,
+}
+
+impl Render for Alone {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let keys = self.keys.clone();
+        div()
+            .size_full()
+            .track_focus(&self.keys)
+            .on_key_down(move |event: &KeyDownEvent, window, cx| {
+                if let Some(forward) = focus::tabbed(event) {
+                    focus::cycle(&keys, forward, window, cx);
+                    cx.stop_propagation();
+                }
+            })
+            .child(self.settings.clone())
+    }
+}
+
 /// The window, and the hands of the user.
 struct Hands {
-    page: gpui::WindowHandle<Preferences>,
+    page: gpui::WindowHandle<Alone>,
 }
 
 impl Hands {
@@ -271,7 +295,10 @@ impl Hands {
         let page = cx
             .update(|cx| {
                 cx.open_window(options(640., 720.), |window, cx| {
-                    cx.new(|cx| Preferences::new(home, window, cx))
+                    let settings = cx.new(|cx| Preferences::new(home, window, cx));
+                    let keys = cx.focus_handle();
+                    window.focus(&keys, cx);
+                    cx.new(|_| Alone { settings, keys })
                 })
             })
             .await?;
@@ -343,7 +370,7 @@ impl Hands {
     }
 
     fn sees(&self, what: &str, wanted: &str, cx: &mut AsyncApp) -> anyhow::Result<()> {
-        let seen = self.page.update(cx, |page, _, cx| page.picker.read(cx).told(cx))?;
+        let seen = self.page.update(cx, |page, _, cx| page.settings.read(cx).picker.read(cx).told(cx))?;
         log::info!("{what}: {seen}");
         anyhow::ensure!(seen == wanted, "{what}: {seen}, and not {wanted}");
         Ok(())

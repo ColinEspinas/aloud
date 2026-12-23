@@ -131,6 +131,8 @@ pub enum Status {
 /// How long the last answer took to come, from the end of the user's words.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Timing {
+    /// When it was given to the agent, once the screen was seen.
+    pub given: Option<Duration>,
     pub first_word: Option<Duration>,
     pub first_sound: Option<Duration>,
 }
@@ -753,6 +755,16 @@ impl Talk {
         self.given(now);
         self.asked = Some(text.clone());
         vec![Act::Prompt(text)]
+    }
+
+    /// What the user said leaves for the agent.
+    pub fn leaves(&mut self, now: Instant) {
+        if self.timing.given.is_none()
+            && let Some(asked) = self.asked_at
+        {
+            self.timing.given = Some(now - asked);
+            log::info!("answer: given to the agent after {:?}", now - asked);
+        }
     }
 
     /// What was next is given to the agent.
@@ -1418,7 +1430,8 @@ impl Talk {
         {
             self.timing.first_sound = Some(now - asked);
             log::info!(
-                "answer: first word after {:?}, first sound after {:?}",
+                "answer: given to the agent after {:?}, first word after {:?}, first sound after {:?}",
+                self.timing.given.unwrap_or_default(),
                 self.timing.first_word.unwrap_or_default(),
                 now - asked
             );

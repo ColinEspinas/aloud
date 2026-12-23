@@ -12,10 +12,10 @@ use super::ConfigOption;
 use std::{fmt::Write as _, time::Duration};
 
 /// How much an agent remembers when a copy is made, in tokens. Claude's
-/// shortens at 367 000 by itself. Under this it answers a quarter of a second
-/// sooner than at twice as much, and reads it all again in some four seconds
-/// when it must.
-const LONG: u64 = 100_000;
+/// shortens at 367 000 by itself, and answers half a second sooner under
+/// this. A little sooner still under 100 000, which is some five minutes of
+/// looking at the screen: what was said is lost to a summary that often.
+const LONG: u64 = 180_000;
 /// The part of what an agent can remember that it is made at, for one that
 /// remembers less.
 const PART: (u64, u64) = (6, 10);
@@ -191,8 +191,8 @@ mod tests {
     fn a_conversation_is_long_well_before_the_agent_shortens_it() {
         // Claude's, by itself at 367 000 of 1 000 000, and at 167 000 of
         // 200 000.
-        assert!(!is_long(99_999, 1_000_000) && is_long(100_000, 1_000_000));
-        assert!(!is_long(99_999, 200_000) && is_long(100_000, 200_000));
+        assert!(!is_long(179_999, 1_000_000) && is_long(180_000, 1_000_000));
+        assert!(!is_long(119_999, 200_000) && is_long(120_000, 200_000));
         assert!(!is_long(59_999, 100_000) && is_long(60_000, 100_000));
     }
 

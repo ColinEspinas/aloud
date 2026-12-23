@@ -523,7 +523,7 @@ impl Machine for Still {
 }
 
 #[test]
-fn the_screen_is_looked_at_in_the_first_silence_and_again_when_it_changed() {
+fn the_screen_is_looked_at_from_the_first_word_and_again_when_it_changed() {
     for changes in [false, true] {
         let mut tried = Tried::new(|_, line| prompted(line, || whole(line)));
         let machine = Arc::new(Still::default());
@@ -537,6 +537,7 @@ fn the_screen_is_looked_at_in_the_first_silence_and_again_when_it_changed() {
             tried.settles();
         };
         heard(&mut tried, Heard::Started);
+        assert_eq!(machine.read.load(Ordering::SeqCst), 1);
         heard(&mut tried, Heard::Partly("What is there?".into()));
         assert_eq!(machine.read.load(Ordering::SeqCst), 1);
         // Nothing leaves before they are done, nor is shown to be done.

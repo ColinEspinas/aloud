@@ -419,6 +419,9 @@ const SILENT: Duration = Duration::from_millis(700);
 /// How often it is seen whether the user left for long enough. By the clock:
 /// the computer may have slept.
 const LOOKED_AT: Duration = Duration::from_secs(30);
+/// How long a look taken as someone began to speak does for the next time: a
+/// room that isn't quiet doesn't have the screen looked at all along.
+const BEGAN: Duration = Duration::from_secs(2);
 
 /// The turns of the sentences tried are far above the conversation's: the
 /// two are never taken for one another.
@@ -493,6 +496,8 @@ struct Running {
     asked: Option<String>,
     /// The looks that haven't been answered: the last one is waited for.
     looks: usize,
+    /// When it was last looked at as they began to speak.
+    began: Option<Instant>,
     /// How the agent was told to answer.
     told_how: instructions::Told,
     /// The user's hands are watched, for the agent to give way to them.
@@ -566,6 +571,7 @@ impl Running {
             finished: None,
             asked: None,
             looks: 0,
+            began: None,
             told_how: instructions::Told::default(),
             watching: false,
             consent: Consent::default(),
@@ -1137,10 +1143,26 @@ impl Running {
                     Heard::Said { .. } => Some(false),
                     _ => None,
                 };
-                let silent = matches!(heard, Heard::Partly(_));
+                // From their first word, and in each silence after it.
+                let ahead = match &heard {
+                    Heard::Started => {
+                        log::info!("heard: someone begins to speak");
+                        self.began.is_none_or(|began| now - began >= BEGAN)
+                    }
+                    Heard::Partly(_) => true,
+                    Heard::Said { text, deciphered_in } => {
+                        let what = if text.trim().is_empty() { "it was no words" } else { "they are done" };
+                        log::info!("heard: {what}, deciphered in {deciphered_in:?}");
+                        false
+                    }
+                    _ => false,
+                };
+                if hold == Some(true) && ahead {
+                    self.began = Some(now);
+                }
                 self.tell_reached();
                 let acts = self.talk.heard(heard, now);
-                if silent {
+                if ahead {
                     self.looks_ahead();
                 }
                 if let (Some(hold), Some(doer)) = (hold, &self.doer) {
@@ -1557,9 +1579,10 @@ impl Running {
         }
     }
 
-    /// Looks at the screen in a silence of the user, in case they are done:
-    /// it is looked at again once they are, which takes a moment only when it
-    /// is still the same. The agent isn't given anything before.
+    /// Looks at the screen as the user begins to speak, and in each of their
+    /// silences, in case they are done: it is looked at again once they are,
+    /// which takes a moment only when little of it changed. The agent isn't
+    /// given anything before.
     fn looks_ahead(&mut self) {
         if let Some(doer) = &self.doer
             && self.settings.acts
@@ -1627,6 +1650,7 @@ impl Running {
         }
         match &mut self.session {
             Some(session) => {
+                self.talk.leaves(Instant::now());
                 if let Err(error) = session.send(message) {
                     log::warn!("agent: couldn't be written to: {error}");
                 }

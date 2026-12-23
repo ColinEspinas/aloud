@@ -355,19 +355,25 @@ impl Looker {
                 })
             });
             let (mut elements, selected) = reading.join().unwrap_or_default();
+            let (told, named) = (start.elapsed(), elements.len());
             if let Some(front) = &front {
                 let pixels = taken.as_ref().ok().and_then(Option::as_ref);
                 let of = (display.area, display.scale);
                 let read = self.reader.read(machine, pixels, of, front.area, &elements);
                 elements.extend(read);
             }
+            log::info!(
+                "screen: {named} elements told in {told:?}, {} more read in the picture in {:?}",
+                elements.len() - named,
+                start.elapsed() - told
+            );
             let gone = || Some(Err(Trouble("The picture failed.".into())));
             (elements, selected, made.join().unwrap_or_else(|_| gone()), quiet)
         });
         let read = start.elapsed();
         let left_out = elements.len().saturating_sub(MOST);
         let elements = self.numbered(front.as_ref().map(|front| front.id), chosen(elements));
-        log::debug!(
+        log::info!(
             "screen: looked in {read:?}, {} elements, {} KB",
             elements.len(),
             picture

@@ -1136,12 +1136,13 @@ fn a_long_text_stops_where_the_user_presses_a_key() {
     }
     tried.hands(1, 1);
     std::thread::sleep(Duration::from_millis(100));
-    let written = tried.done().len();
-    assert!(written < 8, "{written} pieces");
     tried.hands(5000, 1);
     let (told, _) = tried.outcome().next.expect("it is told");
-    assert!(told.contains("characters were written"), "{told}");
-    assert_eq!(tried.done().len(), written);
+    // The piece that was on its way is written whole, however long it takes.
+    let written = tried.done().len();
+    assert!(written < 8, "{written} pieces");
+    let characters = format!("only its first {} characters were written", written * PIECE);
+    assert!(told.contains(&characters), "{told}: {written} pieces");
 
     // What they say meanwhile leaves the rest for later.
     tried.doer.begin(Request::default());

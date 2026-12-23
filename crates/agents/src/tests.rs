@@ -1265,7 +1265,7 @@ fn a_long_conversation_goes_on_in_a_copy_made_shorter_meanwhile() {
     let mut acp = long_one();
     remembers(&mut acp, "s1", 99_000);
     assert_eq!(acp.tidy(false), (false, vec![]));
-    remembers(&mut acp, "s1", 101_000);
+    remembers(&mut acp, "s1", 181_000);
     // Not while the user is about to ask something, or the agent answers.
     assert_eq!(acp.tidy(true), (false, vec![]));
     let (first, ..) = only(&acp.prompt("Hello".into()));
@@ -1308,7 +1308,7 @@ fn a_long_conversation_goes_on_in_a_copy_made_shorter_meanwhile() {
     assert_eq!(asked["sessionId"], json!("s1"));
     assert_eq!(writes(&mut acp, "s1", "It's noon.").events.len(), 1);
     assert_eq!(writes(&mut acp, "s2", "Compacted."), Reading::default());
-    remembers(&mut acp, "s1", 104_000);
+    remembers(&mut acp, "s1", 184_000);
     remembers(&mut acp, "s2", 9_000);
     said_of(&mut acp, "s2", compacts("completed"));
     assert_eq!(acp.read(&answer(&shortens, json!({ "stopReason": "end_turn" })).to_string()), Reading::default());

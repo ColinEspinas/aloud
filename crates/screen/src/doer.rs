@@ -1942,6 +1942,7 @@ impl Working {
     fn look_again(&mut self) -> Done<View> {
         /// What a window says of itself may change where nothing is seen to.
         const FRESH: Duration = Duration::from_secs(20);
+        let start = Instant::now();
         let kept = self.view.as_ref().filter(|view| {
             view.taken.elapsed() < FRESH
                 && view.part.is_none()
@@ -1963,6 +1964,7 @@ impl Working {
         // A cursor that moved is little to see.
         let selected = kept.front.as_ref().and_then(|front| self.machine.selected(front.id));
         let view = View { pointer: self.machine.pointer(), selected, silent: self.machine.silent(), ..kept };
+        log::info!("screen: as it was, seen again in {:?}", start.elapsed());
         self.view = Some(view.clone());
         Ok(view)
     }
