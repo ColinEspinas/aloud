@@ -10,6 +10,9 @@
 //!   the agent is given. Its instructions go with it to an agent that takes
 //!   some, and before the first message to one that doesn't;
 //! - `session/prompt` for each message;
+//! - `_session/steering` for what the user says during a turn, to an agent
+//!   that takes it: it reads it between two of its tools, and none is
+//!   stopped;
 //! - `session/cancel` when the user stops the turn.
 //!
 //! What the agent says that is used: `session/update` notifications (text
@@ -44,6 +47,8 @@ enum Asked {
     Initialize,
     NewSession,
     Prompt,
+    /// What the user said during a turn.
+    Steer(String),
     SetOption,
     /// The session's model, as the older `session/set_model` sets it.
     SetModel(String),
@@ -85,6 +90,8 @@ pub struct Acp {
     options: Vec<ConfigOption>,
     /// The agent takes pictures.
     pictures: bool,
+    /// It takes what the user says during a turn.
+    steers: bool,
     /// What the tools called in this turn do, by their call: a request to
     /// use one doesn't say it again.
     kinds: HashMap<String, String>,
@@ -112,6 +119,7 @@ impl Acp {
             pending: Vec::new(),
             options: Vec::new(),
             pictures: false,
+            steers: false,
             kinds: HashMap::new(),
             compacts: None,
             compacted: None,
@@ -232,6 +240,13 @@ impl Acp {
         let (_, asked) = self.requests.remove(at);
         if let Some(error) = line.get("error") {
             let why = match asked {
+                Asked::Steer(said) => {
+                    log::warn!("agents: {} couldn't be told during its turn", self.kind.name());
+                    return Reading {
+                        events: vec![Event::TooLate(said)],
+                        replies: Vec::new(),
+                    };
+                }
                 Asked::Initialize => format!(
                     "{} couldn't start: {}",
                     self.kind.name(),
@@ -281,6 +296,10 @@ impl Acp {
                     .pointer("/agentCapabilities/promptCapabilities/image")
                     .and_then(Value::as_bool)
                     .unwrap_or_default();
+                self.steers = result
+                    .pointer("/_meta/steering/supported")
+                    .and_then(Value::as_bool)
+                    .unwrap_or_default();
                 let mut params = json!({
                     "cwd": self.folder,
                     "mcpServers": self.servers,
@@ -320,6 +339,13 @@ impl Acp {
                 };
                 self.session = Some(session.to_string());
                 self.settle_with(session_options(result))
+            }
+            Asked::Steer(said) => {
+                let taken = result.get("outcome").and_then(Value::as_str) == Some("injected");
+                Reading {
+                    events: if taken { Vec::new() } else { vec![Event::TooLate(said)] },
+                    replies: Vec::new(),
+                }
             }
             Asked::SetOption => self.settle_with(options_of(result.get("configOptions"))),
             Asked::SetModel(model) => {
@@ -455,6 +481,15 @@ impl Acp {
                 });
                 named.into_iter().chain(tool_ended(&id, update)).collect()
             }
+            Some("notice") => {
+                // What follows its title may be an address of the user's.
+                let title = text_of(update.get("title"));
+                match update.get("severity").and_then(Value::as_str) {
+                    Some("info") => log::info!("agents: {}: {title}", self.kind.name()),
+                    _ => log::warn!("agents: {}: {title}", self.kind.name()),
+                }
+                Vec::new()
+            }
             Some("config_option_update") => {
                 return options_of(update.get("configOptions"))
                     .map(Event::Options)
@@ -476,8 +511,10 @@ impl Acp {
             "clientCapabilities": {
                 "fs": { "readTextFile": false, "writeTextFile": false },
                 "terminal": false,
-                // It tells when it compacts, and always how that ended.
-                "session": { "compaction": {} },
+                // It tells when it compacts, and always how that ended. And what
+                // its program has to say it tells apart from its own words, which
+                // are read out.
+                "session": { "compaction": {}, "notices": {} },
                 // The application runs a sign-in in a terminal of the system's,
                 // for the agents that say which.
                 "auth": { "terminal": true },
@@ -495,6 +532,23 @@ impl Acp {
             return Vec::new();
         }
         vec![self.send_prompt(message)]
+    }
+
+    /// The lines that give the agent what the user `said` during its turn, as
+    /// it is `told`, without stopping anything. `None` when it can't be: it
+    /// takes none, or has no turn under way.
+    pub fn steer(&mut self, told: String, said: String) -> Option<Vec<String>> {
+        let session = self.session.clone()?;
+        if !self.steers || !self.under_way() {
+            return None;
+        }
+        let params = json!({
+            "sessionId": session,
+            "prompt": [{ "type": "text", "text": told }],
+            // Its turn may end first: it is then given as any other message.
+            "_meta": { "steering": { "idleBehavior": "promptRequired" } },
+        });
+        Some(vec![self.request(Asked::Steer(said), "_session/steering", params)])
     }
 
     /// The lines that ask the agent to stop the turn under way, keeping

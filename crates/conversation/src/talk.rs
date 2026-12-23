@@ -2,14 +2,23 @@
 //!
 //! It is told what happens and answers with what is to be done, a list of
 //! [`Act`]. The user comes first: what they say stops the voice, and
-//! replaces what the agent was doing.
+//! replaces the answer the agent was giving.
 //!
-//! But not while the agent compacts what it remembers. Stopped then, it has
+//! But not what it is doing. While it runs a tool, or does steps on the
+//! screen, a word of approval changes nothing. Anything else is told to it at
+//! once, with nothing stopped or dropped: the agent knows whether that
+//! changes its task.
+//!
+//! Nor while the agent compacts what it remembers. Stopped then, it has
 //! it all to do again at the next message, which the user, who hears
 //! nothing, stops by speaking again: it never answers. What they say
 //! meanwhile is kept, and given to it once its turn is over.
 
-use crate::approval::{self, Verdict};
+use crate::{
+    acting,
+    approval::{self, Verdict},
+    writing::{self, Writing, Written},
+};
 use agents::{Answer, Ask, Event, Question, Said};
 use speech::{Language, hearing::Heard, pieces::Pieces, voices::Failure};
 use std::time::{Duration, Instant};
@@ -21,8 +30,10 @@ pub enum Act {
     Prompt(String),
     /// Ask the agent to stop.
     Cancel,
-    /// Do none of the steps it wrote that are left, without stopping it.
+    /// Set aside the steps it wrote that are left, without stopping it.
     Hold,
+    /// Tell it what is next while it acts, without stopping anything.
+    Meanwhile,
     Answer(Question, Answer),
     /// Open what the voice needs: it speaks soon.
     Warm,
@@ -37,6 +48,8 @@ pub enum Act {
     Resume,
     /// The voice asked for can't speak, for this: this computer's does.
     FallBack(Failure),
+    /// The user said to answer in writing from now on, or aloud.
+    Writes(bool),
 }
 
 /// Who a line of the conversation is by.
@@ -112,6 +125,8 @@ pub struct View {
     /// The agent compacts what it remembers: that is what it is busy with.
     pub compacting: bool,
     pub timing: Timing,
+    /// What is answered in writing.
+    pub written: Option<Written>,
 }
 
 /// What a request of the user's completes: another that was cut short, or
@@ -120,9 +135,8 @@ pub struct View {
 pub struct Follows {
     pub cut: bool,
     pub question: Option<String>,
-    /// The agent wrote steps without knowing of it, which weren't done for
-    /// it to know first.
-    pub undone: bool,
+    /// The agent had done a part of the one that was cut.
+    pub midway: bool,
 }
 
 /// The conversation.
@@ -131,8 +145,17 @@ pub struct Talk {
     pieces: Pieces,
     /// The turn being said, or the next to be.
     turn: u64,
-    /// The pieces of the turn, for another voice to say them again.
+    /// The pieces of the turn, for another voice to say them again, and
+    /// where each begins in what the agent wrote.
     said: Vec<String>,
+    starts: Vec<usize>,
+    /// The one the voice is in.
+    reached: usize,
+    /// Where it was, when the user cut it off.
+    unsaid: Option<usize>,
+    writing: Writing,
+    /// The rest of what is written is there for the asking.
+    offers: bool,
     /// What the voice was saying when the user started to speak: what is
     /// left of it in the microphone may be taken for the user's words.
     overlapped: String,
@@ -153,8 +176,13 @@ pub struct Talk {
     next: Option<String>,
     /// That is so of what is next.
     kept: bool,
-    /// Steps weren't done, for what is kept to be known first.
-    undone: bool,
+    /// The agent was told something during its turn, which may prove to be
+    /// over.
+    steered: bool,
+    /// It has steps to do on the screen.
+    at_steps: bool,
+    /// It did something of what it was asked.
+    did: bool,
     /// Since when the agent compacts what it remembers, and whether the
     /// user, who spoke meanwhile, was told so.
     compacting: Option<Instant>,
@@ -186,6 +214,11 @@ impl Default for Talk {
             pieces: Pieces::default(),
             turn: 1,
             said: Vec::new(),
+            starts: Vec::new(),
+            reached: 0,
+            unsaid: None,
+            writing: Writing::default(),
+            offers: false,
             overlapped: String::new(),
             sounded: false,
             ended: false,
@@ -197,7 +230,9 @@ impl Default for Talk {
             cancelled: false,
             next: None,
             kept: false,
-            undone: false,
+            steered: false,
+            at_steps: false,
+            did: false,
             compacting: None,
             excused: false,
             tools: 0,
@@ -237,6 +272,7 @@ impl Talk {
                 .map(|(question, ask)| (ask.clone(), question.offers_always())),
             compacting: self.compacting.is_some(),
             timing: self.timing,
+            written: self.writing.view(self.listens()),
         }
     }
 
@@ -247,7 +283,7 @@ impl Talk {
             Status::Asking
         } else if self.working && self.yielding {
             Status::Yielding
-        } else if self.speaking && self.sounded {
+        } else if self.speaking && self.sounded || self.writes_now() {
             Status::Speaking
         } else if self.working && (self.tools > 0 || self.acting) {
             Status::Working
@@ -265,6 +301,16 @@ impl Talk {
         } else {
             Status::Starting
         }
+    }
+
+    /// Whether it is in the middle of an answer given in writing.
+    fn writes_now(&self) -> bool {
+        !self.reads
+            && self.listens()
+            && self.writing.is_shown()
+            && self.lines[..self.end()]
+                .last()
+                .is_some_and(|line| line.by == By::Agent && line.going)
     }
 
     /// Where the next line goes: what the user is saying stays the last.
@@ -304,6 +350,7 @@ impl Talk {
             turn: self.turn + 1,
             ready: self.ready,
             muted: self.muted,
+            writing: self.writing.anew(),
             ..Self::default()
         }
     }
@@ -320,9 +367,16 @@ impl Talk {
 
     /// The voice is silent from now on, and the next turn is another.
     fn hush(&mut self) -> Act {
-        self.turn += 1;
         self.pieces = Pieces::default();
+        self.writing.flushed();
+        self.silence()
+    }
+
+    /// The same, in the middle of a sentence of the agent's.
+    fn silence(&mut self) -> Act {
+        self.turn += 1;
         self.said.clear();
+        self.starts.clear();
         self.sounded = false;
         self.ended = false;
         self.speaking = false;
@@ -346,6 +400,7 @@ impl Talk {
             Heard::Started => {
                 self.line(By::User, "", true);
                 self.hearing = true;
+                self.unsaid = None;
                 self.knowing = self.noticed(now);
                 self.overlapped = if self.speaking && self.sounded {
                     approval::plain(&self.said.join(" "))
@@ -357,13 +412,19 @@ impl Talk {
             }
             Heard::Partly(text) => {
                 let words = worded(&text);
+                let stays = writing::may_leave_it(&text) || !text.trim().contains(' ');
+                let along = self.listens() && approval::may_go_along(&text);
                 if let Some(line) = self.user_line() {
                     line.text = text;
                 }
                 // These are words: what was being said is over.
-                if words && self.speaking {
+                if words && self.speaking && !along {
+                    self.unsaid = self.voice_is_at();
                     vec![self.hush()]
                 } else {
+                    if words && !stays {
+                        self.writing.put_away();
+                    }
                     Vec::new()
                 }
             }
@@ -406,6 +467,19 @@ impl Talk {
     /// Takes in a message of the user's, who was `knowing` of the question
     /// when they began it.
     fn take(&mut self, text: String, knowing: bool, now: Instant) -> Vec<Act> {
+        // These are for the application itself.
+        if let Some(writes) = writing::switches(&text)
+            && writes == self.reads
+        {
+            let mut acts = vec![Act::Writes(writes)];
+            acts.extend(self.writes(writes));
+            return acts;
+        }
+        if self.offers && self.question.is_none() && writing::asks_for_more(&text) {
+            self.offers = false;
+            self.writing.shows_more();
+            return Vec::new();
+        }
         let question = self.last_question();
         self.line(By::User, text.clone(), false);
         let verdict = approval::verdict(&text).filter(|_| !approval::stops(&text));
@@ -431,20 +505,33 @@ impl Talk {
         if approval::stops(&text) {
             return self.stop();
         }
+        let at_work = self.listens() && self.compacting.is_none();
+        if at_work && question.is_none() && self.question.is_none() && approval::goes_along(&text) {
+            return Vec::new();
+        }
+        self.writing.put_away();
         if self.compacting.is_some() {
             return self.keep(text, question);
         }
+        // One of the agent's own questions ends with its turn: they said
+        // something else than an answer.
+        let asked = self.question.as_ref().is_some_and(|(question, _)| !acting::is_own(question));
+        if at_work && !asked && (self.tools > 0 || self.at_steps) {
+            return self.meanwhile(text);
+        }
         self.asked_at = Some(now);
         self.timing = Timing::default();
+        // One that was stopped isn't gone on with.
+        let cut = if self.working {
+            !self.cancelled || self.next.is_some()
+        } else {
+            self.next.is_some() && self.follows.cut
+        };
+        self.did &= cut;
         self.follows = Follows {
-            // One that was stopped isn't gone on with.
-            cut: if self.working {
-                !self.cancelled || self.next.is_some()
-            } else {
-                self.next.is_some() && self.follows.cut
-            },
+            cut,
             question,
-            undone: false,
+            midway: self.did,
         };
         self.kept = false;
         self.then(text);
@@ -452,6 +539,38 @@ impl Talk {
         if self.working {
             acts.extend(self.cancel());
         }
+        acts.extend(self.give(now));
+        acts
+    }
+
+    /// Takes in what the user said while the agent acts: it is told, and goes
+    /// on or not.
+    fn meanwhile(&mut self, text: String) -> Vec<Act> {
+        self.follows = Follows {
+            cut: true,
+            ..Follows::default()
+        };
+        self.close_question();
+        self.kept = true;
+        self.then(text);
+        vec![self.hush(), Act::Meanwhile]
+    }
+
+    /// What is next, to be told to the agent during its turn.
+    pub fn steers(&mut self, now: Instant) -> Option<String> {
+        let text = self.next.take()?;
+        self.given(now);
+        self.steered = true;
+        Some(text)
+    }
+
+    /// The agent can't be told `text` during its turn: it is stopped, and
+    /// told after.
+    pub fn cuts(&mut self, text: String, now: Instant) -> Vec<Act> {
+        self.steered = false;
+        self.follows.midway = self.did;
+        self.then(text);
+        let mut acts: Vec<Act> = self.cancel().into_iter().collect();
         acts.extend(self.give(now));
         acts
     }
@@ -480,9 +599,9 @@ impl Talk {
 
     /// What was next is given to the agent.
     fn given(&mut self, now: Instant) {
-        let undone = std::mem::take(&mut self.undone);
-        self.follows.cut |= undone;
-        self.follows.undone = undone;
+        self.writing.begins(!self.reads);
+        self.offers = false;
+        self.unsaid = None;
         if std::mem::take(&mut self.kept) {
             // How long it takes to answer is counted from here.
             self.asked_at = Some(now);
@@ -510,32 +629,39 @@ impl Talk {
                 "One moment, I'm tidying up my memory. I'll answer you right after.",
                 "Un instant, je range ma mémoire. Je vous réponds juste après.",
             );
-            acts.extend(self.say(excuse.into()));
+            if self.reads {
+                acts.extend(self.say(excuse.into()));
+            } else {
+                self.writing.parts();
+                self.writing.adds(excuse);
+                self.writing.parts();
+                self.writing.flushed();
+            }
         }
         acts
     }
 
-    /// Whether the user said something the agent is only told once its turn
-    /// is over: what it does until then, it does without knowing.
-    pub fn keeps(&self) -> bool {
-        self.listens() && self.next.is_some()
+    /// Whether the user is speaking.
+    pub fn hears(&self) -> bool {
+        self.hearing
     }
 
-    /// Takes in that a step isn't done, for what is kept to be known first.
-    pub fn undone(&mut self) {
-        self.undone = true;
+    /// Takes in whether the agent has steps to do on the screen.
+    pub fn at_steps(&mut self, at_steps: bool) {
+        self.at_steps = at_steps;
+        self.did |= at_steps;
     }
 
     /// What is kept, for it to be given with what came of the agent's
     /// steps, which it was to go on from.
     pub fn joins(&mut self, now: Instant) -> Option<String> {
-        if !self.keeps() || self.hearing {
+        if !self.listens() || self.hearing {
             return None;
         }
-        let text = self.next.take();
+        let text = self.next.take()?;
         self.given(now);
         self.follows.cut = true;
-        text
+        Some(text)
     }
 
     /// Takes in that the agent compacts what it remembers, or is done.
@@ -601,6 +727,7 @@ impl Talk {
         self.cancelled = true;
         self.compacted();
         self.tools = 0;
+        self.at_steps = false;
         self.acting = false;
         self.yielding = false;
         for line in &mut self.lines {
@@ -615,7 +742,8 @@ impl Talk {
     /// Stops the voice and the agent.
     pub fn stop(&mut self) -> Vec<Act> {
         self.next = None;
-        self.undone = false;
+        self.steered = false;
+        self.writing.put_away();
         let mut acts = vec![self.hush()];
         if self.working {
             acts.extend(self.cancel());
@@ -624,6 +752,45 @@ impl Talk {
             acts.push(Act::Cancel);
         }
         acts
+    }
+
+    /// Takes in which piece of what it was given the voice is in.
+    pub fn reaches(&mut self, piece: usize) {
+        self.reached = piece;
+    }
+
+    /// Where the voice is in what the agent wrote: at the beginning of what
+    /// it is saying.
+    fn voice_is_at(&self) -> Option<usize> {
+        let last = self.starts.len().checked_sub(1)?;
+        let at = if self.sounded { self.reached.min(last) } else { 0 };
+        self.speaking.then(|| self.starts[at])
+    }
+
+    /// Whether the rest of what is written can be asked for.
+    pub fn offers(&mut self, offers: bool) {
+        self.offers = offers;
+    }
+
+    /// Answers in writing from now on, or aloud. The answer under way goes on
+    /// the other way: a sentence the voice is cut in is written whole, one
+    /// that is being written is so to its end.
+    pub fn writes(&mut self, writes: bool) -> Vec<Act> {
+        if writes != self.reads {
+            return Vec::new();
+        }
+        self.reads = !writes;
+        if writes {
+            let from = self.unsaid.take().or_else(|| self.voice_is_at());
+            self.writing.written_from(from.unwrap_or(self.writing.cut()));
+            return vec![self.silence()];
+        }
+        self.writing.said();
+        if self.working {
+            vec![Act::Warm]
+        } else {
+            Vec::new()
+        }
     }
 
     /// Answers what the agent asked.
@@ -692,6 +859,15 @@ impl Talk {
                 return acts;
             }
             Event::Compacting(going) => return self.compacts(going, now),
+            Event::TooLate(text) => {
+                // Unless they stopped it all since.
+                if !std::mem::take(&mut self.steered) {
+                    return Vec::new();
+                }
+                self.kept = true;
+                self.then(text);
+                return self.give(now);
+            }
             Event::Asked(..) | Event::Options(_) | Event::Logins(_) | Event::Ready => {
                 return Vec::new();
             }
@@ -724,12 +900,14 @@ impl Talk {
                     _ if text.trim().is_empty() => {}
                     _ => {
                         self.line(By::Agent, text.trim_start(), true);
+                        self.writing.parts();
                     }
                 }
-                self.pieces
-                    .push(&text)
+                self.writing.adds(&text);
+                let pieces = self.pieces.push(&text);
+                pieces
                     .into_iter()
-                    .flat_map(|piece| self.say(piece))
+                    .flat_map(|piece| self.is_whole(piece))
                     .collect()
             }
             Said::ToolCalled { id, name, .. } => {
@@ -737,6 +915,7 @@ impl Talk {
                 let acts = self.flush();
                 self.end_agent_line();
                 self.tools += 1;
+                self.did = true;
                 self.line(By::Tool, name, true).id = id;
                 acts
             }
@@ -794,6 +973,7 @@ impl Talk {
             return Vec::new();
         }
         self.working = false;
+        self.at_steps = false;
         self.acting = false;
         self.yielding = false;
         self.close_question();
@@ -825,7 +1005,7 @@ impl Talk {
     /// The agent's program is gone, and why.
     pub fn agent_gone(&mut self, why: String) -> Vec<Act> {
         self.next = None;
-        self.undone = false;
+        self.steered = false;
         self.cancelled = false;
         self.compacted();
         self.notice(why);
@@ -838,19 +1018,35 @@ impl Talk {
 
     /// What is written and not said yet is said.
     fn flush(&mut self) -> Vec<Act> {
-        match self.pieces.finish() {
-            Some(piece) => self.say(piece),
+        let acts = match self.pieces.finish() {
+            Some(piece) => self.is_whole(piece),
+            None => Vec::new(),
+        };
+        self.writing.flushed();
+        acts
+    }
+
+    /// Takes in that a piece of what the agent writes is whole.
+    fn is_whole(&mut self, piece: String) -> Vec<Act> {
+        match self.writing.piece(&piece) {
+            Some(start) => self.say_from(start, piece),
             None => Vec::new(),
         }
     }
 
     fn say(&mut self, text: String) -> Vec<Act> {
+        self.say_from(self.writing.cut(), text)
+    }
+
+    /// Says `text`, that begins at `start` in what the agent wrote.
+    fn say_from(&mut self, start: usize, text: String) -> Vec<Act> {
         if !self.reads {
             return Vec::new();
         }
         self.speaking = true;
         self.ended = false;
         self.said.push(text.clone());
+        self.starts.push(start);
         vec![Act::Say {
             turn: self.turn,
             text,
@@ -900,6 +1096,7 @@ impl Talk {
         if self.ended {
             self.sounded = false;
             self.said.clear();
+            self.starts.clear();
         }
     }
 
@@ -917,10 +1114,10 @@ impl Talk {
             self.speaking = false;
             return Vec::new();
         }
-        let again = if self.sounded {
-            Vec::new()
+        let (again, starts) = if self.sounded {
+            Default::default()
         } else {
-            std::mem::take(&mut self.said)
+            (std::mem::take(&mut self.said), std::mem::take(&mut self.starts))
         };
         let ended = self.ended;
         // A turn of its own: what is left of the one that failed is not
@@ -932,8 +1129,8 @@ impl Talk {
             Act::FallBack(why.clone()),
             Act::Hush { turn: self.turn },
         ];
-        for text in again {
-            acts.extend(self.say(text));
+        for (text, start) in again.into_iter().zip(starts) {
+            acts.extend(self.say_from(start, text));
         }
         self.ended = ended;
         if ended && self.speaking {

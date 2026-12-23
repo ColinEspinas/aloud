@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/agents", "crates/app", "crates/conversation", "crates/fndn", "crates/screen", "crates/speech"]
+members = ["crates/agents", "crates/app", "crates/companion", "crates/conversation", "crates/fndn", "crates/screen", "crates/speech"]
 
 [workspace.package]
 version = "0.1.0"
@@ -10,6 +10,7 @@ publish = false
 
 [workspace.dependencies]
 fndn = { path = "crates/fndn" }
+companion = { path = "crates/companion" }
 speech = { path = "crates/speech" }
 
 conversation = { path = "crates/conversation" }
@@ -40,6 +41,10 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 opt-level = 2
+
+# It draws a picture a frame: slow, it isn't fluid, nor quick to test.
+[profile.dev.package.companion]
+opt-level = 3
 
 [profile.release]
 strip = "debuginfo"

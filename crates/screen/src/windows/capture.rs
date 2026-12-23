@@ -20,7 +20,7 @@ use windows::{
         UI::{
             HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
             WindowsAndMessaging::{
-                EnumWindows, GetWindowDisplayAffinity, IsWindowVisible, MONITORINFOF_PRIMARY,
+                EnumWindows, GetWindowDisplayAffinity, GetWindowRect, IsWindowVisible, MONITORINFOF_PRIMARY,
                 SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
             },
         },
@@ -92,6 +92,19 @@ fn ours() -> Vec<HWND> {
     // SAFETY: the list outlives the call, which alone uses it.
     let _ = unsafe { EnumWindows(Some(each), LPARAM(&raw mut found as isize)) };
     found
+}
+
+/// Where they are.
+pub fn our_areas() -> Vec<Area> {
+    let mut areas = Vec::new();
+    for window in ours() {
+        let mut rect = RECT::default();
+        // SAFETY: `rect` is written to during the call only.
+        if unsafe { GetWindowRect(window, &mut rect) }.is_ok() {
+            areas.push(area(rect));
+        }
+    }
+    areas
 }
 
 /// The application's windows, left out of what is captured for as long as

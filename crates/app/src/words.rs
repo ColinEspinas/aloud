@@ -27,6 +27,20 @@ pub fn compacting(language: Language) -> &'static str {
     language.pick("Tidying up my memory", "Je range ma mémoire")
 }
 
+/// What it says meanwhile, when that takes long.
+pub fn keep_talking(language: Language) -> &'static str {
+    language.pick("Keep talking, I'm listening", "Parlez toujours, j'écoute")
+}
+
+/// How the answers come, once it was changed.
+pub fn answers(written: bool, language: Language) -> &'static str {
+    if written {
+        language.pick("Answers in writing", "Répond par écrit")
+    } else {
+        language.pick("Answers aloud", "Répond à voix haute")
+    }
+}
+
 /// What a tool does, as it is read: a path or a command is left as it is.
 pub fn tool(name: &str) -> String {
     name.replace('`', "")
@@ -38,16 +52,16 @@ pub fn keys(shortcut: &str) -> String {
     shortcut
         .split('+')
         .map(|key| match (key, mac) {
-            ("ctrl", true) => "⌃",
-            ("shift", true) => "⇧",
-            ("alt", true) => "⌥",
-            ("ctrl", false) => "Ctrl",
-            ("shift", false) => "Shift",
-            ("alt", false) => "Alt",
-            ("space", _) => "Space",
-            (other, _) => other,
+            ("ctrl", true) => "⌃".into(),
+            ("shift", true) => "⇧".into(),
+            ("alt", true) => "⌥".into(),
+            ("ctrl", false) => "Ctrl".into(),
+            ("shift", false) => "Shift".into(),
+            ("alt", false) => "Alt".into(),
+            ("space", _) => "Space".into(),
+            (letter, _) => letter.to_uppercase(),
         })
-        .collect::<Vec<_>>()
+        .collect::<Vec<String>>()
         .join(if mac { "" } else { "+" })
 }
 

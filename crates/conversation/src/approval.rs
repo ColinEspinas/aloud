@@ -76,6 +76,44 @@ const STOP: [&str; 14] = [
     "arrête toi", "arrête ça", "annule", "laisse tomber", "stop stop", "shut up",
 ];
 
+/// What is said to someone at work without asking them anything: it is all
+/// right, or it goes on.
+const ALONG: [&str; 82] = [
+    "ok", "okay", "yes", "yeah", "yep", "sure", "right", "alright", "all right", "good", "great",
+    "nice", "nice one", "cool", "perfect", "awesome", "excellent", "amazing", "lovely", "very good",
+    "looks good", "well done", "good job", "thanks", "thank you", "got it", "i see", "go on",
+    "keep going", "continue", "carry on", "go ahead", "no problem", "take your time", "exactly",
+    "interesting", "wow", "mm", "mmm", "hm", "hmm", "mhm", "uh huh", "oh", "ah", "oui", "ouais",
+    "d accord", "super", "parfait", "génial", "très bien", "bien", "c est bien", "nickel", "top",
+    "impeccable", "merci", "merci beaucoup", "vas y", "allez y", "continuez", "exactement", "voilà",
+    "je vois", "compris", "prends ton temps", "pas de souci", "pas de problème", "intéressant",
+    "bravo", "bien joué", "beau travail", "hum", "euh", "uh", "um", "eh bien", "bon", "ça marche",
+    "ça roule", "très joli",
+];
+
+/// Whether `said` is only that, once or several times. With `begun`, whether
+/// it may still be, once whole.
+fn along(said: &str, begun: bool) -> bool {
+    let after = |rest: &str| rest.is_empty() || rest.starts_with(' ');
+    said.is_empty()
+        || ALONG.iter().any(|one| {
+            begun && one.starts_with(said)
+                || said
+                    .strip_prefix(one)
+                    .is_some_and(|rest| after(rest) && along(rest.trim_start(), begun))
+        })
+}
+
+/// Whether `said`, to an agent at work, changes nothing of what it does.
+pub fn goes_along(said: &str) -> bool {
+    along(&plain(said), false)
+}
+
+/// Whether `said`, that isn't whole, may still change nothing.
+pub fn may_go_along(said: &str) -> bool {
+    along(&plain(said), true)
+}
+
 /// What `said` means as an answer: `None` when it is anything else.
 pub fn verdict(said: &str) -> Option<Verdict> {
     let said = plain(said);
@@ -166,6 +204,24 @@ mod tests {
         ] {
             assert!(!harmless(&ask(kind, input.clone())), "{kind} {input}");
         }
+    }
+
+    #[test]
+    fn a_word_to_someone_at_work_is_told_from_a_request() {
+        for said in [
+            "OK.", "Super, merci !", "Yes, perfect. Go on.", "D'accord, très bien.", "Hmm...",
+            "Oh, nice!", "Vas-y, continue.",
+        ] {
+            assert!(goes_along(said) && may_go_along(said), "{said}");
+        }
+        for said in [
+            "OK, but in the other folder.", "No.", "Wait.", "Attends", "Continue with the second one",
+            "C'est bon.", "Oui mais pas celui-là", "Good question", "Goodbye",
+        ] {
+            assert!(!goes_along(said), "{said}");
+        }
+        assert!(may_go_along("Super, mer") && may_go_along("très"));
+        assert!(!may_go_along("Super, mais"));
     }
 
     #[test]

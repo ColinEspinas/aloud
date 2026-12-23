@@ -4,11 +4,13 @@
 use crate::{
     machine::{Area, Display, Done, Element, Frame, Machine, Pixels, Point, Trouble},
     picture::{self, Jpeg, Sharpness, Sight},
+    quiet::{self, Quiet},
+    reading::{self, Reader},
     script::Target,
 };
 use std::{
     fmt::Write as _,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -46,6 +48,8 @@ pub struct View {
     pub picture: Option<Arc<Jpeg>>,
     /// The part of the screen the picture is of, when it isn't all of it.
     pub part: Option<Area>,
+    /// Where there is room to write something on it.
+    pub quiet: Option<Quiet>,
 }
 
 impl View {
@@ -134,6 +138,9 @@ impl View {
         if self.elements.is_empty() {
             told.push_str("This window doesn't name what is in it: go by the picture.\n");
         }
+        if self.elements.iter().any(|one| one.element.role == reading::ROLE) {
+            told.push_str("It says little of what is in it: the words were read in the picture, and may be of a button, a tab or a text.\n");
+        }
         for one in &self.elements {
             let middle = self.sight.from_desktop(one.element.area.middle());
             let _ = write!(told, "#{} {}", one.number, one.element.role);
@@ -195,6 +202,7 @@ pub struct Looker {
     next: u32,
     /// The screen looked at, when the agent chose one.
     chosen: Option<usize>,
+    reader: Reader,
 }
 
 /// What is wanted of a look.
@@ -236,7 +244,8 @@ impl Looker {
             .ok_or_else(|| Trouble("There is no screen to look at.".into()))?;
         let sight = Sight::of(display.area, wanted.sharpness);
         // Both at once: each waits for another program.
-        let (elements, picture) = std::thread::scope(|scope| {
+        let shared = OnceLock::new();
+        let (elements, picture, quiet) = std::thread::scope(|scope| {
             let reading = scope.spawn(|| {
                 let Some(front) = &front else {
                     return Vec::new();
@@ -254,10 +263,35 @@ impl Looker {
                 (pixels.width as i32, pixels.height as i32)
                     == (display.area.width, display.area.height)
             });
-            let picture = wanted
-                .picture
-                .then(|| picture::take(machine, &sight, taken));
-            (reading.join().unwrap_or_default(), picture)
+            let taken: &Done<Option<Pixels>> = shared.get_or_init(|| match taken {
+                None if wanted.picture => machine.pixels(display.area).map(Some),
+                taken => Ok(taken),
+            });
+            let quiet = taken.as_ref().ok().and_then(Option::as_ref).and_then(|pixels| {
+                let around = quiet::Around {
+                    area: display.area,
+                    scale: display.scale,
+                    front: front.as_ref().map(|front| front.area),
+                    pointer,
+                    ours: machine.ours(),
+                };
+                quiet::find(pixels, &around)
+            });
+            let made = scope.spawn(|| {
+                wanted.picture.then(|| match taken {
+                    Ok(taken) => picture::take(machine, &sight, taken.as_ref()),
+                    Err(why) => Err(why.clone()),
+                })
+            });
+            let mut elements = reading.join().unwrap_or_default();
+            if let Some(front) = &front {
+                let pixels = taken.as_ref().ok().and_then(Option::as_ref);
+                let of = (display.area, display.scale);
+                let read = self.reader.read(machine, pixels, of, front.area, &elements);
+                elements.extend(read);
+            }
+            let gone = || Some(Err(Trouble("The picture failed.".into())));
+            (elements, made.join().unwrap_or_else(|_| gone()), quiet)
         });
         let read = start.elapsed();
         let left_out = elements.len().saturating_sub(MOST);
@@ -284,6 +318,7 @@ impl Looker {
             pointer,
             picture: picture.transpose()?.map(Arc::new),
             part: None,
+            quiet,
         })
     }
 

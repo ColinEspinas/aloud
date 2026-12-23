@@ -13,6 +13,7 @@ pub mod instructions;
 pub mod settings;
 mod subtitles;
 pub mod talk;
+pub mod writing;
 
 pub use engine::{Command, Engine};
 pub use settings::Settings;

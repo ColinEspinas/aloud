@@ -44,8 +44,7 @@ impl How {
     pub const SHOW: Self = over(150, 0.25, 0.1, 0.25, 1.);
     pub const HIDE: Self = over(110, 0.23, 1., 0.32, 1.);
     pub const LEAVE: Self = over(160, 0.23, 1., 0.32, 1.);
-    /// The ball, when its size changes, when it leaves, when it comes home.
-    pub const BALL: Self = spring(0.42, 0.66);
+    /// The ball, when it leaves, when it comes home.
     pub const AWAY: Self = over(460, 0.77, 0., 0.175, 1.);
     pub const BACK: Self = over(400, 0.77, 0., 0.175, 1.);
 }
@@ -147,6 +146,19 @@ impl Value {
         }
     }
 
+    /// What it is measured from moved: its whole course is shifted by `by`, and
+    /// it goes on as it was.
+    pub fn shift(&mut self, by: f32) {
+        self.at += by;
+        if let Some(way) = &mut self.way {
+            way.from += by;
+            way.to += by;
+        }
+        if let Some((to, ..)) = &mut self.next {
+            *to += by;
+        }
+    }
+
     /// Pushes it, `speed` a second more: it comes back to where it was going.
     pub fn push(&mut self, speed: f32, how: How, now: Instant) {
         self.settle(now);
@@ -243,8 +255,8 @@ mod tests {
         let start = Instant::now();
         let mut often = Value::new(0.);
         let mut once = Value::new(0.);
-        often.go(1., How::BALL, start);
-        once.go(1., How::BALL, start);
+        often.go(1., How::POP, start);
+        once.go(1., How::POP, start);
         for frame in 0..30u16 {
             often.value(later(start, f32::from(frame) * 0.01));
         }

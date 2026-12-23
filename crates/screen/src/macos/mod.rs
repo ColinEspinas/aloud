@@ -14,10 +14,14 @@ mod elements;
 mod frames;
 mod hands;
 mod input;
+mod reading;
 
-use crate::machine::{
-    Area, Button, Chord, Display, Done, Element, Frame, Hands, Handling, Machine, Modifier, Pixels,
-    Point,
+use crate::{
+    machine::{
+        Area, Button, Chord, Display, Done, Element, Frame, Hands, Handling, Machine, Modifier,
+        Pixels, Point,
+    },
+    reading::Word,
 };
 use dispatch2::DispatchQueue;
 use objc2::{MainThreadMarker, rc::autoreleasepool};
@@ -99,6 +103,10 @@ impl Machine for Computer {
 
     fn ours(&self) -> Vec<Area> {
         autoreleasepool(|_| frames::ours())
+    }
+
+    fn read(&self, _: &Pixels, area: Area, _: f32) -> Vec<Vec<Word>> {
+        autoreleasepool(|_| reading::read(area))
     }
 
     fn frames(&self) -> Vec<Frame> {

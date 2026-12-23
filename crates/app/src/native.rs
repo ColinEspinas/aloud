@@ -17,7 +17,19 @@ mod system;
 mod system;
 
 use screen::machine::Area;
-pub use system::{Native, pointer, pressing, screens};
+pub use system::{Native, is_down, pointer, pressing, screens};
+
+/// Whether something can be written over the screen here. Where it can't,
+/// what is answered in writing is under the pill.
+pub const WRITES_ON_SCREEN: bool = cfg!(any(windows, target_os = "macos"));
+
+/// A key looked at while something written is shown, and only then. It isn't
+/// taken from the program the user is in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Key {
+    Escape,
+    Down,
+}
 
 /// The system it runs on, and its version when it says it.
 pub fn system() -> String {
@@ -30,14 +42,6 @@ pub fn system() -> String {
     {
         std::env::consts::OS.into()
     }
-}
-
-/// A key looked at while something written is shown, and only then. It isn't
-/// taken from the program the user is in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Key {
-    Escape,
-    Down,
 }
 
 /// A screen, in its own pixels, or in its points on macOS, which counts

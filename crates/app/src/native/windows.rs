@@ -1,6 +1,6 @@
 //! On Windows.
 
-use super::Screen;
+use super::{Key, Screen};
 use gpui::Window;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use screen::machine::{Area, Point};
@@ -26,7 +26,9 @@ use windows::{
         },
         UI::{
             HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
-            Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON},
+            Input::KeyboardAndMouse::{
+                GetAsyncKeyState, VK_DOWN, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON,
+            },
             Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
             WindowsAndMessaging::{
                 GWL_EXSTYLE, GWL_STYLE, GetCursorPos, GetForegroundWindow, GetSystemMetrics,
@@ -322,6 +324,16 @@ pub fn pressing() -> bool {
         };
         GetAsyncKeyState(i32::from(main.0)) < 0
     }
+}
+
+/// Whether `key` is down now.
+pub fn is_down(key: Key) -> bool {
+    let key = match key {
+        Key::Escape => VK_ESCAPE,
+        Key::Down => VK_DOWN,
+    };
+    // SAFETY: it takes nothing of this program's.
+    unsafe { GetAsyncKeyState(i32::from(key.0)) < 0 }
 }
 
 /// The screens, the main one first.

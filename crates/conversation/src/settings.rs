@@ -3,6 +3,7 @@
 
 use agents::AgentKind;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use speech::voices::Manner;
 use std::{
     collections::BTreeMap,
@@ -42,16 +43,13 @@ pub enum Pace {
     Fast,
 }
 
-/// How much is read aloud.
+/// How long the answers are.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Reading {
-    /// Short answers, all of them read.
     #[default]
     Short,
     Everything,
-    /// The answers are only written.
-    Nothing,
 }
 
 /// What the ball is made of.
@@ -179,7 +177,8 @@ impl Settings {
         let Ok(text) = std::fs::read(file) else {
             return Self::default();
         };
-        serde_json::from_slice(&text).unwrap_or_else(|error| {
+        let kept = serde_json::from_slice(&text).map(followed);
+        kept.and_then(serde_json::from_value).unwrap_or_else(|error| {
             log::warn!("settings: {} can't be read: {error}", file.display());
             // Kept aside: it is the user's.
             let _ = std::fs::rename(file, file.with_extension("unreadable.json"));
@@ -201,6 +200,19 @@ impl Settings {
     }
 }
 
+/// Settings as they were kept, with those that have changed since put as
+/// they are now.
+fn followed(mut kept: Value) -> Value {
+    // Answers only written were a way of reading them aloud: none of it.
+    if let Some(settings) = kept.as_object_mut()
+        && settings.get("reading").is_some_and(|reading| reading == "nothing")
+    {
+        settings.remove("reading");
+        settings.insert("writes".into(), true.into());
+    }
+    kept
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -220,6 +232,27 @@ mod tests {
         std::fs::write(&file, r#"{ "patience": 700, "hears": "french" }"#).expect("written");
         assert_eq!(Settings::read(&file).patience, 700);
         assert_eq!(Settings::read(&file).agent(), AgentKind::ClaudeCode);
+    }
+
+    #[test]
+    fn answers_that_were_only_written_still_are() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let file = folder.path().join("settings.json");
+        std::fs::write(&file, r#"{ "reading": "nothing", "patience": 700, "style": "Dry." }"#)
+            .expect("written");
+        let settings = Settings::read(&file);
+        assert!(settings.writes);
+        assert_eq!(settings.reading, Reading::Short);
+        // Nothing else of theirs is lost.
+        assert_eq!((settings.patience, settings.style.as_str()), (700, "Dry."));
+        assert!(!folder.path().join("settings.unreadable.json").exists());
+        // Kept as it is now, it says so by itself.
+        let aloud = Settings { writes: false, ..settings };
+        aloud.write(&file).expect("written");
+        assert!(!Settings::read(&file).writes);
+        std::fs::write(&file, r#"{ "reading": "everything" }"#).expect("written");
+        assert_eq!(Settings::read(&file).reading, Reading::Everything);
+        assert!(!Settings::read(&file).writes);
     }
 
     #[test]

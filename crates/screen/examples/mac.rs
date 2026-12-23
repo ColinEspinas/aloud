@@ -32,6 +32,7 @@ mod trial {
     use screen::{
         access::{self, Need},
         machine::{Area, Button, Chord, Element, Frame, Handling, Key, Machine, Modifier, Point},
+        reading,
     };
     use std::{
         path::PathBuf,
@@ -144,6 +145,30 @@ mod trial {
             }
         }
 
+        /// Reads what is written in the picture of a window.
+        fn reads(&mut self, frame: &Frame) {
+            let scale = self.computer.displays()[0].scale;
+            let taken = frame.area.within(self.whole()).map(|seen| (seen, self.computer.pixels(seen)));
+            let Some((seen, Ok(pixels))) = taken else {
+                return self.says("read in a picture", false, format!("{taken:?}"));
+            };
+            for _ in 0..3 {
+                let start = Instant::now();
+                let lines = self.computer.read(&pixels, seen, scale);
+                println!("         {} lines in {:?}", lines.len(), start.elapsed());
+            }
+            let read = reading::untold(self.computer.read(&pixels, seen, scale), &[], seen);
+            let line = read.iter().find(|one| one.name.contains("Second line"));
+            let told = self.computer.elements(frame.id, self.whole());
+            let field = told.iter().find(|one| one.role == "field").map(|one| one.area);
+            // It is where it is seen: in the text, and on its second line.
+            let there = line.zip(field).is_some_and(|(line, field)| {
+                field.has(line.area.middle()) && line.area.y > field.y + line.area.height / 2
+            });
+            let names: Vec<_> = read.iter().map(|one| (&one.name, one.area)).collect();
+            self.says("read in a picture", there, format!("{names:?}, the text at {field:?}"));
+        }
+
         fn key(&mut self, chord: Chord) {
             if let Err(error) = self.computer.key(&chord) {
                 self.says(&format!("{chord:?}"), false, error);
@@ -209,6 +234,7 @@ mod trial {
             format!("{written:?} in {:?}, read {read:?}", start.elapsed()),
         );
         trial.picture("written");
+        trial.reads(&frame);
         trial.key(command('a'));
         trial.key(command('c'));
         let all = copied();

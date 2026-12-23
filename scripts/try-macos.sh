@@ -31,6 +31,23 @@ sleep 12
 screencapture -x trial/pill.png
 kill "$pill" 2> /dev/null
 
+# All that it shows, one thing after the other, over the desktop.
+if cargo build --release -p aloud --features pictures,gpui_platform/test-support \
+    > trial/looks-build.txt 2>&1; then
+    mkdir -p trial/looks
+    ALOUD_LOG=debug target/release/aloud --live 20 > trial/looks.txt 2>&1 &
+    looks=$!
+    at=0
+    while kill -0 "$looks" 2> /dev/null && [ "$at" -lt 60 ]; do
+        at=$((at + 1))
+        screencapture -x -t jpg "trial/looks/$(printf %02d "$at").jpg"
+        sleep 0.3
+    done
+    kill "$looks" 2> /dev/null
+else
+    tail -20 trial/looks-build.txt
+fi
+
 for picture in trial/*.bmp; do
     [ -e "$picture" ] || continue
     sips -s format png "$picture" --out "${picture%.bmp}.png" > /dev/null && rm "$picture"

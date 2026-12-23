@@ -537,8 +537,8 @@ fn a_compaction_is_left_however_it_ends() {
         told.agent(Event::Compacting(true));
         told.agent(event);
         assert!(!told.talk.view().compacting);
-        // What is said then stops it, as ever.
-        assert!(speaks(&mut told, "Wait.").contains(&Act::Cancel));
+        // What is said then is told at once, as ever.
+        assert!(!speaks(&mut told, "Wait.").contains(&Act::Hold));
         told.agent(ended());
         told.agent(ended());
     }
@@ -644,17 +644,8 @@ fn what_is_kept_comes_before_the_steps_written_without_it() {
     speaks(&mut told, "Send it to Nora.");
     told.agent(Event::Compacting(true));
     assert!(speaks(&mut told, "No, to Marc.").contains(&Act::Hold));
-    assert!(told.talk.keeps());
     told.agent(text("Sending."));
-    told.talk.undone();
     assert_eq!(prompts(&told.agent(ended())), ["No, to Marc."]);
-    let undone = Follows {
-        cut: true,
-        undone: true,
-        question: None,
-    };
-    assert_eq!(*told.talk.follows(), undone);
-    assert!(!told.talk.keeps());
     told.agent(ended());
     speaks(&mut told, "Thanks.");
     assert_eq!(*told.talk.follows(), Follows::default());
@@ -664,7 +655,7 @@ fn what_is_kept_comes_before_the_steps_written_without_it() {
     told.agent(Event::Compacting(false));
     told.talk.wrote();
     assert_eq!(told.talk.joins(told.now).as_deref(), Some("Faster."));
-    assert!(told.talk.follows().cut && !told.talk.follows().undone);
+    assert!(told.talk.follows().cut);
     assert_eq!(told.talk.joins(told.now), None);
     assert!(told.talk.listens());
 }
@@ -716,4 +707,299 @@ fn a_cancel_that_had_nothing_to_stop_gives_the_next_message() {
     assert!(told.heard(said("Wait.")).contains(&Act::Cancel));
     // The engine says it is over by itself.
     assert_eq!(told.agent(ended()), [Act::Prompt("Wait.".into())]);
+}
+
+/// One whose answers are written.
+fn writing() -> Told {
+    let mut told = Told::new();
+    told.talk.reads = false;
+    told
+}
+
+impl Told {
+    fn written(&self) -> String {
+        self.talk.view().written.map(|written| written.text).unwrap_or_default()
+    }
+
+    /// The user says `text`, and it is known as they say it.
+    fn says(&mut self, words: &str) -> Vec<Act> {
+        let mut acts = self.heard(Heard::Started);
+        acts.extend(self.heard(Heard::Partly(words.into())));
+        acts.extend(self.heard(said(words)));
+        acts
+    }
+}
+
+#[test]
+fn a_written_answer_is_shown_from_its_first_word() {
+    let mut told = writing();
+    let acts = told.says("Is anything late?");
+    assert_eq!(prompts(&acts), ["Is anything late?"]);
+    assert_eq!(told.talk.view().written, None);
+    let acts = told.agent(text("Just"));
+    assert!(says(&acts).is_empty());
+    let written = told.talk.view().written.expect("written");
+    assert_eq!((written.text.as_str(), written.going), ("Just", true));
+    assert_eq!(told.talk.status(), Status::Speaking);
+    told.agent(text(" one."));
+    let acts = told.agent(ended());
+    // Nothing waits for a voice that has nothing to say.
+    assert!(acts.is_empty(), "{acts:?}");
+    let ended = told.talk.view().written.expect("written");
+    assert_eq!((ended.text.as_str(), ended.going), ("Just one.", false));
+    assert_eq!(ended.answer, written.answer);
+    assert_eq!(told.talk.status(), Status::Listening);
+}
+
+#[test]
+fn what_is_said_next_takes_the_place_of_what_is_written() {
+    let mut told = writing();
+    told.says("Is anything late?");
+    told.agent(text("Two of them, the first since "));
+    let first = told.talk.view().written.expect("written").answer;
+    // A noise leaves it there, words don't.
+    told.heard(Heard::Started);
+    assert!(!told.written().is_empty());
+    told.heard(Heard::Partly("Which one".into()));
+    assert_eq!(told.written(), "");
+    let acts = told.heard(said("Which one is the oldest?"));
+    assert!(acts.contains(&Act::Cancel), "{acts:?}");
+    // What it still writes of the first isn't shown.
+    told.agent(text("March."));
+    assert_eq!(told.written(), "");
+    let acts = told.agent(ended());
+    assert_eq!(prompts(&acts), ["Which one is the oldest?"]);
+    told.agent(text("The second."));
+    let second = told.talk.view().written.expect("written");
+    assert_eq!(second.text, "The second.");
+    assert_ne!(second.answer, first);
+    told.talk.stop();
+    assert_eq!(told.written(), "");
+}
+
+#[test]
+fn the_parts_of_an_answer_are_apart() {
+    let mut told = writing();
+    told.says("Fix the test.");
+    told.agent(text("Let me look."));
+    told.agent(Event::Said(Said::ToolCalled {
+        id: "1".into(),
+        name: "Read".into(),
+        input: json!({}),
+    }));
+    assert_eq!(told.talk.status(), Status::Working);
+    told.agent(text("\n"));
+    told.agent(text("It is fixed."));
+    assert_eq!(told.written(), "Let me look.\n\n\nIt is fixed.");
+}
+
+#[test]
+fn what_the_voice_hasn_t_said_goes_on_in_writing() {
+    let mut told = Told::new();
+    told.answered("What is late?", "Two issues. The first is the oldest one. The second");
+    told.talk.reaches(1);
+    let turn = told.talk.turn;
+    let acts = told.talk.writes(true);
+    // The voice stops there, and nothing is asked of the agent.
+    assert_eq!(acts, [Act::Hush { turn: turn + 1 }]);
+    assert_eq!(told.written(), "The first is the oldest one. The second");
+    let acts = told.agent(text(" came yesterday."));
+    assert!(acts.is_empty(), "{acts:?}");
+    assert_eq!(told.written(), "The first is the oldest one. The second came yesterday.");
+    told.agent(ended());
+    assert_eq!(told.talk.status(), Status::Listening);
+}
+
+#[test]
+fn what_was_all_said_isn_t_written() {
+    let mut told = Told::new();
+    told.answered("What is late?", "Two issues.");
+    told.agent(ended());
+    told.talk.quiet();
+    told.talk.writes(true);
+    assert_eq!(told.talk.view().written, None);
+}
+
+#[test]
+fn what_isn_t_written_yet_goes_on_aloud() {
+    let mut told = writing();
+    told.says("What is late?");
+    told.agent(text("Two issues. The first is the"));
+    assert_eq!(told.talk.writes(false), [Act::Warm]);
+    // The sentence under way is written to its end.
+    let acts = told.agent(text(" oldest one. The second came"));
+    assert!(says(&acts).is_empty(), "{acts:?}");
+    assert_eq!(told.written().trim_end(), "Two issues. The first is the oldest one.");
+    let mut acts = told.agent(text(" yesterday."));
+    acts.extend(told.agent(ended()));
+    assert_eq!(says(&acts), ["The second came yesterday."]);
+    let written = told.talk.view().written.expect("still there to be read");
+    assert_eq!(written.text.trim_end(), "Two issues. The first is the oldest one.");
+    assert!(!written.going);
+    // The next one is only said.
+    told.says("Thanks.");
+    let acts = told.agent(text("You're welcome! "));
+    assert_eq!(says(&acts), ["You're welcome!"]);
+    assert_eq!(told.talk.view().written, None);
+}
+
+#[test]
+fn another_way_of_answering_is_said_without_the_agent() {
+    let mut told = Told::new();
+    told.answered("What is late?", "Two issues. The first is the oldest one. The second");
+    told.talk.reaches(1);
+    // The voice stops as soon as there are words, and the agent goes on.
+    told.heard(Heard::Started);
+    told.heard(Heard::Partly("Answer in".into()));
+    let acts = told.heard(said("Answer in writing."));
+    assert!(acts.contains(&Act::Writes(true)), "{acts:?}");
+    assert!(!acts.contains(&Act::Cancel) && prompts(&acts).is_empty(), "{acts:?}");
+    assert_eq!(told.written(), "The first is the oldest one. The second");
+    told.agent(text(" is new."));
+    // And back.
+    let acts = told.says("Speak to me again.");
+    assert!(acts.contains(&Act::Writes(false)), "{acts:?}");
+    assert!(!acts.contains(&Act::Cancel), "{acts:?}");
+    assert!(told.written().ends_with("The second is new."));
+    let acts = told.agent(text(" The third is not late. "));
+    assert_eq!(says(&acts), ["The third is not late."]);
+    // It speaks already: this is for the agent.
+    let acts = told.says("Talk to me.");
+    assert!(acts.contains(&Act::Cancel), "{acts:?}");
+}
+
+#[test]
+fn the_rest_is_shown_when_there_is_some() {
+    let mut told = writing();
+    told.says("What is late?");
+    told.agent(text("A long answer."));
+    told.agent(ended());
+    told.talk.offers(true);
+    let acts = told.says("Go on.");
+    assert!(prompts(&acts).is_empty(), "{acts:?}");
+    assert_eq!(told.talk.view().written.expect("written").more, 1);
+    // There is no more of it.
+    assert_eq!(prompts(&told.says("Go on.")), ["Go on."]);
+}
+
+#[test]
+fn a_question_is_answered_out_loud_when_nothing_is() {
+    let mut told = writing();
+    told.says("Write my notes.");
+    told.agent(text("I'll write them."));
+    let acts = told.agent(asks());
+    assert!(says(&acts).is_empty());
+    told.now += NOTICED;
+    let acts = told.says("Yes.");
+    assert!(allows(&acts), "{acts:?}");
+    told.agent(text("Done."));
+    assert!(told.written().ends_with("Done."));
+}
+
+#[test]
+fn the_user_is_told_in_writing_that_it_compacts() {
+    let mut told = writing();
+    told.says("What is late?");
+    told.agent(Event::Compacting(true));
+    let acts = told.says("Only this week.");
+    assert!(says(&acts).is_empty(), "{acts:?}");
+    assert!(told.written().starts_with("One moment"), "{}", told.written());
+    told.agent(Event::Compacting(false));
+    told.agent(text("Two."));
+    told.agent(ended());
+    told.agent(text("One."));
+    assert_eq!(told.written(), "One.");
+}
+
+/// Told of a task that runs a command.
+fn at_work() -> Told {
+    let mut told = Told::new();
+    speaks(&mut told, "Tidy the folder.");
+    told.agent(tool("1", "Move the files"));
+    told
+}
+
+#[test]
+fn a_word_of_approval_changes_nothing_of_what_the_agent_does() {
+    let mut told = at_work();
+    for word in ["Super, merci.", "OK.", "Go on."] {
+        assert_eq!(speaks(&mut told, word), [Act::Resume], "{word}");
+    }
+    // Nor does it cut the voice, when it speaks meanwhile.
+    told.agent(text("I'm moving them. It"));
+    told.talk.sound(told.talk.turn, told.now);
+    told.heard(Heard::Started);
+    assert_eq!(told.heard(Heard::Partly("Very".into())), []);
+    assert_eq!(told.heard(said("Very good.")), [Act::Resume]);
+    let lines = told.talk.view().lines;
+    assert!(lines.iter().any(|line| line.by == By::Agent && line.going));
+    // Nobody is at work: it is an answer like any other.
+    told.agent(ended());
+    assert_eq!(prompts(&speaks(&mut told, "Thanks.")), ["Thanks."]);
+    // What it asks is answered.
+    told.agent(tool("2", "Look"));
+    told.agent(text("Shall I delete them?"));
+    let acts = speaks(&mut told, "Yes.");
+    assert!(acts.contains(&Act::Meanwhile), "{acts:?}");
+}
+
+#[test]
+fn what_is_said_while_a_tool_runs_stops_nothing() {
+    let mut told = at_work();
+    let acts = speaks(&mut told, "How many are there?");
+    assert!(acts.contains(&Act::Meanwhile) && !acts.contains(&Act::Cancel), "{acts:?}");
+    assert_eq!(told.talk.steers(told.now).as_deref(), Some("How many are there?"));
+    assert_eq!(told.talk.steers(told.now), None);
+    // It answers, and goes on.
+    assert_eq!(says(&told.agent(text("Twelve. I go on."))), ["Twelve."]);
+    told.agent(ended());
+    // It came after the end of its turn.
+    speaks(&mut told, "Now sort them.");
+    told.agent(tool("2", "Sort"));
+    speaks(&mut told, "By date.");
+    told.talk.steers(told.now);
+    told.agent(ended());
+    assert_eq!(prompts(&told.agent(Event::TooLate("By date.".into()))), ["By date."]);
+    // Once it is all stopped, it isn't said again.
+    told.agent(tool("3", "Sort"));
+    speaks(&mut told, "By name.");
+    told.talk.steers(told.now);
+    assert!(speaks(&mut told, "Stop.").contains(&Act::Cancel));
+    told.agent(ended());
+    assert_eq!(told.agent(Event::TooLate("By name.".into())), []);
+}
+
+#[test]
+fn an_agent_that_can_t_be_told_meanwhile_is_told_where_it_was() {
+    let mut told = at_work();
+    speaks(&mut told, "In the other folder.");
+    let said = told.talk.steers(told.now).expect("what they said");
+    assert_eq!(told.talk.cuts(said, told.now), [Act::Cancel]);
+    assert_eq!(prompts(&told.agent(ended())), ["In the other folder."]);
+    assert!(told.talk.follows().midway);
+    // So is one that was only thinking of what comes next.
+    speaks(&mut told, "And the pictures too.");
+    told.agent(ended());
+    assert!(told.talk.follows().midway);
+    told.agent(ended());
+    speaks(&mut told, "What time is it?");
+    assert!(!told.talk.follows().midway);
+}
+
+#[test]
+fn what_is_said_during_the_steps_comes_with_what_came_of_them() {
+    let mut told = Told::new();
+    speaks(&mut told, "Fill the form.");
+    told.talk.at_steps(true);
+    told.talk.wrote();
+    let acts = speaks(&mut told, "My name is Zoé.");
+    assert!(acts.contains(&Act::Meanwhile) && !acts.contains(&Act::Cancel), "{acts:?}");
+    // They add to it: it waits for them.
+    told.heard(Heard::Started);
+    assert!(told.talk.hears());
+    assert_eq!(told.talk.joins(told.now), None);
+    told.heard(said("With an accent."));
+    let given = told.talk.joins(told.now);
+    assert_eq!(given.as_deref(), Some("My name is Zoé.\nWith an accent."));
+    assert!(told.talk.listens() && told.talk.follows().cut);
 }

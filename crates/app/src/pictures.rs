@@ -1,30 +1,44 @@
 //! Pictures of the application in the states that matter, for its look to
 //! be checked with no microphone, voice or agent.
 
+mod film;
+mod writing;
+
+pub use writing::tried as written;
+
 use crate::{
-    home::Home, native::Screen, overlay::Overlay, pill::Pill, preferences::Preferences,
+    ball::{Says, Seat},
+    home::Home,
+    native::Screen,
+    orb::{Cast, Mood, Orb},
+    overlay::{Overlay, Told},
+    preferences::Preferences,
 };
 use agents::Ask;
 use conversation::{
-    Line, Settings, Status, View,
+    Settings, Status,
     engine::{Agent, Pointer, Shown},
-    settings::Voice,
-    talk::By,
+    settings::{Orb as Kind, Voice},
+    writing::Written,
 };
-use fndn::Mode;
+use fndn::{ActiveTheme as _, Mode};
 use gpui::{
-    AppContext as _, AsyncApp, Bounds, QuitMode, Render, WindowBackgroundAppearance, WindowBounds,
-    WindowHandle, WindowOptions, point, px, size,
+    App, AppContext as _, AsyncApp, Bounds, Context, Entity, IntoElement, ParentElement as _, QuitMode,
+    Render, Styled as _, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle,
+    WindowOptions, canvas, div, point, px, size,
 };
 use screen::{
     machine::{Area, Point as Spot},
     marks::{Color, Mark, Shape},
+    quiet::Quiet,
 };
 use serde_json::json;
-use speech::{Language, models::Model};
+use speech::Language;
 use std::{
+    cell::RefCell,
     path::{Path, PathBuf},
-    time::Duration,
+    rc::Rc,
+    time::{Duration, Instant},
 };
 
 /// What the window has to settle its size and draw.
@@ -115,7 +129,7 @@ async fn list(folder: &Path, cx: &mut AsyncApp) -> anyhow::Result<()> {
 async fn permissions(folder: &Path, cx: &mut AsyncApp) -> anyhow::Result<()> {
     use crate::permissions::{Known, Permissions};
     let known = |allowed, asked| Known { allowed, asked };
-    for (name, language, mode, states) in [
+    let pictures = [
         ("first", Language::English, Mode::Light, [known(false, false); 3]),
         (
             "halfway",
@@ -124,41 +138,98 @@ async fn permissions(folder: &Path, cx: &mut AsyncApp) -> anyhow::Result<()> {
             [known(true, true), known(false, true), known(false, false)],
         ),
         ("done", Language::English, Mode::Light, [known(true, true); 3]),
-    ] {
+    ];
+    for (name, language, mode, states) in pictures {
         cx.update(|cx| fndn::Theme::set_mode(mode, cx));
         let window = cx
-            .update(|cx| {
-                cx.open_window(options(560., 560.), |_, cx| {
-                    cx.new(|_| Permissions::still(PathBuf::new(), language, false, states))
+            .update(move |cx| {
+                cx.open_window(options(560., 560.), move |_, cx| {
+                    cx.new(move |_| Permissions::still(PathBuf::new(), language, false, states))
                 })
             })
             .await?;
+        // Windows gives one that isn't shown a size of its own.
+        window.update(cx, |_, window, _| window.resize(size(px(560.), px(560.))))?;
         write(&folder.join(format!("permissions-{name}.png")), window, cx).await?;
     }
     Ok(())
 }
 
+/// The four companions in each of their moods, small as in the pill and
+/// larger.
+struct Companions(Rc<RefCell<Vec<Orb>>>);
+
+const MOODS: [Mood; 10] = [
+    Mood::Waits,
+    Mood::Listens,
+    Mood::Thinks,
+    Mood::Works,
+    Mood::Speaks,
+    Mood::Asks,
+    Mood::Pleased,
+    Mood::Tidies,
+    Mood::Wrong,
+    Mood::Sleeps,
+];
+
+impl Companions {
+    fn new() -> Self {
+        let kinds = [Kind::Drop, Kind::Veil, Kind::Mochi, Kind::Nebula];
+        let all = kinds.iter().flat_map(|kind| MOODS.map(|mood| (*kind, mood)));
+        let start = Instant::now();
+        let all = all.map(|(kind, mood)| {
+            let mut orb = Orb::new(kind);
+            for frame in 0..150 {
+                match frame {
+                    0 => orb.feels(Mood::Waits),
+                    80 => orb.feels(mood),
+                    _ => {}
+                }
+                orb.hears(0.5, 0.5);
+                orb.lives(start + Duration::from_millis(16) * frame);
+            }
+            orb
+        });
+        Self(Rc::new(RefCell::new(all.collect())))
+    }
+}
+
+impl Render for Companions {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let orbs = self.0.clone();
+        let paint = move |_, (), window: &mut Window, cx: &mut App| {
+            for (at, orb) in orbs.borrow_mut().iter_mut().enumerate() {
+                let (row, column) = ((at / MOODS.len()) as f32, (at % MOODS.len()) as f32);
+                let x = 60. + 110. * column;
+                for (y, across) in [(56., 56.), (130., 28.)] {
+                    let middle = point(px(x), px(y + 170. * row));
+                    orb.paint(Cast { middle, across, pull: (0., 0.), opacity: 1. }, window, cx);
+                }
+            }
+        };
+        div().size_full().bg(cx.theme().colors().canvas).child(canvas(|_, _, _| {}, paint).size_full())
+    }
+}
+
 async fn all(folder: &Path, cx: &mut AsyncApp) -> anyhow::Result<()> {
     std::fs::create_dir_all(folder)?;
-    list(folder, cx).await?;
-    over_the_screen(folder, cx).await?;
-    permissions(folder, cx).await?;
-
-    for (name, language, mode, shown) in pills() {
-        let mut settings = Settings::default();
-        settings.manner.language = language;
-        settings.theme = theme(mode);
+    writing::all(folder, cx).await?;
+    if std::env::args().any(|argument| argument == "--writing") {
+        return Ok(());
+    }
+    for (name, mode) in [("companions-light.png", Mode::Light), ("companions-dark.png", Mode::Dark)] {
         cx.update(|cx| fndn::Theme::set_mode(mode, cx));
-        let home = cx.new(|_| Home::still(settings, shown));
         let window = cx
-            .update(|cx| {
-                cx.open_window(options(400., 520.), |window, cx| {
-                    cx.new(|cx| Pill::new(home, window, cx))
-                })
-            })
+            .update(|cx| cx.open_window(options(1110., 680.), |_, cx| cx.new(|_| Companions::new())))
             .await?;
         write(&folder.join(name), window, cx).await?;
     }
+    list(folder, cx).await?;
+    over_the_screen(folder, cx).await?;
+    permissions(folder, cx).await?;
+    costs(folder, cx).await?;
+
+    film::all(folder, cx).await?;
     for (name, language, mode, voice) in [
         ("settings-en.png", Language::English, Mode::Light, Voice::Computer),
         ("settings-fr.png", Language::French, Mode::Dark, Voice::Computer),
@@ -194,9 +265,16 @@ async fn all(folder: &Path, cx: &mut AsyncApp) -> anyhow::Result<()> {
             })
             .await?;
         // Its cards further down, a window's height after the other.
-        for page in 1..=2 {
-            cx.background_executor().timer(SETTLE).await;
+        for page in 1..=3 {
             let any: gpui::AnyWindowHandle = window.into();
+            // The companions come in as it is drawn.
+            for _ in 0..60 {
+                cx.background_executor().timer(Duration::from_millis(30)).await;
+                any.update(cx, |_, window, cx| {
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                })?;
+            }
             let picture = any.update(cx, |_, window, cx| {
                 window.refresh();
                 window.draw(cx).clear(cx);
@@ -213,7 +291,6 @@ async fn all(folder: &Path, cx: &mut AsyncApp) -> anyhow::Result<()> {
             })??;
             picture.save(folder.join(format!("{page}-{name}")))?;
         }
-        write(&folder.join(name), window, cx).await?;
     }
     Ok(())
 }
@@ -260,59 +337,152 @@ async fn write<V: Render>(
     Ok(())
 }
 
-/// The windows as the user has them, on their screen for a few seconds, with
-/// nothing that listens nor acts.
+/// The windows as the user has them, for a few seconds, with nothing that
+/// listens nor acts: the agent works, draws, answers beside things, then all
+/// of it leaves.
 pub fn live(seconds: u64) {
     gpui_platform::application()
         .with_assets(fndn::Assets)
         .run(move |cx| {
             fndn::init(cx);
             cx.set_quit_mode(QuitMode::Explicit);
-            let pointer = |at, moves, presses| {
-                Some(Pointer {
-                    at,
-                    over: Duration::from_millis(500),
-                    moves,
-                    presses,
-                })
-            };
-            let shown = Shown {
-                view: View {
-                    status: Status::Working,
-                    ..View::default()
-                },
-                agent: Agent::Ready,
-                doing: Some("Pressing “Notifications”".into()),
-                marks: marks(),
-                pointer: pointer(Spot { x: 300, y: 300 }, 1, 0),
-                ..Shown::default()
-            };
-            let home = cx.new(|_| Home::still(Settings::default(), shown));
+            let home = cx.new(|_| Home::still(Settings::default(), Shown::default()));
             crate::overlay::open(&home, cx);
             crate::pill::open(home.clone(), cx);
             cx.spawn(async move |cx| {
-                let wait = |cx: &AsyncApp, share: f32| {
-                    cx.background_executor()
-                        .timer(Duration::from_secs(seconds).mul_f32(share))
+                let told = |home: &Entity<Home>, change: fn(&mut Shown), cx: &mut AsyncApp| {
+                    home.update(cx, |home, cx| {
+                        change(&mut home.shown);
+                        fit(&mut home.shown);
+                        cx.notify();
+                    });
                 };
-                wait(cx, 0.4).await;
-                let went = pointer(Spot { x: 900, y: 420 }, 2, 0);
-                home.update(cx, |home, cx| {
-                    home.shown.pointer = went;
-                    home.shown.view.status = Status::Listening;
-                    cx.notify();
-                });
-                wait(cx, 0.3).await;
-                home.update(cx, |home, cx| {
-                    home.shown.pointer = None;
-                    home.shown.marks.clear();
-                    cx.notify();
-                });
-                wait(cx, 0.3).await;
+                let steps: [fn(&mut Shown); 8] = [
+                    |shown| {
+                        shown.agent = Agent::Ready;
+                        shown.view.status = Status::Working;
+                        shown.doing = Some("Pressing “Notifications”".into());
+                        shown.pointer = Some(goes(300, 300, 1));
+                    },
+                    |shown| shown.pointer = Some(goes(2900, 900, 2)),
+                    // From one screen to the other.
+                    |shown| shown.pointer = Some(goes(3800, 500, 3)),
+                    // The card opens as the ball comes home.
+                    |shown| {
+                        let question = json!({ "question": "Delete these two issues for good?" });
+                        let ask = Ask { tool: String::new(), input: question, kind: "other".into() };
+                        shown.view.status = Status::Asking;
+                        shown.view.asked = Some((ask, false));
+                    },
+                    |shown| {
+                        shown.view.status = Status::Working;
+                        shown.view.asked = None;
+                        shown.pointer = Some(goes(1500, 700, 4));
+                    },
+                    |shown| {
+                        (shown.pointer, shown.doing) = (None, None);
+                        shown.marks = marks();
+                    },
+                    |shown| {
+                        shown.marks.clear();
+                        shown.view.status = Status::Speaking;
+                        shown.view.written = answered(6000 - 1);
+                    },
+                    |shown| {
+                        shown.view.status = Status::Listening;
+                        shown.view.written = None;
+                    },
+                ];
+                let step = Duration::from_secs(seconds) / steps.len() as u32;
+                // The bar takes its place first.
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                for change in steps {
+                    told(&home, change, cx);
+                    cx.background_executor().timer(step).await;
+                }
                 cx.update(|cx| cx.quit());
             })
             .detach();
         });
+}
+
+/// Brings what is for a screen of 3440 by 1440 to the one there is, when it
+/// is the only one and is smaller.
+fn fit(shown: &mut Shown) {
+    let screens = crate::native::screens();
+    let [screen] = screens.as_slice() else { return };
+    let whole = screen.whole;
+    let to = |at: i32, of: i32, side: i32| if side < of { at * side / of } else { at };
+    // Those of the second screen, on the only one.
+    let across = |x: i32| to(x % 3440, 3440, whole.width).min(whole.width - 60);
+    let down = |y: i32| to(y, 1440, whole.height).min(whole.height - 60);
+    if let Some(pointer) = &mut shown.pointer {
+        pointer.at = Spot { x: across(pointer.at.x), y: down(pointer.at.y) };
+    }
+    for mark in &mut shown.marks {
+        if let Shape::Circle(area)
+        | Shape::Box(area)
+        | Shape::Highlight(area)
+        | Shape::Arrow(area)
+        | Shape::Note(Some(area)) = &mut mark.shape
+        {
+            (area.x, area.y) = (across(area.x), down(area.y));
+        }
+    }
+}
+
+fn goes(x: i32, y: i32, moves: u64) -> Pointer {
+    Pointer { at: Spot { x, y }, over: Duration::from_millis(550), onto: None, moves, presses: 0 }
+}
+
+/// How long the sheet of a whole screen takes to be drawn, while all of it
+/// moves, and once nothing does.
+async fn costs(folder: &Path, cx: &mut AsyncApp) -> anyhow::Result<()> {
+    let whole = Area { x: 0, y: 0, width: 3440, height: 1439 };
+    let screen = Screen { whole, free: whole, scale: 1.25 };
+    let home = cx.new(|_| Home::still(Settings::default(), Shown::default()));
+    let sheet = home.clone();
+    let window = cx
+        .update(|cx| {
+            cx.open_window(options(2752., 1151.), move |_, cx| {
+                cx.new(move |_| Overlay::alone(sheet, screen))
+            })
+        })
+        .await?;
+    cx.background_executor().timer(SETTLE).await;
+    let any: gpui::AnyWindowHandle = window.into();
+    let start = Instant::now();
+    let shown = Told { marks: marks(), ..Told::default() };
+    let mut costs = String::new();
+    for (name, told, from) in [
+        ("marks drawn and words that come", shown.clone(), 0u64),
+        ("all of it there", shown, 6000),
+        ("all of it leaves", Told::default(), 7000),
+    ] {
+        let mut took = Vec::new();
+        let frames = if from == 7000 { 40 } else { 600 };
+        for frame in 0..frames {
+            let now = start + Duration::from_millis(from) + Duration::from_micros(6100 * frame);
+            window.update(cx, |over, window, cx| over.lives(&told, now, window, cx))?;
+            let begun = Instant::now();
+            any.update(cx, |_, window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            })?;
+            took.push(begun.elapsed().as_secs_f32() * 1000.);
+        }
+        took.sort_by(f32::total_cmp);
+        let at = |share: f32| took[((took.len() - 1) as f32 * share) as usize];
+        costs += &format!(
+            "{name}: {:.2} ms a frame, {:.2} for the slowest in a hundred, {:.2} at most\n",
+            at(0.5),
+            at(0.99),
+            at(1.)
+        );
+    }
+    window.update(cx, |_, window, _| window.remove_window())?;
+    std::fs::write(folder.join("costs.txt"), costs)?;
+    Ok(())
 }
 
 fn marks() -> Vec<Mark> {
@@ -323,12 +493,12 @@ fn marks() -> Vec<Mark> {
         height,
     };
     [
-        (Shape::Circle(area(180, 160, 110, 34)), "The button is here", Color::Orange),
-        (Shape::Box(area(420, 150, 240, 60)), "", Color::Blue),
-        (Shape::Highlight(area(180, 330, 320, 22)), "", Color::Yellow),
-        (Shape::Arrow(area(760, 170, 60, 30)), "Then press this one", Color::Red),
+        (Shape::Circle(area(1180, 360, 110, 34)), "The button is here", Color::Orange),
+        (Shape::Box(area(1420, 350, 240, 60)), "", Color::Blue),
+        (Shape::Highlight(area(1180, 530, 320, 22)), "", Color::Yellow),
+        (Shape::Arrow(area(1760, 370, 60, 30)), "Then press this one", Color::Red),
         (
-            Shape::Note(Some(area(520, 330, 120, 22))),
+            Shape::Note(Some(area(1520, 730, 120, 22))),
             "Three of the five rows are late. The oldest is from March, and nobody was told of it.",
             Color::Orange,
         ),
@@ -344,133 +514,282 @@ fn marks() -> Vec<Mark> {
     .collect()
 }
 
-/// What the agent draws, over a page.
-async fn over_the_screen(folder: &Path, cx: &mut AsyncApp) -> anyhow::Result<()> {
-    let marks = marks();
-    let whole = Area {
-        x: 0,
-        y: 0,
-        width: 1000,
-        height: 600,
-    };
-    let screen = Screen {
-        whole,
-        free: whole,
-        scale: 1.,
-    };
-    let home = cx.new(|_| Home::still(Settings::default(), Shown::default()));
-    let window = cx
-        .update(|cx| {
-            cx.open_window(options(1000., 600.), move |_, cx| {
-                cx.new(move |_| Overlay::new(home, screen).still(Spot { x: 610, y: 230 }, marks))
-            })
-        })
-        .await?;
-    write(&folder.join("overlay.png"), window, cx).await
+/// A page of an application, for what is drawn over it to be over something.
+struct Page {
+    over: Entity<Overlay>,
 }
 
-fn pills() -> Vec<(&'static str, Language, Mode, Shown)> {
-    let ready = |status: Status, lines: Vec<Line>| Shown {
-        view: View {
-            status,
-            lines,
-            ..View::default()
-        },
-        agent: Agent::Ready,
-        ..Shown::default()
+/// Where its rows are: their top, how high they are, and their titles with
+/// how wide those are.
+const ROWS: i32 = 118;
+const HIGH: i32 = 37;
+const TITLES: [(&str, i32); 5] = [
+    ("Add retry to webhook delivery", 192),
+    ("Usage alerts fire twice for one project", 238),
+    ("Dark mode: chart tooltips are unreadable on the usage page", 366),
+    ("Invite teammates from the project page", 236),
+    ("Keyboard shortcut to switch environments", 262),
+];
+
+impl Render for Page {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let colors = theme.colors();
+        let at = |x: i32, y: i32| div().absolute().left(px(x as f32)).top(px(y as f32));
+        div()
+            .relative()
+            .size_full()
+            .bg(colors.page)
+            .font_family(theme.font_family())
+            .text_size(px(13.))
+            .line_height(px(20.))
+            .text_color(colors.ink)
+            .children(TITLES.iter().zip(0..).map(|((title, _), row)| {
+                let y = ROWS + HIGH * row;
+                div()
+                    .child(at(0, y - 9).w_full().h(px(1.)).bg(colors.line))
+                    .child(at(60, y).text_color(colors.ink_2).child(format!("WEB-{}", 482 - row)))
+                    .child(at(130, y).child(*title))
+            }))
+            .child(
+                at(600, 66)
+                    .w(px(90.))
+                    .h(px(30.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(colors.line_strong)
+                    .bg(colors.surface)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child("New issue"),
+            )
+            .child(div().absolute().inset_0().child(self.over.clone()))
+    }
+}
+
+fn title(row: usize) -> Area {
+    let (x, y) = (130, ROWS + HIGH * row as i32);
+    Area { x, y, width: TITLES[row].1, height: 20 }
+}
+
+/// What is told from an instant on, in milliseconds.
+type Story = Vec<(u64, Told)>;
+
+fn stories() -> Vec<(&'static str, Story, Vec<u64>)> {
+    let mark = |id, shape, text: &str| Mark { id, shape, text: text.into(), color: Color::Blue };
+    let drawn = vec![
+        mark(1, Shape::Circle(Area { x: 600, y: 66, width: 90, height: 30 }), "It starts here"),
+        mark(2, Shape::Highlight(title(1)), ""),
+        mark(
+            3,
+            Shape::Arrow(title(3)),
+            "**Due yesterday**\nLucas has it. Nobody has touched it since Monday.",
+        ),
+    ];
+    let shows = |marks: &[Mark]| Told { marks: marks.to_vec(), ..Told::default() };
+    let answers = vec![
+        mark(1, Shape::Note(Some(title(0))), "Waiting for your review, due Friday."),
+        mark(2, Shape::Note(Some(title(1))), "The pressing one: due yesterday, Lucas is on it."),
+        mark(
+            3,
+            Shape::Note(Some(title(2))),
+            "Then this, if there’s time. [The retry guide](https://example.com) helps.",
+        ),
+        mark(4, Shape::Note(Some(title(3))), "This one and the tooltips haven’t been started."),
+    ];
+    let under = |x: i32, y: i32| Told {
+        user: Some((x as f32, y as f32)),
+        ..shows(&answers)
     };
-    let mut running = Line::new(By::Tool, "Run `cargo test`");
-    running.going = true;
-    let talk = vec![
-        Line::new(By::User, "What is failing in the parser?"),
-        Line::new(By::Agent, "Let me run its tests."),
-        Line::new(By::Tool, "Read parser.rs"),
-        running,
-    ];
-    let french = vec![
-        Line::new(By::User, "Ajoute une note sur la réunion de demain."),
-        Line::new(By::Agent, "Je l'ajoute à vos notes."),
-    ];
-    let mut asking = ready(Status::Asking, french);
-    asking.view.asked = Some((
-        Ask {
-            tool: "Write `notes.md`".into(),
-            input: json!({ "file_path": "C:\\Users\\me\\Documents\\notes.md" }),
-            kind: "edit".into(),
-        },
-        true,
+    let goes = |x, y, moves, presses| Told {
+        pointer: Some(Pointer {
+            at: Spot { x, y },
+            over: Duration::from_millis(550),
+            onto: None,
+            moves,
+            presses,
+        }),
+        ..Told::default()
+    };
+    let both = |x, y, moves, marks: &[Mark]| Told { marks: marks.to_vec(), ..goes(x, y, moves, 0) };
+    let mut near = answers[..2].to_vec();
+    near.push(mark(
+        5,
+        Shape::Note(Some(Area { x: 130, y: 300, width: 262, height: 20 })),
+        "This one can wait: nobody has asked for it since the summer.",
     ));
-    let command = "cd my_dir && ".to_string() + &"cargo test --package parser && ".repeat(24) + "echo done";
-    let mut running_a_command = ready(Status::Asking, talk[..2].to_vec());
-    running_a_command.view.asked = Some((
-        Ask {
-            tool: command.clone(),
-            input: json!({ "command": command, "description": "Run the parser's tests" }),
-            kind: "execute".into(),
-        },
-        false,
-    ));
-    let mut answered = talk[..2].to_vec();
-    answered.push(Line::new(
-        By::Agent,
-        "Two tests fail. This is the fix:\n```rust\nlet end = text.len();\n```\nShall I apply it?",
-    ));
-    answered.push(Line::new(By::Notice, "ElevenLabs can't be reached. The voice of this computer speaks for now."));
-    let mut hearing = Line::new(
-        By::User,
-        "Can you open the settings of this page and turn the notifications off",
-    );
-    hearing.going = true;
-    let mut doing = ready(Status::Working, talk);
-    doing.doing = Some("Pressing “Notifications”".into());
-    let mut saying = ready(Status::Speaking, answered);
-    saying.saying = Some("Two tests fail. This is the fix.".into());
-    let mut noted = ready(Status::Muted, Vec::new());
-    noted.marks = vec![Mark {
-        id: 1,
-        shape: Shape::Note(None),
-        text: "Flour, 200 g\nEggs, 3\nMilk, half a litre".into(),
-        color: Color::Orange,
-    }];
     vec![
-        ("listening-en-light.png", Language::English, Mode::Light, ready(Status::Listening, Vec::new())),
-        ("hearing-en-dark.png", Language::English, Mode::Dark, ready(Status::Hearing, vec![hearing])),
-        ("working-en-light.png", Language::English, Mode::Light, doing),
-        ("speaking-en-dark.png", Language::English, Mode::Dark, saying),
-        ("note-fr-light.png", Language::French, Mode::Light, noted),
-        ("asking-fr-light.png", Language::French, Mode::Light, asking),
-        ("command-en-dark.png", Language::English, Mode::Dark, running_a_command),
         (
-            "install-en-dark.png",
-            Language::English,
-            Mode::Dark,
-            Shown {
-                agent: Agent::Missing,
-                missing: Model::needed(false).to_vec(),
-                ..Shown::default()
-            },
+            "marks",
+            vec![(0, shows(&drawn)), (5000, Told::default())],
+            vec![250, 500, 700, 900, 1120, 1500, 1800, 2300, 2550, 2750, 2900, 4600, 5060, 5110, 5180],
         ),
         (
-            "terms-fr-light.png",
-            Language::French,
-            Mode::Light,
-            Shown {
-                agent: Agent::Ready,
-                missing: Model::needed(true).to_vec(),
-                ..Shown::default()
-            },
+            "notes",
+            (1..=4)
+                .map(|count| (900 * (count as u64 - 1), shows(&answers[..count])))
+                // On the number of the first one, then on the last.
+                .chain([(4600, under(337, 128)), (6000, under(470, 239)), (7400, Told::default())])
+                .collect(),
+            vec![
+                340, 420, 520, 700, 1500, 2150, 2200, 2300, 2500, 4400, 4680, 4760, 5400, 6250, 7000, 7060,
+                7440, 7500,
+            ],
         ),
         (
-            "download-fr-light.png",
-            Language::French,
-            Mode::Light,
-            Shown {
-                agent: Agent::Ready,
-                missing: Model::needed(true).to_vec(),
-                coming: Model::needed(true).to_vec(),
-                downloading: Some(0.4),
-                ..Shown::default()
-            },
+            "works",
+            vec![
+                (0, goes(200, 128, 1, 0)),
+                (1500, goes(640, 82, 2, 0)),
+                (2300, goes(640, 82, 2, 1)),
+                (3000, goes(180, 240, 3, 1)),
+                (3200, goes(560, 300, 4, 1)),
+                (4400, Told::default()),
+            ],
+            vec![
+                120, 240, 360, 500, 620, 900, 1540, 1600, 1700, 1800, 2310, 2360, 2450, 3150, 3300, 3500, 4460,
+                4600,
+            ],
+        ),
+        (
+            "answers",
+            vec![
+                (0, goes(200, 128, 1, 0)),
+                // Said before the answer, then during it, and near it.
+                (700, both(200, 128, 1, &answers[..1])),
+                (1400, shows(&answers[..1])),
+                (2600, shows(&near)),
+                (6400, both(640, 82, 2, &near)),
+                (7600, shows(&near)),
+                (9000, Told::default()),
+            ],
+            vec![
+                640, 1200, 1480, 1560, 1640, 1720, 1900, 2560, 3300, 4600, 6040, 6120, 6300, 6700, 7300, 7680, 7760,
+                7840, 8400, 9060, 9460, 9600, 9760, 10000,
+            ],
         ),
     ]
+}
+
+/// What is written meanwhile, in the film with answers: two of them, that come
+/// word by word.
+fn answered(at: u64) -> Option<Written> {
+    let (answer, since, until, text) = match at {
+        1400..6000 => (
+            1,
+            1400,
+            6000,
+            "Four issues are open. The pressing one is the usage alerts that fire twice: it was due yesterday, and Lucas is on it.",
+        ),
+        7600..9400 => (2, 7600, 9400, "Done: it’s open, and assigned to you."),
+        _ => return None,
+    };
+    let words = usize::try_from((at - since) / 60).unwrap_or(0) + 1;
+    let end = text.match_indices(' ').nth(words).map_or(text.len(), |(end, _)| end);
+    let going = end < text.len() && at < until;
+    Some(Written { answer, text: text[..end].into(), going, more: 0, since: None })
+}
+
+/// What the agent draws, over a page: films of it, a picture for each of some
+/// instants, side by side.
+async fn over_the_screen(folder: &Path, cx: &mut AsyncApp) -> anyhow::Result<()> {
+    const STEP: u64 = 8;
+    for mode in [Mode::Light, Mode::Dark] {
+        cx.update(|cx| fndn::Theme::set_mode(mode, cx));
+        for (name, story, instants) in stories() {
+            let writes = name == "answers";
+            let (wide, tall) = if writes { (1180, 640) } else { (760, 400) };
+            let whole = Area { x: 0, y: 0, width: wide, height: tall };
+            let screen = Screen { whole, free: whole, scale: 1. };
+            let settings = Settings { writes, ..Settings::default() };
+            let home = cx.new(|_| Home::still(settings, Shown::default()));
+            home.update(cx, |home, _| {
+                let under = if mode == Mode::Light { [250; 3] } else { [18; 3] };
+                let area = Area { x: 40, y: 320, width: 720, height: 300 };
+                home.shown.room = Some(Quiet { area, calm: true, under });
+                let mut ball = home.ball.borrow_mut();
+                ball.bar_is((wide as f32 / 2., 30.), 28.);
+                // There is none: the sheet draws all of the ball.
+                ball.bar_is_away(true);
+                ball.orb.feels(crate::orb::Mood::Works);
+            });
+            let over = cx.new(|_| Overlay::alone(home.clone(), screen));
+            let page = over.clone();
+            let window = cx
+                .update(|cx| {
+                    cx.open_window(options(wide as f32, tall as f32), move |_, cx| {
+                        cx.new(move |_| Page { over: page })
+                    })
+                })
+                .await?;
+            cx.background_executor().timer(SETTLE).await;
+            let any: gpui::AnyWindowHandle = window.into();
+            let start = Instant::now();
+            let mut pictures = Vec::new();
+            let last = instants.last().copied().unwrap_or_default();
+            for at in (0..=last).step_by(STEP as usize) {
+                let told = story.iter().rfind(|(from, _)| *from <= at).map(|(_, told)| told);
+                let told = told.cloned().unwrap_or_default();
+                let now = start + Duration::from_millis(at);
+                let shoots = instants.iter().any(|wanted| (at..at + STEP).contains(wanted));
+                let picture = any.update(cx, |_, window, cx| {
+                    let ball = home.read(cx).ball.clone();
+                    ball.borrow_mut().says = Says {
+                        text: match told.pointer.map_or(0, |pointer| pointer.moves) {
+                            0 => "",
+                            1 => "Opening the backlog",
+                            2 => "Opening the new issue",
+                            _ => "Reading the page",
+                        }
+                        .into(),
+                        shimmers: true,
+                        ..Says::default()
+                    };
+                    let written = home.read(cx).written;
+                    let seat = match (written, told.pointer) {
+                        (Some((at, across)), _) => Seat::Writing(at, across),
+                        (_, Some(pointer)) => Seat::Pointer((pointer.at.x as f32, pointer.at.y as f32)),
+                        _ => Seat::Bar,
+                    };
+                    let follows = matches!(ball.borrow().seat(), Seat::Pointer(_));
+                    if !(follows && matches!(seat, Seat::Pointer(_))) {
+                        ball.borrow_mut().goes_to(seat, now);
+                    }
+                    if writes {
+                        home.update(cx, |home, _| home.shown.view.written = answered(at));
+                    }
+                    over.update(cx, |over, cx| over.lives(&told, now, window, cx));
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                    shoots.then(|| (window.render_to_image(), window.scale_factor()))
+                })?;
+                if let Some((picture, scale)) = picture {
+                    // The window is as large as the system wants it.
+                    let side = |points: i32| (points as f32 * scale) as u32;
+                    let mut picture = picture?;
+                    let page = image::imageops::crop(&mut picture, 0, 0, side(wide), side(tall));
+                    pictures.push(page.to_image());
+                }
+            }
+            window.update(cx, |_, window, _| window.remove_window())?;
+            let theme = if mode == Mode::Light { "light" } else { "dark" };
+            side_by_side(&pictures, if writes { 2 } else { 3 })?.save(folder.join(format!("film-{name}-{theme}.png")))?;
+        }
+    }
+    cx.update(|cx| fndn::Theme::set_mode(Mode::Light, cx));
+    Ok(())
+}
+
+fn side_by_side(pictures: &[image::RgbaImage], across: u32) -> anyhow::Result<image::RgbaImage> {
+    let first = pictures.first().ok_or_else(|| anyhow::anyhow!("no picture was taken"))?;
+    let (wide, tall) = (first.width() + 6, first.height() + 6);
+    let rows = u32::try_from(pictures.len())?.div_ceil(across);
+    let gray = image::Rgba([128, 128, 128, 255]);
+    let mut all = image::RgbaImage::from_pixel(wide * across, tall * rows, gray);
+    for (picture, at) in pictures.iter().zip(0u32..) {
+        let (x, y) = (at % across * wide, at / across * tall);
+        image::imageops::replace(&mut all, picture, x.into(), y.into());
+    }
+    Ok(all)
 }

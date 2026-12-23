@@ -22,6 +22,16 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$program" "$app/Contents/MacOS/aloud"
 cp "$root/LICENSE" "$root/NOTICE" "$app/Contents/Resources/"
+# Its icon, in every size macOS shows it in.
+icons="$(mktemp -d)/Aloud.iconset"
+mkdir -p "$icons"
+for side in 16 32 128 256 512; do
+    sips -z $side $side "$root/assets/icon.png" --out "$icons/icon_${side}x$side.png" > /dev/null
+    double=$((side * 2))
+    sips -z $double $double "$root/assets/icon.png" --out "$icons/icon_${side}x$side@2x.png" > /dev/null
+done
+iconutil -c icns "$icons" -o "$app/Contents/Resources/Aloud.icns"
+rm -rf "$(dirname "$icons")"
 # Without a word on the microphone, macOS ends an application that opens it.
 cat > "$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -34,6 +44,8 @@ cat > "$app/Contents/Info.plist" <<EOF
     <string>Aloud</string>
     <key>CFBundleExecutable</key>
     <string>aloud</string>
+    <key>CFBundleIconFile</key>
+    <string>Aloud</string>
     <key>CFBundleIdentifier</key>
     <string>com.colinespinas.aloud</string>
     <key>CFBundleInfoDictionaryVersion</key>

@@ -3,6 +3,9 @@
 //! keyboard are not touched.
 //!
 //! `cargo run --release -p conversation --example browser -- <models> <agents> <browser> <page> <model> <effort> [yes|no] <request>...`
+//!
+//! A request that begins with `+3.5:` is said that many seconds after the one
+//! before it, whatever goes on.
 
 use base64::{Engine as _, prelude::BASE64_STANDARD};
 use conversation::{
@@ -436,7 +439,7 @@ fn tried(arguments: std::iter::Skip<std::env::Args>) {
     let page = Arc::new(Page::open(&next(), &next()));
     let mut settings = Settings {
         folder: Some(std::env::temp_dir()),
-        reading: conversation::settings::Reading::Nothing,
+        writes: true,
         ..Default::default()
     };
     let options = settings.options.entry(settings.agent.clone()).or_default();
@@ -465,7 +468,14 @@ fn tried(arguments: std::iter::Skip<std::env::Args>) {
     if log::set_logger(Box::leak(Box::new(Log(Instant::now())))).is_ok() {
         log::set_max_level(log::LevelFilter::Debug);
     }
-    for request in arguments {
+    let later = |arguments: &mut std::iter::Peekable<_>| {
+        let said: String = arguments.next_if(|said: &String| said.starts_with('+'))?;
+        let (seconds, said) = said[1..].split_once(':').expect("seconds, then what is said");
+        let seconds = seconds.parse().expect("how many seconds");
+        Some((Duration::from_secs_f32(seconds), said.to_string()))
+    };
+    while let Some(request) = arguments.next() {
+        let mut next = later(&mut arguments);
         println!("\n> {request}");
         let before = engine.shown().view.lines.len();
         let asked = Instant::now();
@@ -474,6 +484,11 @@ fn tried(arguments: std::iter::Skip<std::env::Args>) {
         let mut answered = false;
         loop {
             let _ = changes.recv_timeout(Duration::from_millis(5));
+            if let Some((_, said)) = next.take_if(|(at, _)| asked.elapsed() >= *at) {
+                println!("\n> after {:.1?}: {said}", asked.elapsed());
+                engine.tell(Command::Tell(said));
+                next = later(&mut arguments);
+            }
             let shown = engine.shown();
             begun |= shown.view.status == Status::Thinking;
             if first.is_none() && shown.view.timing.first_word.is_some() {
@@ -495,7 +510,7 @@ fn tried(arguments: std::iter::Skip<std::env::Args>) {
                 Some(_) => {}
                 None => answered = false,
             }
-            if begun && matches!(shown.view.status, Status::Listening | Status::Starting | Status::Muted) {
+            if begun && next.is_none() && matches!(shown.view.status, Status::Listening | Status::Starting | Status::Muted) {
                 break;
             }
             if asked.elapsed() > Duration::from_secs(90) {
@@ -510,6 +525,10 @@ fn tried(arguments: std::iter::Skip<std::env::Args>) {
             if line.by != By::User {
                 println!("  {:?}: {}", line.by, line.text.trim());
             }
+        }
+        println!("  room: {:?}", shown.room);
+        if let Some(written) = &shown.view.written {
+            println!("  written: {:?}", written.text);
         }
         for mark in &shown.marks {
             println!("  drawn: {mark:?}");

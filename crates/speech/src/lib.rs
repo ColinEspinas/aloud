@@ -6,6 +6,8 @@
 //! - [`hearing`] turns the microphone into what the user said, a turn at a
 //!   time;
 //! - [`deciphering`] finds the words in it, while the user speaks;
+//! - [`ending`] tells a sentence from the beginning of one, for the user not
+//!   to be cut while they look for a word;
 //! - [`pieces`] cuts an answer, as it is written, into what is said at once;
 //! - [`voices`] says those pieces, on this computer or with ElevenLabs;
 //! - [`models`] is what is downloaded for the computer to hear and speak by
@@ -16,6 +18,7 @@
 
 pub mod audio;
 pub mod deciphering;
+pub mod ending;
 pub mod hearing;
 pub mod models;
 pub mod pieces;

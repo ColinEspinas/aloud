@@ -3,15 +3,22 @@
 //! they are taken to be done.
 
 use crate::{
+    Language,
+    ending::{Ending, worded},
     hearing::RATE,
     models::{Model, Models},
 };
 use sherpa_onnx::{
-    OfflineModelConfig, OfflineRecognizer, OfflineRecognizerConfig, OfflineTransducerModelConfig,
+    LinearResampler, OfflineModelConfig, OfflineRecognizer, OfflineRecognizerConfig,
+    OfflineRecognizerResult, OfflineTransducerModelConfig, Wave,
 };
 use std::{
     io,
-    sync::mpsc::{Receiver, Sender, channel},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+        mpsc::{Receiver, Sender, channel},
+    },
     time::{Duration, Instant},
 };
 
@@ -29,8 +36,128 @@ pub(crate) fn samples(lasting: Duration) -> usize {
     (lasting.as_secs_f64() * f64::from(RATE)) as usize
 }
 
-pub(crate) fn worded(text: &str) -> bool {
-    text.chars().any(char::is_alphanumeric)
+/// Below this, a sound is too brief to tell its language by itself: three
+/// words of French are heard as English that sounds the same.
+const BRIEF: Duration = Duration::from_millis(2200);
+/// How much of what was said before it is then heard again, up to how long
+/// after its last word, and what is left between the two.
+const AGAIN: Duration = Duration::from_millis(1300);
+const REST: Duration = Duration::from_millis(160);
+const BETWEEN: Duration = Duration::from_millis(100);
+/// How long that is waited for from the silence on, on a computer too busy to
+/// have done it by the end of the turn: then it is taken as heard by itself.
+const AWAITED: Duration = Duration::from_millis(400);
+/// How early the first word may be placed, in seconds.
+const EARLY: f32 = 0.2;
+/// How sure the recogniser is of what is right however else it is heard.
+const SURE: f32 = -0.07;
+/// How sure it is of what helps it with what comes next, and the speech and
+/// words there are in that.
+const KNOWN: f32 = -0.15;
+const TELLING: Duration = Duration::from_millis(800);
+const WORDS: usize = 3;
+
+/// What was understood of a sound.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Understood {
+    pub text: String,
+    /// How sure of it the recogniser is: 0 when it is certain, and less when
+    /// it is not.
+    pub sure: f32,
+}
+
+/// The end of something said before, heard again with what is brief: it
+/// tells which language is spoken, and how.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Earlier(Arc<[f32]>);
+
+impl Earlier {
+    /// From a sound in which speech ends at `end`.
+    fn new(sound: &[f32], end: usize) -> Self {
+        let from = end.saturating_sub(samples(AGAIN));
+        let to = (end + samples(REST)).min(sound.len());
+        Self(sound[from.min(to)..to].into())
+    }
+
+    /// From the sample of `language` that comes with the recogniser, for
+    /// when nothing was said yet.
+    pub fn sample(models: &Models, language: Language) -> Option<Self> {
+        let file = format!("test_wavs/{}.wav", language.code());
+        let file = models.path(Model::Recogniser).join(file);
+        if !file.is_file() {
+            return None;
+        }
+        let wave = Wave::read(&file.display().to_string())?;
+        let sound = match wave.sample_rate() {
+            rate if rate == RATE as i32 => wave.samples().to_vec(),
+            rate => LinearResampler::create(rate, RATE as i32)?.resample(wave.samples(), true),
+        };
+        let least = 0.04 * loudest(&sound);
+        let end = sound.iter().rposition(|sample| sample.abs() > least)?;
+        Some(Self::new(&sound, end))
+    }
+}
+
+fn loudest(sound: &[f32]) -> f32 {
+    sound.iter().fold(0.0, |most, sample| most.max(sample.abs()))
+}
+
+/// How loud what is said in `sound` is, whatever the silence around it.
+fn loudness(sound: &[f32]) -> f32 {
+    let least = 0.05 * loudest(sound);
+    let (sum, count) = sound
+        .iter()
+        .filter(|sample| sample.abs() > least)
+        .fold((0.0, 0), |(sum, count), sample| (sum + sample * sample, count + 1));
+    (sum / count.max(1) as f32).sqrt()
+}
+
+/// What was understood, from the token `from` on.
+fn understood(result: &OfflineRecognizerResult, from: usize) -> Understood {
+    let text = result.tokens[from..].concat();
+    let sure = result.ys_log_probs.get(from..).unwrap_or_default();
+    Understood {
+        text: text.trim().to_string(),
+        sure: sure.iter().sum::<f32>() / sure.len().max(1) as f32,
+    }
+}
+
+/// `text` without what ended the sentence before, and with a capital.
+fn begun(text: &str) -> String {
+    let text = text.trim_start_matches(|sign: char| !sign.is_alphanumeric());
+    let mut letters = text.chars();
+    letters
+        .next()
+        .map(|first| first.to_uppercase().chain(letters).collect())
+        .unwrap_or_default()
+}
+
+/// Which of two ways a sound was understood is right: `after` something else,
+/// or `alone`.
+fn surer(after: Understood, alone: Understood) -> Understood {
+    let words = |text: &str| -> String {
+        let letters = text.chars().filter(|letter| letter.is_alphanumeric());
+        letters.flat_map(char::to_lowercase).collect()
+    };
+    // The same, but for the sign that says it is over: someone would be
+    // waited for with nothing more to say.
+    if worded(&after.text) && words(&after.text) == words(&alone.text) {
+        return match Ending::of(&alone.text) {
+            Ending::Whole => alone,
+            _ => after,
+        };
+    }
+    // Little is made of what is no word by itself.
+    let least = if worded(&alone.text) {
+        alone.sure.min(SURE)
+    } else {
+        SURE
+    };
+    if worded(&after.text) && after.sure >= least {
+        after
+    } else {
+        alone
+    }
 }
 
 /// Finds the words in a sound, whatever the language.
@@ -65,18 +192,56 @@ impl Recogniser {
 
     /// The words in `sound`, at [`RATE`].
     pub fn decipher(&self, sound: &[f32]) -> String {
+        self.understand(sound, None).text
+    }
+
+    /// What is said in `sound`, after `earlier` when it is given.
+    pub fn understand(&self, sound: &[f32], earlier: Option<&Earlier>) -> Understood {
+        match earlier {
+            Some(earlier) => self.after(earlier, sound),
+            None => self
+                .hear(sound)
+                .map(|result| understood(&result, 0))
+                .unwrap_or_default(),
+        }
+    }
+
+    fn hear(&self, sound: &[f32]) -> Option<OfflineRecognizerResult> {
         // The engine ends the program when it is given next to nothing.
         if sound.len() < samples(SHORT) {
-            return String::new();
+            return None;
         }
         let stream = self.0.create_stream();
         // All of it at once: it takes no more after that.
         stream.accept_waveform(RATE as i32, sound);
         self.0.decode(&stream);
-        stream
-            .get_result()
-            .map(|result| result.text.trim().to_string())
-            .unwrap_or_default()
+        stream.get_result()
+    }
+
+    fn after(&self, Earlier(earlier): &Earlier, sound: &[f32]) -> Understood {
+        // As loud as each other, and in the same room: one is louder than
+        // the other would be taken for the one who speaks.
+        let gain = loudness(sound) / loudness(earlier).max(1e-6);
+        let mut both: Vec<f32> = earlier.iter().map(|sample| sample * gain).collect();
+        both.extend(&sound[..samples(BETWEEN).min(sound.len())]);
+        let begins = both.len() as f32 / RATE as f32 - EARLY;
+        both.extend(sound);
+        let Some(result) = self.hear(&both) else {
+            return Understood::default();
+        };
+        let times = result.timestamps.as_deref().unwrap_or_default();
+        // From the first word on, and not from the end of the last one before.
+        let from = result
+            .tokens
+            .iter()
+            .zip(times)
+            .position(|(token, time)| *time >= begins && token.starts_with(' '))
+            .unwrap_or(result.tokens.len());
+        let Understood { text, sure } = understood(&result, from);
+        Understood {
+            text: begun(&text),
+            sure,
+        }
     }
 }
 
@@ -86,53 +251,92 @@ fn threads() -> i32 {
     (cores / 2).clamp(1, 4) as i32
 }
 
+struct Asked {
+    of: u64,
+    sound: Vec<f32>,
+    earlier: Option<Earlier>,
+}
+
 struct Deciphered {
     of: u64,
-    text: String,
+    what: Understood,
     took: Duration,
 }
 
-/// The thread that deciphers, one sound after the other.
+/// How the words of a sound are found, after others or by itself.
+type Understand = dyn Fn(&[f32], Option<&Earlier>) -> Understood + Send + Sync;
+
+/// The threads that decipher, each one sound after the other: one for what is
+/// shown, one for what is said, which the first never makes wait.
 pub(crate) struct Deciphering {
-    sounds: Sender<(u64, Vec<f32>)>,
+    glances: Sender<Asked>,
+    sounds: Sender<Asked>,
     texts: Receiver<Deciphered>,
     last: u64,
+    /// The last sound that is not a glance: those before are of less use.
+    latest: Arc<AtomicU64>,
 }
 
 impl Deciphering {
-    pub fn start(decipher: impl Fn(&[f32]) -> String + Send + 'static) -> io::Result<Self> {
-        let (sounds, asked) = channel::<(u64, Vec<f32>)>();
+    pub fn start(
+        understand: impl Fn(&[f32], Option<&Earlier>) -> Understood + Send + Sync + 'static,
+    ) -> io::Result<Self> {
+        let understand: Arc<Understand> = Arc::new(understand);
+        let latest = Arc::new(AtomicU64::new(0));
         let (told, texts) = channel();
-        std::thread::Builder::new()
-            .name("deciphering".into())
-            .spawn(move || {
-                while let Ok((of, sound)) = asked.recv() {
+        let start = |name: &str, glances: bool| -> io::Result<Sender<Asked>> {
+            let (sounds, asked) = channel::<Asked>();
+            let (understand, told) = (understand.clone(), told.clone());
+            let latest = latest.clone();
+            std::thread::Builder::new().name(name.into()).spawn(move || {
+                while let Ok(Asked { of, sound, earlier }) = asked.recv() {
                     let at = Instant::now();
-                    let text = decipher(&sound);
+                    // They went on since: how else it could be heard is of
+                    // no use, and would make what they say now wait.
+                    let late =
+                        !glances && earlier.is_some() && of < latest.load(Ordering::Relaxed);
+                    let what = if late {
+                        Understood::default()
+                    } else {
+                        understand(&sound, earlier.as_ref())
+                    };
                     let took = at.elapsed();
-                    if told.send(Deciphered { of, text, took }).is_err() {
+                    if told.send(Deciphered { of, what, took }).is_err() {
                         break;
                     }
                 }
             })?;
+            Ok(sounds)
+        };
         Ok(Self {
-            sounds,
+            glances: start("glances", true)?,
+            sounds: start("deciphering", false)?,
             texts,
             last: 0,
+            latest,
         })
     }
 
-    fn ask(&mut self, sound: Vec<f32>) -> u64 {
+    fn ask(&mut self, sound: Vec<f32>, earlier: Option<Earlier>) -> u64 {
         self.last += 1;
-        let _ = self.sounds.send((self.last, sound));
-        self.last
+        let of = self.last;
+        self.latest.store(of, Ordering::Relaxed);
+        let _ = self.sounds.send(Asked { of, sound, earlier });
+        of
+    }
+
+    fn ask_glance(&mut self, sound: Vec<f32>, earlier: Option<Earlier>) -> u64 {
+        self.last += 1;
+        let of = self.last;
+        let _ = self.glances.send(Asked { of, sound, earlier });
+        of
     }
 
     /// Waits for the text of the sound `of`.
     fn wait(&self, of: u64) -> String {
         while let Ok(text) = self.texts.recv() {
             if text.of == of {
-                return text.text;
+                return text.what.text;
             }
         }
         String::new()
@@ -146,6 +350,8 @@ enum Why {
     Glance,
     /// The user stopped, maybe for good: all of what they said, up to there.
     Pause { upto: usize },
+    /// The same sound, after what was said before it.
+    Again { upto: usize },
 }
 
 /// What the user is saying.
@@ -156,8 +362,14 @@ pub(crate) struct Saying {
     settled: String,
     /// What was understood of `sound` at the last pause, and how much of it
     /// that was.
-    paused: (usize, String),
+    paused: (usize, Understood),
+    /// What was said before, by the user if they said something.
+    earlier: Option<Earlier>,
+    /// Where in `sound` they were last heard to speak.
+    spoken: usize,
     asked: Vec<(u64, Why)>,
+    /// Until when what is heard again is worth waiting for.
+    awaited: Option<Instant>,
     /// How much of `sound` had come at the last look.
     looked: usize,
     /// The computer is left alone until then.
@@ -165,12 +377,16 @@ pub(crate) struct Saying {
     /// Whether they spoke since the last pause.
     spoke: bool,
     partly: String,
+    /// What of it was told already.
+    told: String,
 }
 
 impl Saying {
-    pub fn new(before: Vec<f32>) -> Self {
+    pub fn new(before: Vec<f32>, earlier: Option<Earlier>) -> Self {
         Self {
+            spoken: before.len(),
             sound: before,
+            earlier,
             spoke: true,
             ..Self::default()
         }
@@ -188,7 +404,9 @@ impl Saying {
     ) -> Option<String> {
         self.sound.extend(sound);
         self.spoke |= voiced;
-        let before = self.partly.clone();
+        if voiced {
+            self.spoken = self.sound.len();
+        }
         while let Ok(text) = deciphering.texts.try_recv() {
             self.deciphered(text);
         }
@@ -201,9 +419,13 @@ impl Saying {
         {
             self.looked = self.sound.len();
             let new = self.sound[self.paused.0..].to_vec();
-            self.asked.push((deciphering.ask(new), Why::Glance));
+            let asked = deciphering.ask_glance(new, self.helped());
+            self.asked.push((asked, Why::Glance));
         }
-        (self.partly != before).then(|| self.partly.clone())
+        (self.partly != self.told).then(|| {
+            self.told.clone_from(&self.partly);
+            self.partly.clone()
+        })
     }
 
     /// Has all of it deciphered, for the end to be known if this is it.
@@ -211,12 +433,25 @@ impl Saying {
         self.spoke = false;
         self.looked = self.sound.len();
         let upto = self.sound.len();
-        let asked = deciphering.ask(self.sound.clone());
+        // All of it says more than a part does, and later.
+        self.asked.retain(|(_, why)| *why != Why::Glance);
+        // By itself first: that is all there is when time runs out.
+        let asked = deciphering.ask(self.sound.clone(), None);
         self.asked.push((asked, Why::Pause { upto }));
+        if let Some(earlier) = self.helped() {
+            let again = deciphering.ask(self.sound.clone(), Some(earlier));
+            self.asked.push((again, Why::Again { upto }));
+            self.awaited = Some(Instant::now() + AWAITED);
+        }
         asked
     }
 
-    fn deciphered(&mut self, Deciphered { of, text, took }: Deciphered) {
+    /// What was said before, when what is said now is too brief to do without.
+    fn helped(&self) -> Option<Earlier> {
+        self.earlier.clone().filter(|_| self.brief())
+    }
+
+    fn deciphered(&mut self, Deciphered { of, what, took }: Deciphered) {
         // Anything else was asked of what someone said before.
         let Some(at) = self.asked.iter().position(|(asked, _)| *asked == of) else {
             return;
@@ -225,33 +460,59 @@ impl Saying {
         self.rest = Some(Instant::now() + took * 2);
         match self.asked.remove(at).1 {
             Why::Glance => {
-                if worded(&text) {
-                    self.partly = joined(&[&self.settled, &self.paused.1, &text]);
+                if worded(&what.text) {
+                    self.partly = joined(&[&self.settled, &self.paused.1.text, &what.text]);
                 }
             }
             Why::Pause { upto } => {
-                if upto >= samples(LONG) && self.asked.is_empty() && worded(&text) {
-                    self.settled = joined(&[&self.settled, &text]);
+                if upto >= samples(LONG) && self.asked.is_empty() && worded(&what.text) {
+                    self.settled = joined(&[&self.settled, &what.text]);
                     self.sound.drain(..upto);
                     self.looked = self.looked.saturating_sub(upto);
+                    self.spoken = self.spoken.saturating_sub(upto);
                     self.paused = Default::default();
                 } else {
-                    self.paused = (upto, text);
+                    self.paused = (upto, what);
                 }
-                let said = joined(&[&self.settled, &self.paused.1]);
-                if worded(&said) {
-                    self.partly = said;
+                // Not shown when it may be put right in a moment.
+                if !self.asked.contains(&(of + 1, Why::Again { upto })) {
+                    self.show();
+                }
+            }
+            Why::Again { upto } => {
+                if upto == self.paused.0 {
+                    self.paused.1 = surer(what, std::mem::take(&mut self.paused.1));
+                    self.show();
                 }
             }
         }
     }
 
-    /// All they said, now that they are done.
-    pub fn end(mut self, deciphering: &mut Deciphering) -> String {
+    fn show(&mut self) {
+        let said = self.said();
+        if worded(&said) {
+            self.partly = said;
+        }
+    }
+
+    fn said(&self) -> String {
+        joined(&[&self.settled, &self.paused.1.text])
+    }
+
+    /// How what they said so far ends, now that they are silent. Waits for
+    /// it to be deciphered.
+    pub fn ending(&mut self, deciphering: &mut Deciphering) -> Ending {
+        self.known(deciphering);
+        Ending::of(&self.said())
+    }
+
+    /// Waits for all of it to be deciphered.
+    fn known(&mut self, deciphering: &mut Deciphering) {
         let last = if self.spoke {
             Some(self.pause(deciphering))
         } else {
-            self.asked.last().map(|(asked, _)| *asked)
+            let pause = |(_, why): &&(u64, Why)| matches!(why, Why::Pause { .. });
+            self.asked.iter().rfind(pause).map(|(asked, _)| *asked)
         };
         while let Some(last) = last
             && let Ok(text) = deciphering.texts.recv()
@@ -262,13 +523,37 @@ impl Saying {
                 break;
             }
         }
-        joined(&[&self.settled, &self.paused.1])
+        while let Some(awaited) = self.awaited
+            && self.asked.iter().any(|(_, why)| matches!(why, Why::Again { .. }))
+            && let left = awaited.saturating_duration_since(Instant::now())
+            && let Ok(text) = deciphering.texts.recv_timeout(left)
+        {
+            self.deciphered(text);
+        }
+    }
+
+    /// Whether little enough was said for its words to be worth looking for
+    /// at the first silence.
+    pub fn brief(&self) -> bool {
+        self.sound.len() < samples(BRIEF) && self.settled.is_empty()
+    }
+
+    /// All they said, now that they are done, and what of it helps with what
+    /// they say next.
+    pub fn end(mut self, deciphering: &mut Deciphering) -> (String, Option<Earlier>) {
+        self.known(deciphering);
+        let Understood { text, sure } = &self.paused.1;
+        let helps = *sure >= KNOWN
+            && text.split_whitespace().count() >= WORDS
+            && self.spoken >= samples(TELLING);
+        let earlier = helps.then(|| Earlier::new(&self.sound, self.spoken));
+        (self.said(), earlier)
     }
 }
 
 /// The words of `sound`, waited for.
 pub(crate) fn now(sound: Vec<f32>, deciphering: &mut Deciphering) -> String {
-    let asked = deciphering.ask(sound);
+    let asked = deciphering.ask(sound, None);
     deciphering.wait(asked)
 }
 
@@ -285,13 +570,16 @@ mod tests {
 
     /// Each second of sound is a word: the number its samples are.
     fn words() -> Deciphering {
-        Deciphering::start(|sound| {
+        Deciphering::start(|sound, _| {
             let words: Vec<String> = sound
                 .chunks(SECOND)
                 .filter(|second| second[0] > 0.0)
                 .map(|second| second[0].to_string())
                 .collect();
-            words.join(" ")
+            Understood {
+                text: words.join(" "),
+                sure: 0.0,
+            }
         })
         .expect("a thread")
     }
@@ -305,30 +593,153 @@ mod tests {
     }
 
     #[test]
+    fn of_two_ways_to_understand_the_surer_is_kept() {
+        let of = |text: &str, sure| Understood {
+            text: text.into(),
+            sure,
+        };
+        let kept = |after, alone| surer(after, alone).text;
+        let (right, wrong) = (of("Teste celle-là.", -0.1), of("Best seller.", -0.45));
+        assert_eq!(kept(right.clone(), wrong.clone()), right.text);
+        assert_eq!(kept(wrong, right.clone()), right.text);
+        // That it is over is heard one way or the other.
+        assert_eq!(kept(of("Ça marche", -0.01), of("Ça marche.", -0.2)), "Ça marche.");
+        assert_eq!(kept(of("Ça marche.", -0.3), of("Ça marche", -0.1)), "Ça marche.");
+        // A cough is no word, whatever was said before it.
+        assert_eq!(kept(of("Lui.", -0.3), of("Uh", -0.9)), "Uh");
+        assert_eq!(kept(of("Oui.", -0.3), of("", 0.0)), "");
+    }
+
+    /// A phrase heard as something else by itself than `after` another, which
+    /// takes `lasting` to find.
+    fn heard_twice(after: &'static str, lasting: u64) -> (Saying, Deciphering) {
+        let deciphering = Deciphering::start(move |_, earlier| {
+            let (text, sure) = match earlier {
+                Some(_) => (after, -0.1),
+                None => ("Best seller.", -0.5),
+            };
+            std::thread::sleep(Duration::from_millis(earlier.map_or(1, |_| lasting)));
+            Understood {
+                text: text.into(),
+                sure,
+            }
+        });
+        let earlier = Earlier(vec![1.0; SECOND].into());
+        let saying = Saying::new(vec![1.0; SECOND], Some(earlier));
+        (saying, deciphering.expect("threads"))
+    }
+
+    #[test]
+    fn a_brief_phrase_is_heard_after_what_came_before_it() {
+        let (mut saying, mut deciphering) = heard_twice("Teste celle-là,", 40);
+        saying.pause(&mut deciphering);
+        assert_eq!(saying.ending(&mut deciphering), Ending::Hanging);
+        let told = saying.hear(&[], false, false, &mut deciphering);
+        assert_eq!(told.as_deref(), Some("Teste celle-là,"));
+        assert_eq!(saying.end(&mut deciphering).0, "Teste celle-là,");
+    }
+
+    #[test]
+    fn a_busy_computer_does_not_make_the_user_wait() {
+        let (mut saying, mut deciphering) = heard_twice("Teste celle-là,", 5000);
+        saying.pause(&mut deciphering);
+        let at = Instant::now();
+        assert_eq!(saying.ending(&mut deciphering), Ending::Whole);
+        assert_eq!(saying.end(&mut deciphering).0, "Best seller.");
+        assert!(at.elapsed() < AWAITED * 3);
+    }
+
+    #[test]
+    fn who_goes_on_is_not_kept_waiting_by_what_they_said_before() {
+        let (mut saying, mut deciphering) = heard_twice("Teste celle-là.", 200);
+        let at = Instant::now();
+        for _ in 0..20 {
+            saying.pause(&mut deciphering);
+        }
+        assert_eq!(saying.end(&mut deciphering).0, "Teste celle-là.");
+        assert!(at.elapsed() < Duration::from_millis(20 * 200));
+    }
+
+    #[test]
+    fn a_glance_that_comes_late_is_not_shown() {
+        let (mut saying, mut deciphering) = heard_twice("Teste celle", 60);
+        saying.hear(&[1.0; 16], true, false, &mut deciphering);
+        assert_eq!(saying.asked, [(1, Why::Glance)]);
+        saying.earlier = None;
+        saying.pause(&mut deciphering);
+        assert_eq!(saying.ending(&mut deciphering), Ending::Whole);
+        std::thread::sleep(Duration::from_millis(90));
+        let told = saying.hear(&[], false, false, &mut deciphering);
+        assert_eq!(told.as_deref(), Some("Best seller."));
+        assert_eq!(saying.end(&mut deciphering).0, "Best seller.");
+    }
+
+    #[test]
+    fn what_comes_after_a_sentence_begins_one() {
+        assert_eq!(begun(". celle de droite."), "Celle de droite.");
+        assert_eq!(begun("écris bonjour"), "Écris bonjour");
+        assert_eq!(begun(" , "), "");
+    }
+
+    #[test]
+    fn what_helps_with_the_next_words_is_the_end_of_the_last_ones() {
+        let mut deciphering = words();
+        let mut saying = Saying::new(vec![1.0; SECOND], None);
+        say(&mut saying, 2, &mut deciphering);
+        assert_eq!(saying.end(&mut deciphering).1, None, "two words say little");
+        let mut saying = Saying::new(vec![1.0; SECOND], None);
+        for word in [2, 3] {
+            say(&mut saying, word, &mut deciphering);
+        }
+        pause(&mut saying, &mut deciphering);
+        let (_, earlier) = saying.end(&mut deciphering);
+        let Earlier(sound) = earlier.expect("something to go by");
+        assert_eq!(sound.len(), samples(AGAIN + REST));
+        assert_eq!((sound[0], sound[samples(AGAIN)]), (2.0, 0.0));
+    }
+
+    #[test]
+    fn how_it_ends_is_known_before_it_does() {
+        let mut deciphering = Deciphering::start(|_, _| Understood {
+            text: "Open the".into(),
+            sure: 0.0,
+        })
+        .expect("a thread");
+        let mut saying = Saying::new(vec![1.0; SECOND], None);
+        pause(&mut saying, &mut deciphering);
+        assert_eq!(saying.ending(&mut deciphering), Ending::Hanging);
+        // What is known then is still told.
+        let told = saying.hear(&[0.0], false, true, &mut deciphering);
+        assert_eq!(told.as_deref(), Some("Open the"));
+        assert_eq!(saying.hear(&[0.0], false, true, &mut deciphering), None);
+        assert_eq!(saying.end(&mut deciphering).0, "Open the");
+    }
+
+    #[test]
     fn what_is_said_is_known_from_the_pause_that_ends_it() {
         let mut deciphering = words();
-        let mut saying = Saying::new(vec![1.0; SECOND]);
+        let mut saying = Saying::new(vec![1.0; SECOND], None);
         say(&mut saying, 2, &mut deciphering);
         pause(&mut saying, &mut deciphering);
         let asked = deciphering.last;
-        assert_eq!(saying.end(&mut deciphering), "1 2");
+        assert_eq!(saying.end(&mut deciphering).0, "1 2");
         assert_eq!(deciphering.last, asked, "nothing is deciphered twice");
     }
 
     #[test]
     fn a_pause_that_isn_t_the_end_loses_nothing() {
         let mut deciphering = words();
-        let mut saying = Saying::new(vec![1.0; SECOND]);
+        let mut saying = Saying::new(vec![1.0; SECOND], None);
         pause(&mut saying, &mut deciphering);
         say(&mut saying, 3, &mut deciphering);
         // Done with no pause noticed.
-        assert_eq!(saying.end(&mut deciphering), "1 3");
+        assert_eq!(saying.end(&mut deciphering).0, "1 3");
     }
 
     #[test]
     fn a_long_speech_is_taken_a_part_at_a_time() {
         let mut deciphering = words();
-        let mut saying = Saying::new(vec![1.0; SECOND]);
+        let mut saying = Saying::new(vec![1.0; SECOND], None);
         for word in 2..=30 {
             say(&mut saying, word, &mut deciphering);
             if word % 5 == 0 {
@@ -343,18 +754,18 @@ mod tests {
         }
         let all: Vec<String> = (1..=30).map(|word| word.to_string()).collect();
         assert_eq!(saying.partly, all.join(" "));
-        assert_eq!(saying.end(&mut deciphering), all.join(" "));
+        assert_eq!(saying.end(&mut deciphering).0, all.join(" "));
     }
 
     #[test]
     fn what_was_asked_of_a_turn_before_is_not_said_in_this_one() {
         let mut deciphering = words();
-        let mut before = Saying::new(vec![1.0; SECOND]);
+        let mut before = Saying::new(vec![1.0; SECOND], None);
         pause(&mut before, &mut deciphering);
         // The microphone is turned off, then on.
         drop(before);
-        let mut saying = Saying::new(vec![2.0; SECOND]);
+        let mut saying = Saying::new(vec![2.0; SECOND], None);
         pause(&mut saying, &mut deciphering);
-        assert_eq!(saying.end(&mut deciphering), "2");
+        assert_eq!(saying.end(&mut deciphering).0, "2");
     }
 }

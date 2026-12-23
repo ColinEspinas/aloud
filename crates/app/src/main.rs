@@ -21,6 +21,7 @@ mod pill;
 #[cfg(feature = "pictures")]
 mod pictures;
 mod preferences;
+mod saying;
 mod secret;
 mod shortcut;
 mod words;
@@ -76,6 +77,16 @@ fn main() -> ExitCode {
     #[cfg(feature = "pictures")]
     if let Some(folder) = after("--pictures") {
         pictures::take(folder);
+        return ExitCode::SUCCESS;
+    }
+
+    #[cfg(feature = "pictures")]
+    if let Some(folder) = after("--written") {
+        let requests = std::env::args().skip_while(|argument| argument != "--written").skip(2);
+        if let Ok(log) = fs::File::create(folder.join("log.txt")) {
+            let _ = KEPT.set(log);
+        }
+        pictures::written(folder, requests.collect());
         return ExitCode::SUCCESS;
     }
 

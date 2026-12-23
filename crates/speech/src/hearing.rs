@@ -1,7 +1,9 @@
 //! What the user says, heard on a thread of its own.
 
 use crate::{
-    deciphering::{self, Deciphering, Recogniser, Saying, samples, worded},
+    Language,
+    deciphering::{self, Deciphering, Earlier, Recogniser, Saying, samples},
+    ending::{Ending, worded},
     models::{Model, Models},
     turns::{Patience, Turn, Turns},
 };
@@ -29,6 +31,9 @@ const KEPT: usize = RATE as usize;
 /// The silence after which what was said is deciphered, in case it ends
 /// there: well before it is taken to, for the words to be known by then.
 const PAUSE: Duration = Duration::from_millis(160);
+/// The same after few words, which are heard twice: by themselves, then
+/// after what was said before them.
+const BRIEF_PAUSE: Duration = Duration::from_millis(96);
 
 /// Sound of the microphone, without what the speakers play.
 #[derive(Clone, Debug, Default)]
@@ -46,6 +51,8 @@ pub enum Listen {
     /// The next sound of the microphone, at [`RATE`].
     Sound(Clean),
     Patience(Patience),
+    /// The language the user most likely speaks, until they are heard to.
+    Language(Language),
     /// Whether to take in what is heard.
     Muted(bool),
 }
@@ -104,6 +111,11 @@ pub struct Hearing {
     over: Option<Vec<f32>>,
     /// What the user is saying, once they are.
     saying: Option<Saying>,
+    /// Something they said, or that is said in their language: it tells what
+    /// language the next thing is in, when that is too brief to.
+    earlier: Option<Earlier>,
+    language: Option<Earlier>,
+    models: Models,
 }
 
 /// Whether there is nothing in `sound`, not even the noise of a room.
@@ -141,8 +153,9 @@ impl Hearing {
         .ok_or("the detector couldn't be loaded")?;
         let recogniser =
             Recogniser::load(models).ok_or("the recogniser couldn't be loaded")?;
-        let deciphering = Deciphering::start(move |sound| recogniser.decipher(sound))
-            .map_err(|_| "no thread to decipher on")?;
+        let deciphering =
+            Deciphering::start(move |sound, earlier| recogniser.understand(sound, earlier))
+                .map_err(|_| "no thread to decipher on")?;
         Ok(Self {
             deciphering,
             detector,
@@ -153,6 +166,9 @@ impl Hearing {
             before: VecDeque::new(),
             over: None,
             saying: None,
+            earlier: None,
+            language: None,
+            models: models.clone(),
         })
     }
 
@@ -161,6 +177,7 @@ impl Hearing {
     pub fn take(&mut self, listen: Listen, answering: bool, heard: &dyn Fn(Heard)) {
         match listen {
             Listen::Patience(to) => self.patience = to,
+            Listen::Language(to) => self.language = Earlier::sample(&self.models, to),
             Listen::Muted(to) => {
                 self.muted = to;
                 if self.muted {
@@ -199,17 +216,29 @@ impl Hearing {
         while !self.detector.is_empty() {
             self.detector.pop();
         }
+        // Waited for before the turn ends, and not after.
+        let mut waited = Duration::ZERO;
         let turn = self.turns.hear(
             voiced,
             Duration::from_secs_f64(WINDOW as f64 / f64::from(RATE)),
             answering,
             &self.patience,
+            || {
+                let at = Instant::now();
+                let ending = self
+                    .saying
+                    .as_mut()
+                    .map_or(Ending::Whole, |saying| saying.ending(&mut self.deciphering));
+                waited = at.elapsed();
+                ending
+            },
         );
         if let Some(saying) = &mut self.saying {
             if let Some(over) = &mut self.over {
                 over.extend(voice);
             }
-            let pausing = self.turns.silent() >= PAUSE.min(self.patience.silence / 2);
+            let pause = if saying.brief() { BRIEF_PAUSE } else { PAUSE };
+            let pausing = self.turns.silent() >= pause.min(self.patience.silence / 2);
             if let Some(text) = saying.hear(words, voiced, pausing, &mut self.deciphering) {
                 heard(Heard::Partly(text));
             }
@@ -232,22 +261,29 @@ impl Hearing {
                 let (voice, words): (Vec<f32>, Vec<f32>) =
                     self.before.drain(..).skip(from).unzip();
                 self.over = answering.then_some(voice);
-                self.saying = Some(Saying::new(words));
+                let earlier = self.earlier.as_ref().or(self.language.as_ref());
+                self.saying = Some(Saying::new(words, earlier.cloned()));
             }
             Some(Turn::Ended) => {
                 if let Some(saying) = self.saying.take() {
                     let at = Instant::now();
-                    let mut text = saying.end(&mut self.deciphering);
-                    // Two voices at once can leave it without a word: it
-                    // hears again what is left of the user's alone.
-                    if let Some(over) = self.over.take()
-                        && !worded(&text)
-                    {
-                        text = deciphering::now(over, &mut self.deciphering);
+                    let (mut text, earlier) = saying.end(&mut self.deciphering);
+                    match self.over.take() {
+                        // Two voices at once can leave it without a word: it
+                        // hears again what is left of the user's alone.
+                        Some(over) if !worded(&text) => {
+                            text = deciphering::now(over, &mut self.deciphering);
+                        }
+                        // Some of the other voice is in it.
+                        Some(_) => {}
+                        None => self.earlier = earlier.or(self.earlier.take()),
+                    }
+                    if !worded(&text) {
+                        text.clear();
                     }
                     heard(Heard::Said {
                         text,
-                        deciphered_in: at.elapsed(),
+                        deciphered_in: waited + at.elapsed(),
                     });
                 }
             }

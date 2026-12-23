@@ -8,6 +8,9 @@
 //!   it with it.
 //! - What was asked for next never waits for what was asked before: each
 //!   step is of a round, and those of a round that was stopped are let go.
+//! - What the user says meanwhile doesn't drop the steps: those left are set
+//!   aside, and told with those that were done, for the agent to go on with
+//!   them or to write others.
 
 use crate::{
     dragging,
@@ -49,8 +52,9 @@ pub enum Happened {
     /// The answer to [`Doer::look`].
     Seen(Box<Done<View>>),
     Doing(Doing),
-    /// The agent's own pointer goes there, in this long.
-    Pointer(Point, Duration),
+    /// The agent's own pointer goes there, in this long, onto what has this
+    /// area when it is known.
+    Pointer(Point, Duration, Option<Area>),
     /// It presses where it is.
     Pressed,
     /// What is drawn over the screen now.
@@ -86,13 +90,20 @@ pub enum Pace {
     Fast,
 }
 
+/// From here on, a place is as far as any other.
+const FAR: f64 = 1600.;
+
 impl Pace {
-    fn glide(self) -> Duration {
-        Duration::from_millis(match self {
-            Self::Calm => 550,
-            Self::Usual => 160,
-            Self::Fast => 70,
-        })
+    /// How long it takes to go from one place to the other: a little longer
+    /// when it is far, for the user to follow it.
+    fn glide(self, from: Point, to: Point) -> Duration {
+        let (near, more) = match self {
+            Self::Calm => (400., 240.),
+            Self::Usual => (120., 130.),
+            Self::Fast => (50., 40.),
+        };
+        let far = f64::from(to.x - from.x).hypot(f64::from(to.y - from.y));
+        Duration::from_secs_f64((near + more * (far / FAR).min(1.).sqrt()) / 1000.)
     }
 }
 
@@ -124,6 +135,8 @@ enum Order {
     Finish(u64),
     /// Another thing is asked: the count of the rounds starts again.
     Begin(Request),
+    /// Something was said in the middle of what was asked.
+    Join(Request),
     Manners(Manners),
     Clear,
     Remove(u64),
@@ -137,6 +150,9 @@ struct Shared {
     round: AtomicU64,
     /// The user speaks.
     held: AtomicBool,
+    /// They said something the agent is to be told before anything else is
+    /// done.
+    aside: AtomicBool,
     answer: Mutex<Option<bool>>,
 }
 
@@ -167,7 +183,9 @@ impl Doer {
                     sample: Vec::new(),
                     marks: Vec::new(),
                     drawn: 0,
+                    pointer: None,
                     batch: Batch::default(),
+                    left: Vec::new(),
                     rounds: 0,
                     before: Vec::new(),
                     same: 0,
@@ -198,7 +216,14 @@ impl Doer {
     /// The user asked for something: what follows is for it, and isn't
     /// asked about when it is what they said.
     pub fn begin(&self, request: Request) {
+        self.takes_up();
         self.give(Order::Begin(request));
+    }
+
+    /// The user said this in the middle of what they asked: it is known to
+    /// be theirs, and what was set aside may still be done.
+    pub fn join(&self, request: Request) {
+        self.give(Order::Join(request));
     }
 
     /// Looks at the screen: [`Happened::Seen`].
@@ -219,7 +244,21 @@ impl Doer {
     /// Drops what is left to do, at once.
     pub fn stop(&self) {
         self.shared.round.fetch_add(1, Ordering::SeqCst);
+        self.takes_up();
         self.hold(false);
+    }
+
+    /// Does none of the steps left, but the one under way, and keeps them:
+    /// what comes of [`Doer::finish`] tells which.
+    pub fn set_aside(&self) {
+        self.shared.aside.store(true, Ordering::SeqCst);
+        self.hold(false);
+    }
+
+    /// The agent knows what steps were set aside for: those it writes from
+    /// now on are done.
+    pub fn takes_up(&self) {
+        self.shared.aside.store(false, Ordering::SeqCst);
     }
 
     /// Nothing is done for as long as the user speaks.
@@ -253,6 +292,9 @@ impl Doer {
 enum Not {
     /// It was stopped, with all of its round.
     Stopped,
+    /// It waits for the agent to know what the user said. With what is left
+    /// of it, when a part was done.
+    Aside(Option<Step>),
     Failed(Trouble),
 }
 
@@ -274,6 +316,8 @@ struct Batch {
     /// The one that failed, and why.
     failed: Option<(String, String)>,
     skipped: Vec<String>,
+    /// Those set aside.
+    left: Vec<Step>,
     acted: bool,
     opened: bool,
     look: Option<Look>,
@@ -296,7 +340,11 @@ struct Working {
     marks: Vec<Mark>,
     /// How many were drawn.
     drawn: u64,
+    /// Where the agent's own pointer went last.
+    pointer: Option<Point>,
     batch: Batch,
+    /// The steps set aside in the message before.
+    left: Vec<Step>,
     /// How many messages were for what the user asked.
     rounds: usize,
     /// The steps of the message before, and how often they changed nothing.
@@ -370,8 +418,17 @@ impl Working {
                     self.before.clear();
                     self.wrote = false;
                     self.batch = Batch::default();
+                    self.left.clear();
                     self.looker.choose(None);
                     self.clear();
+                    self.watch(true);
+                }
+                Order::Join(request) => {
+                    self.leave.begin(&request);
+                    self.agreed = None;
+                    self.rounds = 0;
+                    self.same = 0;
+                    self.before.clear();
                     self.watch(true);
                 }
                 Order::Step(round, step) => {
@@ -410,6 +467,10 @@ impl Working {
 
     fn round(&self) -> u64 {
         self.shared.round.load(Ordering::SeqCst)
+    }
+
+    fn aside(&self) -> bool {
+        self.shared.aside.load(Ordering::SeqCst)
     }
 
     fn watch(&mut self, watching: bool) {
@@ -463,6 +524,10 @@ impl Working {
     fn wait_for_the_user(&mut self, round: u64) -> Result<(), Not> {
         loop {
             self.wait(Duration::ZERO, round)?;
+            if self.aside() {
+                self.yields(false);
+                return Err(Not::Aside(None));
+            }
             let hands = self.machine.hands();
             let busy = hands.since.is_some_and(|since| since < AWAY);
             let held = self.shared.held.load(Ordering::SeqCst);
@@ -482,6 +547,15 @@ impl Working {
     }
 
     fn take(&mut self, step: Step) {
+        let round = self.round();
+        if step == Step::Continue {
+            for step in std::mem::take(&mut self.left) {
+                if self.round() == round {
+                    self.take(step);
+                }
+            }
+            return;
+        }
         let told = step.told();
         if self.batch.failed.is_some() {
             self.batch.skipped.push(told);
@@ -492,15 +566,27 @@ impl Working {
             self.batch.skipped.push(told);
             return;
         }
-        if step.acts() {
-            self.batch.acted = true;
+        if self.aside() {
+            self.batch.left.push(step);
+            return;
         }
-        let round = self.round();
-        match self.step(step, round) {
-            Ok(()) => self.batch.steps.push(told),
+        let acts = step.acts();
+        match self.step(step.clone(), round) {
+            Ok(()) => {
+                self.batch.acted |= acts;
+                self.batch.steps.push(told);
+            }
             Err(Not::Stopped) => self.batch = Batch::default(),
+            Err(Not::Aside(rest)) => {
+                if rest.is_some() {
+                    self.batch.acted = true;
+                    self.batch.steps.push(format!("the first part of {told}"));
+                }
+                self.batch.left.push(rest.unwrap_or(step));
+            }
             Err(Not::Failed(why)) => {
                 log::debug!("screen: a step failed: {why}");
+                self.batch.acted |= acts;
                 self.batch.failed = Some((told, why.0));
             }
         }
@@ -526,7 +612,7 @@ impl Working {
                 if button == Button::Left {
                     self.ask_to_press(area.middle(), element.as_ref(), round)?;
                 }
-                self.go(area.middle(), round)?;
+                self.go(area.middle(), Some(area), round)?;
                 self.tell(Happened::Pressed);
                 self.machine.press(area.middle(), button, times, &held)?;
                 self.pressed = Some(Instant::now());
@@ -534,22 +620,23 @@ impl Working {
             Step::Hover(at) => {
                 let (area, _) = self.find(at)?;
                 self.tell(Happened::Doing(Doing::Moving));
-                self.go(area.middle(), round)?;
+                self.go(area.middle(), Some(area), round)?;
                 self.machine.hover(area.middle())?;
                 self.wait(Duration::from_millis(250), round)?;
             }
             Step::Drag(from, to) => {
-                let ((from, _), (to, onto)) = (self.find(from)?, self.find(to)?);
+                let ((from, _), (target, onto)) = (self.find(from)?, self.find(to)?);
                 self.tell(Happened::Doing(Doing::Moving));
                 if let Some(onto) = onto
                     && is_bin(&onto.name)
                 {
                     self.ask(Question::Press(onto.name, self.program()), round)?;
                 }
-                self.go(from.middle(), round)?;
+                self.go(from.middle(), Some(from), round)?;
                 self.tell(Happened::Pressed);
-                let (from, to) = (from.middle(), to.middle());
-                self.tell(Happened::Pointer(to, dragging::lasts(from, to)));
+                let (from, to) = (from.middle(), target.middle());
+                self.tell(Happened::Pointer(to, dragging::lasts(from, to), Some(target)));
+                self.pointer = Some(to);
                 self.machine.drag(from, to)?;
             }
             Step::Scroll { at, way, by } => {
@@ -558,7 +645,7 @@ impl Working {
                     None => self.middle_of_front(),
                 };
                 self.tell(Happened::Doing(Doing::Scrolling));
-                self.go(at, round)?;
+                self.go(at, None, round)?;
                 let by = i32::from(by);
                 let (right, down) = match way {
                     Way::Up => (0, -by),
@@ -573,10 +660,17 @@ impl Working {
             Step::Keys(chords) => {
                 self.tell(Happened::Doing(Doing::Keys));
                 self.machine.give_way();
-                for chord in chords {
-                    self.wait_for_the_user(round)?;
-                    self.ask_to_key(&chord, round)?;
-                    self.machine.key(&chord)?;
+                for (at, chord) in chords.iter().enumerate() {
+                    let ready = self
+                        .wait_for_the_user(round)
+                        .and_then(|()| self.ask_to_key(chord, round));
+                    match ready {
+                        Err(Not::Aside(_)) if at > 0 => {
+                            return Err(Not::Aside(Some(Step::Keys(chords[at..].to_vec()))));
+                        }
+                        ready => ready?,
+                    }
+                    self.machine.key(chord)?;
                     self.wait(Duration::from_millis(35), round)?;
                 }
             }
@@ -626,6 +720,8 @@ impl Working {
                 self.draw(Shape::Path(path), String::new(), color);
             }
             Step::Clear => self.clear(),
+            // Its steps are taken one by one.
+            Step::Continue => {}
             Step::Done => self.batch.done = true,
             Step::Wrong(_, why) => return failed(why),
         }
@@ -666,9 +762,11 @@ impl Working {
 
     /// The agent's pointer goes there, for the user to see where it is
     /// about to act.
-    fn go(&self, to: Point, round: u64) -> Result<(), Not> {
-        let glide = self.manners.pace.glide();
-        self.tell(Happened::Pointer(to, glide));
+    fn go(&mut self, to: Point, onto: Option<Area>, round: u64) -> Result<(), Not> {
+        let from = self.pointer.unwrap_or_else(|| self.machine.pointer());
+        let glide = self.manners.pace.glide(from, to);
+        self.pointer = Some(to);
+        self.tell(Happened::Pointer(to, glide, onto));
         self.wait(glide, round)
     }
 
@@ -742,6 +840,8 @@ impl Working {
             match answer() {
                 Some(true) => return Ok(()),
                 Some(false) => return failed("the user said no: don't do it another way"),
+                // They said something else.
+                None if self.aside() => return Err(Not::Aside(None)),
                 None => self.wait(Duration::from_millis(30), round)?,
             }
         }
@@ -851,7 +951,7 @@ impl Working {
             return failed(format!("it is a {}, not a field", element.role));
         }
         self.tell(Happened::Doing(Doing::Writing));
-        self.go(area.middle(), round)?;
+        self.go(area.middle(), Some(area), round)?;
         self.tell(Happened::Pressed);
         self.machine.press(area.middle(), Button::Left, 1, &[])?;
         self.wait(Duration::from_millis(90), round)?;
@@ -1027,8 +1127,11 @@ impl Working {
     }
 
     /// What came of the steps. `None` when they were stopped meanwhile.
-    fn finish(&mut self, batch: Batch) -> Option<Outcome> {
-        let goes_on = batch.failed.is_some()
+    fn finish(&mut self, mut batch: Batch) -> Option<Outcome> {
+        let aside = self.aside();
+        self.left = std::mem::take(&mut batch.left);
+        let goes_on = aside
+            || batch.failed.is_some()
             || batch.look.is_some()
             || batch.read
             || (batch.acted && !batch.done);
@@ -1048,6 +1151,9 @@ impl Working {
             None
         };
         let mut told = String::new();
+        if aside {
+            told.push_str(&spoke(&batch.steps, &self.left));
+        }
         if let Some((step, why)) = &batch.failed {
             let _ = writeln!(told, "{step} wasn't done: {why}.");
             if !batch.skipped.is_empty() {
@@ -1080,7 +1186,7 @@ impl Working {
             told.push_str("Nothing changed on the screen.\n");
         }
         // The same steps that change nothing, or fail, again and again.
-        if (unchanged || batch.failed.is_some()) && batch.steps == self.before {
+        if (unchanged || batch.failed.is_some()) && !aside && batch.steps == self.before {
             self.same += 1;
         } else {
             self.same = 0;
@@ -1110,6 +1216,28 @@ impl Working {
             lost: false,
         })
     }
+}
+
+/// What the agent is told when the user spoke while its steps were done:
+/// those that were, and those that wait.
+fn spoke(done: &[String], left: &[Step]) -> String {
+    let mut told = String::from("The user spoke while your steps were done.");
+    if done.is_empty() {
+        told.push_str(" None was done yet.");
+    } else {
+        let _ = write!(told, " Done: {}.", done.join(", "));
+    }
+    if left.is_empty() {
+        told.push_str(" That was all of them.\n");
+        return told;
+    }
+    let left: Vec<String> = left.iter().map(Step::told).collect();
+    let _ = writeln!(
+        told,
+        " Not done, and waiting for you: {}. If what they said doesn't change them, write /continue: they are done as you wrote them. If it does, write others instead.",
+        left.join(", ")
+    );
+    told
 }
 
 fn is_bin(name: &str) -> bool {

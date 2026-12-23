@@ -1,8 +1,14 @@
 //! The window of the settings.
 
+mod companions;
 pub mod row;
 
-use crate::{home::Home, permissions, shortcut, words};
+use crate::{
+    home::Home,
+    permissions,
+    shortcut::{Does, Refused},
+    words,
+};
 use agents::AgentKind;
 use conversation::{
     Command, Settings,
@@ -19,6 +25,7 @@ use gpui::{
     StatefulInteractiveElement as _, Styled as _, Task, TitlebarOptions, Window, WindowBounds,
     WindowHandle, WindowOptions, div, prelude::FluentBuilder as _, px, size,
 };
+use companions::Companions;
 use row::SettingRow;
 use speech::{
     Language,
@@ -110,6 +117,7 @@ pub struct Preferences {
     home: Entity<Home>,
     key: Entity<TextField>,
     style: Entity<TextArea>,
+    companions: Entity<Companions>,
     pub voices: Voices,
     /// The personality is kept once the user stops writing it.
     keeping: Option<Task<()>>,
@@ -153,10 +161,12 @@ impl Preferences {
             });
         })
         .detach();
+        let companions = cx.new(|cx| Companions::new(home.clone(), cx));
         let mut this = Self {
             home,
             key,
             style,
+            companions,
             voices: Voices::Unknown,
             keeping: None,
             microphones: Vec::new(),
@@ -225,6 +235,33 @@ impl Preferences {
                 let _ = this.update(cx, |this, cx| {
                     this.change(cx, |settings| chosen(settings, at));
                 });
+            })
+    }
+
+    /// The keys of a shortcut, among those offered and the one there is.
+    fn shortcut(&self, does: Does, used: &str, l: Language) -> Select {
+        let mut offered: Vec<String> = does.offered().map(Into::into).to_vec();
+        if !offered.iter().any(|keys| keys == used) {
+            offered.insert(0, used.into());
+        }
+        let id = match does {
+            Does::Microphone => "shortcut",
+            Does::Writing => "writes-shortcut",
+        };
+        let home = self.home.clone();
+        let selected = offered.iter().position(|keys| keys == used);
+        offered
+            .iter()
+            .map(|keys| match keys.as_str() {
+                "" => l.pick("None", "Aucun").to_string(),
+                keys => words::keys(keys),
+            })
+            .fold(
+                Select::new(id, selected.unwrap_or(usize::MAX), px(FIELD)),
+                |select, keys| select.option(SharedString::from(keys)),
+            )
+            .on_change(move |at, _, cx| {
+                home.update(cx, |home, cx| home.use_shortcut(does, &offered[at], cx));
             })
     }
 
@@ -304,14 +341,16 @@ impl Preferences {
             &[
                 l.pick("Short", "Court"),
                 l.pick("Longer", "Plus long"),
-                l.pick("Silent", "Muet"),
             ],
             Some(settings.reading as usize),
             cx,
             |settings, at| {
-                settings.reading = [Reading::Short, Reading::Everything, Reading::Nothing][at];
+                settings.reading = [Reading::Short, Reading::Everything][at];
             },
         );
+        let writes = self.switch("writes", settings.writes, cx, |settings, on| {
+            settings.writes = on;
+        });
         let listen = {
             let home = self.home.clone();
             Button::new("try")
@@ -479,10 +518,18 @@ impl Preferences {
             rows.push(SettingRow::named(l.pick("Speed", "Vitesse"), speed));
         }
         rows.push(SettingRow::new(
+            l.pick("Answer in writing", "Répondre par écrit"),
+            l.pick(
+                "You still talk. Answers are written on the screen instead of said.",
+                "Vous parlez toujours. Les réponses s'écrivent à l'écran au lieu d'être dites.",
+            ),
+            writes,
+        ));
+        rows.push(SettingRow::new(
             l.pick("Answers", "Réponses"),
             l.pick(
-                "How much is said aloud. Silent answers are only written.",
-                "Ce qui est dit à voix haute. Muettes, les réponses sont seulement écrites.",
+                "How much is said, aloud or in writing.",
+                "Ce qui est dit, à voix haute ou par écrit.",
             ),
             reading,
         ));
@@ -866,7 +913,7 @@ impl Preferences {
         let home = self.home.read(cx);
         let l = home.language();
         let settings = home.settings.clone();
-        let taken = home.shortcut_taken;
+        let refused = home.refused;
         let language = self.segments(
             "language",
             &["English", "Français"],
@@ -874,18 +921,20 @@ impl Preferences {
             cx,
             |settings, at| settings.manner.language = Language::ALL[at],
         );
-        let keys = self.select(
-            "shortcut",
-            shortcut::OFFERED.map(|keys| match keys {
-                "" => l.pick("None", "Aucun").into(),
-                keys => words::keys(keys).into(),
-            }),
-            shortcut::OFFERED
-                .iter()
-                .position(|keys| *keys == settings.shortcut),
-            cx,
-            |settings, at| settings.shortcut = shortcut::OFFERED[at].into(),
-        );
+        let microphone = self.shortcut(Does::Microphone, &settings.shortcut, l);
+        let writing = self.shortcut(Does::Writing, &settings.writes_shortcut, l);
+        let problem = |does: Does| {
+            refused[does as usize].map(|refused| match refused {
+                Refused::Taken => l.pick(
+                    "Another program uses this shortcut. Choose another.",
+                    "Un autre programme utilise ce raccourci. Choisissez-en un autre.",
+                ),
+                Refused::Same => l.pick(
+                    "The other shortcut has these keys. Choose others.",
+                    "L'autre raccourci a déjà ces touches. Choisissez-en d'autres.",
+                ),
+            })
+        };
         const THEMES: [&str; 3] = ["system", "light", "dark"];
         let theme = self.segments(
             "theme",
@@ -924,15 +973,28 @@ impl Preferences {
                     "Turns it on and off from any program, and brings the pill back.",
                     "L'active et le coupe depuis tout programme, et fait revenir la pastille.",
                 ),
-                keys,
+                microphone,
             )
-            .problem(taken.then(|| {
+            .problem(problem(Does::Microphone)),
+            SettingRow::new(
+                l.pick("Writing shortcut", "Raccourci de l'écrit"),
                 l.pick(
-                    "Another program uses this shortcut. Choose another.",
-                    "Un autre programme utilise ce raccourci. Choisissez-en un autre.",
-                )
-            })),
+                    "Changes between answers aloud and in writing, from any program.",
+                    "Passe des réponses à voix haute à l'écrit et inversement, depuis tout programme.",
+                ),
+                writing,
+            )
+            .problem(problem(Does::Writing)),
             SettingRow::named(l.pick("Appearance", "Apparence"), theme),
+            SettingRow::new(
+                l.pick("Companion", "Compagnon"),
+                l.pick(
+                    "It lives in the pill, and shows what is going on.",
+                    "Il vit dans la pastille, et montre ce qui se passe.",
+                ),
+                self.companions.clone(),
+            )
+            .tall(),
             SettingRow::new(
                 l.pick("Place of the pill", "Place de la pastille"),
                 l.pick(

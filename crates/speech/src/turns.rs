@@ -1,13 +1,19 @@
 //! Whose turn it is to speak, from whether the user is heard at each
 //! moment. No sound and no time of its own: tested as it is.
 
+use crate::ending::Ending;
 use std::time::Duration;
 
 /// How turns are taken.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Patience {
-    /// The silence after which the user is taken to be done.
+    /// The silence after which the user is taken to be done, when what they
+    /// said is a whole sentence.
     pub silence: Duration,
+    /// What is waited more when it may be only the beginning of one, and
+    /// when it is: see [`Ending`](crate::ending::Ending).
+    pub open: Duration,
+    pub hanging: Duration,
     /// How long a sound lasts before it is the user speaking.
     pub start: Duration,
     /// The same, while the voice speaks: longer, for a cough or what is
@@ -15,10 +21,23 @@ pub struct Patience {
     pub interrupt: Duration,
 }
 
+impl Patience {
+    /// What is waited, past the usual silence, for the rest of what ends so.
+    pub fn more(&self, ending: Ending) -> Duration {
+        match ending {
+            Ending::Whole => Duration::ZERO,
+            Ending::Open => self.open,
+            Ending::Hanging => self.hanging,
+        }
+    }
+}
+
 impl Default for Patience {
     fn default() -> Self {
         Self {
             silence: Duration::from_millis(400),
+            open: Duration::from_millis(900),
+            hanging: Duration::from_millis(1600),
             start: Duration::from_millis(60),
             interrupt: Duration::from_millis(190),
         }
@@ -40,6 +59,9 @@ pub struct Turns {
     speaking: bool,
     heard: Duration,
     silent: Duration,
+    /// How much longer than usual they are waited for, once they have been
+    /// silent for as long as usual.
+    more: Option<Duration>,
 }
 
 impl Turns {
@@ -59,26 +81,33 @@ impl Turns {
     }
 
     /// Takes in the next `lasting` of sound: `voiced` when speech is heard
-    /// in it, `answering` when the voice is speaking.
+    /// in it, `answering` when the voice is speaking. `ending` says how what
+    /// they said so far ends: it is asked once in each silence that lasts.
     pub fn hear(
         &mut self,
         voiced: bool,
         lasting: Duration,
         answering: bool,
         patience: &Patience,
+        ending: impl FnOnce() -> Ending,
     ) -> Option<Turn> {
         if voiced {
             self.heard += lasting;
             self.silent = Duration::ZERO;
+            self.more = None;
         } else {
             self.silent += lasting;
         }
         if self.speaking {
-            if self.silent >= patience.silence {
-                self.reset();
-                return Some(Turn::Ended);
+            if self.silent < patience.silence {
+                return None;
             }
-            return None;
+            let more = *self.more.get_or_insert_with(|| patience.more(ending()));
+            if self.silent < patience.silence.saturating_add(more) {
+                return None;
+            }
+            self.reset();
+            return Some(Turn::Ended);
         }
         // Between two sounds, a moment of silence is part of a word.
         if self.silent > Duration::from_millis(100) {
@@ -105,12 +134,21 @@ mod tests {
 
     /// What `turns` makes of `frames`: `#` voiced, `.` not.
     fn follow(turns: &mut Turns, frames: &str, answering: bool) -> Vec<(usize, Turn)> {
+        follow_to(turns, frames, answering, Ending::Whole)
+    }
+
+    fn follow_to(
+        turns: &mut Turns,
+        frames: &str,
+        answering: bool,
+        ending: Ending,
+    ) -> Vec<(usize, Turn)> {
         frames
             .chars()
             .enumerate()
             .filter_map(|(at, frame)| {
                 turns
-                    .hear(frame == '#', FRAME, answering, &Patience::default())
+                    .hear(frame == '#', FRAME, answering, &Patience::default(), || ending)
                     .map(|turn| (at, turn))
             })
             .collect()
@@ -130,6 +168,24 @@ mod tests {
             [(1, Turn::Started)]
         );
         assert!(turns.speaking());
+    }
+
+    #[test]
+    fn who_is_in_the_middle_of_a_sentence_is_waited_for() {
+        // 1.3 s and 2 s, of 32 ms each.
+        for (ending, silence) in [(Ending::Open, 41), (Ending::Hanging, 63)] {
+            let mut turns = Turns::default();
+            let frames = format!("####{}##", ".".repeat(silence - 1));
+            let heard = follow_to(&mut turns, &frames, false, ending);
+            assert_eq!(heard, [(1, Turn::Started)], "{ending:?}");
+            // They went on: that they are waited for is asked again.
+            let heard = follow(&mut turns, ".............", false);
+            assert_eq!(heard, [(12, Turn::Ended)]);
+            let mut turns = Turns::default();
+            let frames = format!("####{}", ".".repeat(silence));
+            let heard = follow_to(&mut turns, &frames, false, ending);
+            assert_eq!(heard, [(1, Turn::Started), (3 + silence, Turn::Ended)]);
+        }
     }
 
     #[test]

@@ -1,116 +1,65 @@
-//! What the agent shows over the screen: its own pointer, and what it draws
-//! to explain something.
+//! What the agent shows over the screen: its own pointer, what it draws to
+//! explain something, its words beside things, and the ball when it is out of
+//! its bar.
 //!
 //! A clear window over each screen where there is something, which the
 //! user's pointer goes through, except on the words it is on: they can be
-//! put away.
+//! copied, opened and put away.
 
-mod answer;
+pub mod answer;
+mod doing;
+mod hand;
 mod lines;
+mod note;
+mod surface;
 
-use self::answer::Answer;
+use self::{
+    answer::Answer,
+    doing::Doing,
+    hand::{Drawn, Hand, Strokes, area_here, here, room},
+    note::{Around, Note},
+};
 use crate::{
+    ball::{self, LIGHT, Seat, Spot as Middle},
     home::Home,
     native::{self, Native, Screen},
+    orb::Cast,
     words,
 };
-use conversation::{Command, engine::Pointer};
+use conversation::{Command, Status, engine::Pointer};
 use fndn::{
-    ActiveTheme as _, Button, ButtonSize, ButtonVariant, IconName, Shape as Form, elevation,
-    motion::{Timing, follow_from},
-    tokens,
+    ActiveTheme as _, Button, ButtonSize, ButtonVariant, IconName, Shape as Form, elevation, tokens,
 };
+use futures::{FutureExt as _, StreamExt as _, channel::mpsc::unbounded};
 use gpui::{
-    AnyElement, App, AppContext as _, AsyncApp, Bounds, Context, Entity, Font, FontWeight, Hsla,
-    IntoElement, LineCap, LineJoin, ParentElement as _, PathBuilder, PathStyle, Pixels, Point,
-    Render, Size, StrokeOptions, Styled as _, TextRun, Window, WindowBackgroundAppearance,
-    WindowBounds, WindowHandle, WindowKind, WindowOptions, canvas, div, fill, point,
-    prelude::FluentBuilder as _, px, rgb, size,
+    AnyElement, App, AppContext as _, AsyncApp, Bounds, ClipboardItem, Context, Entity, Hsla,
+    InteractiveElement as _, IntoElement, ParentElement as _, Path, Pixels, Point, Render,
+    StatefulInteractiveElement as _, Styled as _, Window, WindowBackgroundAppearance, WindowBounds,
+    WindowHandle, WindowKind, WindowOptions, canvas, div, point, px, rgb, size,
 };
 use screen::{
-    machine::{Area, Point as Spot},
+    machine::Area,
     marks::{Color, Mark, Shape},
 };
 use std::{
+    cell::RefCell,
     collections::HashMap,
+    rc::Rc,
     time::{Duration, Instant},
 };
 
 const LOOK: Duration = Duration::from_millis(40);
 /// While something is shown.
 const CLOSE_LOOK: Duration = Duration::from_millis(16);
-/// How long a line takes to be drawn, and the ring of a press to go.
-const DRAWN: Duration = Duration::from_millis(420);
-const RING: Duration = Duration::from_millis(450);
-const THICK: f32 = 3.5;
-/// The most width of the words beside something.
-const WORDS: f32 = 260.;
-const LINE: f32 = 19.5;
-/// The room left at the top of the screen, for the pill, and at its edges.
-const TOP: f32 = 60.;
-const EDGE: f32 = 8.;
-
-/// The agent's pointer as it goes, for every screen.
-#[derive(Clone, Copy, Debug)]
-struct Going {
-    from: Spot,
-    to: Spot,
-    since: Instant,
-    over: Duration,
-    moves: u64,
-    presses: u64,
-    pressed: Option<Instant>,
-}
-
-impl Going {
-    /// Where it is in the pixels of the desktop, and whether it still goes.
-    fn at(&self, now: Instant) -> ((f32, f32), bool) {
-        let gone = now.saturating_duration_since(self.since);
-        let share = if gone >= self.over {
-            1.
-        } else {
-            tokens::EASING_MOVE.ease(gone.as_secs_f32() / self.over.as_secs_f32())
-        };
-        let between = |from: i32, to: i32| from as f32 + (to - from) as f32 * share;
-        (
-            (
-                between(self.from.x, self.to.x),
-                between(self.from.y, self.to.y),
-            ),
-            share < 1.,
-        )
-    }
-
-    /// Follows what the engine tells. It sets off from where it is, or from
-    /// the user's own pointer when it only appears.
-    fn follow(was: Option<Self>, told: Pointer, now: Instant) -> Self {
-        let mut going = was.unwrap_or_else(|| Self {
-            from: native::pointer().unwrap_or(told.at),
-            to: told.at,
-            since: now,
-            over: told.over,
-            moves: told.moves,
-            presses: told.presses,
-            pressed: None,
-        });
-        if going.moves != told.moves {
-            let ((x, y), _) = going.at(now);
-            going.from = Spot {
-                x: x.round() as i32,
-                y: y.round() as i32,
-            };
-            going.to = told.at;
-            going.since = now;
-            going.over = told.over;
-            going.moves = told.moves;
-        }
-        if going.presses != told.presses {
-            going.presses = told.presses;
-            going.pressed = Some(now);
-        }
-        going
-    }
-}
+/// A sheet stays that long once it is empty.
+const LAST: Duration = Duration::from_millis(60);
+/// A line, and its edge, which has it seen on anything.
+const THICK: f32 = 3.;
+const EDGE: f32 = 6.5;
+/// How much of its color a highlight has.
+const WASH: f32 = 0.26;
+/// Where the ball sits once there, from the tip of the pointer.
+const SITS: Point<Pixels> = Point { x: px(24.), y: px(32.) };
 
 /// The window over a screen.
 struct Sheet {
@@ -157,32 +106,69 @@ fn is_on(mark: &Mark, screen: &Screen) -> bool {
     place_of(mark).is_some_and(|area| screen.whole.has(area.middle()))
 }
 
+/// What there is to show, as it is told at each look.
+#[derive(Clone, Default)]
+pub struct Told {
+    pub pointer: Option<Pointer>,
+    pub marks: Vec<Mark>,
+    /// Where the user's own pointer is.
+    pub user: Option<Middle>,
+}
+
+/// What a sheet answers when it is told.
+#[derive(Clone, Copy, Debug, Default)]
+struct Looked {
+    /// There is something on it.
+    shows: bool,
+    /// The user's pointer is on some words.
+    held: bool,
+    /// Where what is written there wants the ball, and how wide.
+    ball: Option<(Middle, f32)>,
+}
+
 pub fn open(home: &Entity<Home>, cx: &mut App) {
     let home = home.clone();
+    // What changes is looked at right away.
+    let (told, mut tells) = unbounded();
+    cx.observe(&home, move |_, _| {
+        let _ = told.unbounded_send(());
+    })
+    .detach();
     cx.spawn(async move |cx| {
+        let hand = Rc::new(RefCell::new(Hand::new()));
         let mut sheets: Vec<Sheet> = Vec::new();
-        let mut going: Option<Going> = None;
-        let mut marks: Vec<(Mark, Instant)> = Vec::new();
-        let mut pressing = false;
+        let (mut ready, mut pressing) = (false, false);
         loop {
-            let (told, drawn) = cx.read_entity(&home, |home, _| {
-                (home.shown.pointer, home.shown.marks.clone())
+            let (mut told, ball, status, writes) = cx.read_entity(&home, |home, cx| {
+                hand.borrow_mut().keeps_still(cx.theme().reduced_motion());
+                let shown = &home.shown;
+                (
+                    Told {
+                        pointer: shown.pointer,
+                        marks: shown.marks.clone(),
+                        user: None,
+                    },
+                    home.ball.clone(),
+                    shown.view.status,
+                    home.settings.writes,
+                )
             });
+            told.user = (!screen::borrows_pointer())
+                .then(native::pointer)
+                .flatten()
+                .map(|at| (at.x as f32, at.y as f32));
             let now = Instant::now();
-            going = told.map(|told| Going::follow(going, told, now));
-            marks = drawn
-                .into_iter()
-                .map(|mark| {
-                    let since = marks
-                        .iter()
-                        .find(|(known, _)| known.id == mark.id)
-                        .map_or(now, |(_, since)| *since);
-                    (mark, since)
-                })
-                .collect();
-
-            let needed = going.is_some() || marks.iter().any(|(mark, _)| place_of(mark).is_some());
-            if needed || sheets.iter().any(|sheet| sheet.shown) {
+            let placed = told.marks.iter().any(|mark| place_of(mark).is_some());
+            let shown = told.pointer.is_some()
+                || placed
+                || ball.borrow().is_out()
+                || hand.borrow().moves(now)
+                || sheets.iter().any(|sheet| sheet.shown);
+            let needed = shown || writes;
+            // The windows take a moment to be made: they are before there is
+            // something to show, once the user has asked for something.
+            ready |= needed || matches!(status, Status::Thinking | Status::Working);
+            if ready {
                 let screens = native::screens();
                 sheets.retain(|sheet| {
                     let stays = screens.contains(&sheet.screen);
@@ -191,46 +177,45 @@ pub fn open(home: &Entity<Home>, cx: &mut App) {
                     }
                     stays
                 });
-                for screen in screens {
-                    let shows = marks.iter().any(|(mark, _)| is_on(mark, &screen))
-                        || going.is_some_and(|going| {
-                            let ((x, y), goes) = going.at(now);
-                            let at = Spot {
-                                x: x as i32,
-                                y: y as i32,
-                            };
-                            screen.whole.has(at) || goes && screen.whole.has(going.to)
-                        });
-                    let known = sheets.iter().position(|sheet| sheet.screen == screen);
-                    let at = match known {
-                        Some(at) => at,
-                        None if shows => match sheet(&home, screen, cx).await {
-                            Ok(sheet) => {
-                                sheets.push(sheet);
-                                sheets.len() - 1
-                            }
-                            Err(error) => {
-                                log::warn!("nothing can be drawn over the screen: {error:#}");
-                                return;
-                            }
-                        },
-                        None => continue,
-                    };
-                    let sheet = &mut sheets[at];
-                    let looked = sheet.window.update(cx, |overlay, _, cx| {
-                        overlay.look(going, &marks, cx)
-                    });
-                    let Ok(on_words) = looked else { return };
-                    // Before it shows, so that what it held isn't seen.
-                    if sheet.shown != shows {
-                        sheet.shown = shows;
-                        sheet.native.show(shows);
+                for screen in &screens {
+                    if sheets.iter().any(|sheet| sheet.screen == *screen) {
+                        continue;
                     }
-                    if sheet.passes == on_words {
-                        sheet.passes = !on_words;
-                        sheet.native.passes(!on_words);
+                    match sheet(&home, *screen, &hand, cx).await {
+                        Ok(sheet) => sheets.push(sheet),
+                        Err(error) => {
+                            log::warn!("nothing can be drawn over the screen: {error:#}");
+                            return;
+                        }
                     }
                 }
+                if needed {
+                    let at_home = home_of(ball.borrow_mut().place_now(now).0, &screens);
+                    hand.borrow_mut().look(told.pointer, &told.marks, &screens, at_home, now);
+                }
+            }
+            let mut writing = None;
+            if needed {
+                for sheet in &mut sheets {
+                    let looked = sheet
+                        .window
+                        .update(cx, |overlay, window, cx| overlay.look(&told, now, window, cx));
+                    let Ok(looked) = looked else { return };
+                    writing = writing.or(looked.ball);
+                    // Before it shows, so that what it held isn't seen.
+                    if sheet.shown != looked.shows {
+                        sheet.shown = looked.shows;
+                        sheet.native.show(looked.shows);
+                    }
+                    if sheet.passes == looked.held {
+                        sheet.passes = !looked.held;
+                        sheet.native.passes(!looked.held);
+                    }
+                }
+            }
+            // The bar decides where the ball goes.
+            if needed {
+                cx.update_entity(&home, |home, _| home.written = writing);
             }
             // What the user was shown to press is of no use once pressed.
             let pressed = native::pressing() && !screen::borrows_pointer();
@@ -239,24 +224,39 @@ pub fn open(home: &Entity<Home>, cx: &mut App) {
                 && let Some(at) = native::pointer()
                 && !sheets.iter().any(|sheet| sheet.shown && !sheet.passes)
             {
-                for (mark, _) in &marks {
-                    let shows = !matches!(mark.shape, Shape::Note(_) | Shape::Path(_));
-                    if shows && place_of(mark).is_some_and(|area| area.has(at)) {
-                        cx.read_entity(&home, |home, _| {
-                            home.tell(Command::Unmark(Some(mark.id)));
-                        });
-                    }
+                for id in hand.borrow().shows_at(at) {
+                    cx.read_entity(&home, |home, _| home.tell(Command::Unmark(Some(id))));
                 }
             }
             pressing = pressed;
-            let wait = if needed { CLOSE_LOOK } else { LOOK };
-            cx.background_executor().timer(wait).await;
+            let wait = if shown { CLOSE_LOOK } else { LOOK };
+            let mut timer = cx.background_executor().timer(wait).fuse();
+            futures::select_biased! {
+                () = timer => {}
+                _ = tells.next() => while tells.try_recv().is_ok() {},
+            }
         }
     })
     .detach();
 }
 
-async fn sheet(home: &Entity<Home>, screen: Screen, cx: &mut AsyncApp) -> anyhow::Result<Sheet> {
+/// Where the ball is, for the pointer to come out of it: at the top of the
+/// screen before the bar has told of its place.
+fn home_of(ball: Middle, screens: &[Screen]) -> Middle {
+    match screens.first() {
+        Some(screen) if ball == (0., 0.) => {
+            hand::there(screen, point(room(screen).center().x, px(30.)))
+        }
+        _ => ball,
+    }
+}
+
+async fn sheet(
+    home: &Entity<Home>,
+    screen: Screen,
+    hand: &Rc<RefCell<Hand>>,
+    cx: &mut AsyncApp,
+) -> anyhow::Result<Sheet> {
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(
             Point::default(),
@@ -274,12 +274,12 @@ async fn sheet(home: &Entity<Home>, screen: Screen, cx: &mut AsyncApp) -> anyhow
         inactive_frame_interval: None,
         ..Default::default()
     };
-    let home = home.clone();
+    let (home, hand) = (home.clone(), hand.clone());
     let window = cx
         .update(|cx| {
             cx.open_window(options, move |window, cx| {
                 window.set_window_title(words::NAME);
-                cx.new(move |_| Overlay::new(home, screen))
+                cx.new(move |_| Overlay::new(home, screen, hand))
             })
         })
         .await?;
@@ -308,100 +308,241 @@ pub struct Overlay {
     screen: Screen,
     /// What is answered in writing.
     answer: Answer,
-    going: Option<Going>,
-    marks: Vec<(Mark, Instant)>,
-    /// Where the words are, by the number of what they are about.
-    words: HashMap<u64, Bounds<Pixels>>,
-    /// Those the user's pointer is on.
-    over: Option<u64>,
+    hand: Rc<RefCell<Hand>>,
+    /// The words of the marks that are on this screen.
+    notes: Vec<Note>,
+    doing: Doing,
+    /// The lines that are whole, with their edge, by the number of the mark:
+    /// they are the same at each frame.
+    whole: HashMap<u64, Option<[Path; 2]>>,
+    /// Where the engine wants the pointer: what is there is about to be
+    /// pressed.
+    target: Option<Bounds<Pixels>>,
+    /// It moved the last time it was looked at.
+    moved: bool,
+    /// When it was last drawn.
+    drawn: Option<Instant>,
+    /// Until when it stays though nothing is on it any more: it is drawn once
+    /// more, for its last picture not to be what it shows first the next time.
+    ends: Option<Instant>,
+    /// When it is drawn, for a picture.
+    clock: Option<Instant>,
 }
 
 impl Overlay {
-    pub fn new(home: Entity<Home>, screen: Screen) -> Self {
+    fn new(home: Entity<Home>, screen: Screen, hand: Rc<RefCell<Hand>>) -> Self {
         Self {
             home,
             screen,
             answer: Answer::new(screen),
-            going: None,
-            marks: Vec::new(),
-            words: HashMap::new(),
-            over: None,
+            hand,
+            notes: Vec::new(),
+            doing: Doing::new(),
+            whole: HashMap::new(),
+            target: None,
+            moved: false,
+            drawn: None,
+            ends: None,
+            clock: None,
         }
     }
 
-    /// As it is once all of it is drawn.
+    /// One of its own, for a picture, over a screen that doesn't exist.
     #[cfg(feature = "pictures")]
-    pub fn still(mut self, at: Spot, marks: Vec<Mark>) -> Self {
-        let before = Instant::now() - Duration::from_secs(5);
-        self.going = Some(Going {
-            from: at,
-            to: at,
-            since: before,
-            over: Duration::ZERO,
-            moves: 0,
-            presses: 0,
-            pressed: None,
-        });
-        self.over = marks.last().map(|mark| mark.id);
-        self.marks = marks.into_iter().map(|mark| (mark, before)).collect();
-        self
+    pub fn alone(home: Entity<Home>, screen: Screen) -> Self {
+        Self::new(home, screen, Rc::new(RefCell::new(Hand::new())))
     }
 
-    /// Takes in what there is to show. Whether the user's pointer is on some
-    /// words.
+    /// Lives the instant `now`, for the picture that is taken of it.
+    #[cfg(feature = "pictures")]
+    pub fn lives(&mut self, told: &Told, now: Instant, window: &mut Window, cx: &mut Context<Self>) {
+        self.clock = Some(now);
+        let ball = self.home.read(cx).ball.borrow_mut().place_now(now).0;
+        let still = cx.theme().reduced_motion();
+        {
+            let mut hand = self.hand.borrow_mut();
+            hand.keeps_still(still);
+            let home = home_of(ball, &[self.screen]);
+            hand.look(told.pointer, &told.marks, &[self.screen], home, now);
+        }
+        let looked = self.look(told, now, window, cx);
+        self.home.update(cx, |home, _| home.written = looked.ball);
+    }
+
+    /// Takes in what there is to show.
     fn look(
         &mut self,
-        going: Option<Going>,
-        marks: &[(Mark, Instant)],
+        told: &Told,
+        now: Instant,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Looked {
+        // The notes keep out of what is written: it is known first.
+        let wants = self.answer.look(self.home.read(cx), told.user, now);
+        let user = told.user.map(|at| here(&self.screen, at));
+        let mut changed = self.sets_notes(user, now, window, cx);
+        let ball = self.home.read(cx).ball.clone();
+        let mut ball = ball.borrow_mut();
+        let (middle, out) = (ball.place_now(now).0, ball.is_out());
+        // It may go from one screen to another: the next one is ready.
+        let comes = out && ball.moves();
+        let over = out && self.has(middle, ball.reach(now));
+        self.target = told.pointer.map(|pointer| {
+            let place = |x: i32, y: i32| here(&self.screen, (x as f32, y as f32));
+            // Of a whole page, only where it presses matters.
+            let clear = |onto: &Area| (4..900).contains(&onto.width) && (4..300).contains(&onto.height);
+            match pointer.onto.filter(clear) {
+                Some(onto) => Bounds::from_corners(
+                    place(onto.x, onto.y),
+                    place(onto.x + onto.width, onto.y + onto.height),
+                ),
+                None => Bounds::centered_at(place(pointer.at.x, pointer.at.y), size(px(80.), px(26.))),
+            }
+        });
+
+        // The words are where the work is, once the ball is.
+        let there = ball.tells(now) && self.has(middle, 0.);
+        let says = there.then_some(&ball.says);
+        changed |= self.doing.says(says, now, window, cx);
+        drop(ball);
+
+        let hand = self.hand.borrow();
+        let hand_is_here = hand.is_on(&self.screen, now);
+        let moves = over && self.ball_moves(cx)
+            || hand_is_here && hand.moves(now)
+            || self.moves(now);
+        let breathes = over && self.drawn.is_none_or(|at| now >= at + self.ball_rests(cx));
+        if changed || wants.changed || moves || self.moved || breathes {
+            cx.notify();
+        }
+        self.moved = moves;
+        let shows = hand_is_here
+            || over
+            || comes
+            || wants.shows
+            || !self.notes.is_empty()
+            || self.doing.is_seen();
+        if shows {
+            self.ends = Some(now + LAST);
+        } else if self.ends.is_some() {
+            cx.notify();
+            self.ends = self.ends.filter(|ends| now < *ends);
+        }
+        Looked {
+            shows: self.ends.is_some(),
+            held: self.notes.iter().any(Note::is_held) || wants.held,
+            ball: wants.ball,
+        }
+    }
+
+    /// Whether `at` is on this screen, or that near it, in the pixels of the
+    /// desktop.
+    fn has(&self, (x, y): Middle, near: f32) -> bool {
+        let whole = self.screen.whole;
+        x >= whole.x as f32 - near
+            && y >= whole.y as f32 - near
+            && x < (whole.x + whole.width) as f32 + near
+            && y < (whole.y + whole.height) as f32 + near
+    }
+
+    /// How long the ball can stay as it is drawn.
+    fn ball_rests(&self, cx: &App) -> Duration {
+        self.home.read(cx).ball.borrow().orb.rests().unwrap_or(LOOK)
+    }
+
+    /// Whether the ball is to be drawn at the next frame.
+    fn ball_moves(&self, cx: &App) -> bool {
+        self.home.read(cx).ball.borrow().moves() || self.ball_rests(cx).is_zero()
+    }
+
+    fn moves(&self, now: Instant) -> bool {
+        self.doing.moves() || self.notes.iter().any(|note| note.moves(now))
+    }
+
+    /// Has the words of each mark come, stay and go with it.
+    fn sets_notes(
+        &mut self,
+        user: Option<Point<Pixels>>,
+        now: Instant,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let here: Vec<(Mark, Instant)> = marks
+        let hand = self.hand.clone();
+        let mut hand = hand.borrow_mut();
+        let screen = self.screen;
+        let mine = |drawn: &&Drawn| drawn.screen == screen;
+        let before = self.notes.len();
+        self.notes.retain(|note| hand.drawn.iter().any(|drawn| drawn.mark.id == note.id));
+        self.whole.retain(|id, _| hand.drawn.iter().any(|drawn| drawn.mark.id == *id));
+        let mut changed = self.notes.len() != before;
+
+        // What the words keep off: all that is drawn, or will be, and what
+        // it is about.
+        let mut things: Vec<Bounds<Pixels>> = Vec::new();
+        for drawn in hand.drawn.iter().filter(mine).filter(|drawn| drawn.leaves().is_none()) {
+            things.push(drawn.strokes.around());
+            things.extend(place_of(&drawn.mark).map(|area| area_here(&screen, area)));
+        }
+        // The answers, that fold when there are many.
+        let said: Vec<u64> = hand
+            .drawn
             .iter()
-            .filter(|(mark, _)| is_on(mark, &self.screen))
-            .cloned()
+            .filter(|drawn| matches!(drawn.mark.shape, Shape::Note(_)))
+            .filter(|drawn| drawn.leaves().is_none() && drawn.speaks() <= now)
+            .map(|drawn| drawn.mark.id)
             .collect();
-        let told = |going: &Option<Going>| going.map(|going| (going.moves, going.presses));
-        let over = (!screen::borrows_pointer())
-            .then(native::pointer)
-            .flatten()
-            .map(|at| self.here(at.x as f32, at.y as f32))
-            .and_then(|at| {
-                self.words
-                    .iter()
-                    .find(|(_, place)| place.contains(&at))
-                    .map(|(id, _)| *id)
-            });
-        if here != self.marks || told(&going) != told(&self.going) || over != self.over {
-            self.words
-                .retain(|id, _| here.iter().any(|(mark, _)| mark.id == *id));
-            (self.marks, self.over) = (here, over);
-            cx.notify();
+        let room = room(&screen);
+        let written = hand.drawn.iter().any(|drawn| mine(&drawn));
+        let written = written.then(|| self.answer.takes(self.home.read(cx))).flatten();
+        for drawn in hand.drawn.iter().filter(mine) {
+            let (id, text) = (drawn.mark.id, drawn.mark.text.trim());
+            let known = self.notes.iter().position(|note| note.id == id);
+            if let (Some(leaves), Some(at)) = (drawn.leaves(), known) {
+                self.notes[at].goes(leaves);
+            }
+            if text.is_empty() || drawn.leaves().is_some() || drawn.speaks() > now {
+                continue;
+            }
+            let about = match &drawn.strokes {
+                // The words are at its tail.
+                Strokes::Arrow(shaft) => Bounds::new(shaft.at(0.), size(px(0.), px(0.))),
+                strokes => strokes.around(),
+            };
+            let others = self.notes.iter().filter(|note| note.id != id).map(Note::takes);
+            let taken: Vec<_> = things.iter().copied().chain(others).collect();
+            let around = Around { room, taken: &taken, written, scale: window.scale_factor() };
+            if let Some(at) = known {
+                let note = &mut self.notes[at];
+                let more = note.says(text, now, window, cx);
+                changed |= more | note.makes_room(about, &around, now);
+            } else {
+                let comes = drawn.speaks();
+                self.notes.push(Note::new(&drawn.mark, about, &around, comes, window, cx));
+                changed = true;
+            }
         }
-        self.going = going;
-        let pointer = (!screen::borrows_pointer())
-            .then(native::pointer)
-            .flatten()
-            .map(|at| (at.x as f32, at.y as f32));
-        let wants = self.answer.look(self.home.read(cx), pointer, Instant::now());
-        if wants.changed {
-            cx.notify();
+        // One at a time is under the user's pointer: the one held, else the
+        // last to have come.
+        let under = user.and_then(|at| {
+            let is = |note: &Note| note.is_under(at);
+            self.notes
+                .iter()
+                .rposition(|note| note.is_held() && is(note))
+                .or_else(|| self.notes.iter().rposition(is))
+        });
+        let taken: Vec<_> =
+            things.iter().copied().chain(self.notes.iter().map(Note::takes)).collect();
+        let around = Around { room, taken: &taken, written, scale: window.scale_factor() };
+        for (at, note) in self.notes.iter_mut().enumerate() {
+            let was = note.is_held();
+            let held = note.holds(under == Some(at), &around, now);
+            hand.holds(note.id, held);
+            changed |= was != held;
+            if let Some(order) = said.iter().position(|id| *id == note.id) {
+                changed |= note.is_one_of(order + 1, said.len(), now);
+            }
         }
-        self.over.is_some() || wants.held
-    }
-
-    /// A place of the desktop, in the points of this window.
-    fn here(&self, x: f32, y: f32) -> Point<Pixels> {
-        point(
-            px((x - self.screen.whole.x as f32) / self.screen.scale),
-            px((y - self.screen.whole.y as f32) / self.screen.scale),
-        )
-    }
-
-    fn area(&self, area: Area) -> Bounds<Pixels> {
-        Bounds::from_corners(
-            self.here(area.x as f32, area.y as f32),
-            self.here((area.x + area.width) as f32, (area.y + area.height) as f32),
-        )
+        changed
     }
 
     fn color(color: Color, cx: &App) -> Hsla {
@@ -417,318 +558,314 @@ impl Overlay {
         }
     }
 
-    fn note(
-        &self,
-        mark: &Mark,
-        place: Bounds<Pixels>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let theme = cx.theme();
-        let (colors, shadows) = (theme.colors(), theme.shadows());
+    /// The buttons of a note under the user's pointer, and its links.
+    fn hold(&mut self, at: usize, now: Instant, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let note = &mut self.notes[at];
+        let shown = note.buttons(now);
+        if shown < 0.004 {
+            return Vec::new();
+        }
+        let id = note.id;
+        let place = note.buttons_at;
+        let copied = note.was_copied(now);
         let language = self.home.read(cx).language();
-        let shown = follow_from(("note", mark.id), 0., 1., Timing::POPUP, window, cx);
-        let id = mark.id;
-        div()
+        let theme = cx.theme();
+        let (surface, shadow) = (theme.colors().surface, elevation(theme.shadows().overlay));
+        let (icon, copy) = if copied {
+            (IconName::Check, language.pick("Copied", "Copié"))
+        } else {
+            (IconName::Copy, language.pick("Copy", "Copier"))
+        };
+        let this = cx.entity();
+        let buttons = div()
             .absolute()
             .left(place.origin.x)
             .top(place.origin.y)
-            .w(place.size.width)
-            .min_h(place.size.height)
+            .h(place.size.height)
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .p(px(tokens::SPACE_1))
+            .rounded(px(tokens::RADIUS_PILL))
+            .bg(surface)
+            .shadow(shadow)
             .opacity(shown)
-            .px(px(tokens::SPACE_3))
-            .py(px(tokens::SPACE_2))
-            .rounded(px(tokens::RADIUS_CARD))
-            .bg(colors.surface)
-            .shadow(elevation(shadows.raised))
-            .text_size(px(tokens::TEXT_SM))
-            .line_height(px(LINE))
-            .text_color(colors.ink)
-            .child(mark.text.clone())
-            .when(self.over == Some(id), |note| {
-                note.child(
-                    div()
-                        .absolute()
-                        .top(px(4.))
-                        .right(px(4.))
-                        .rounded(px(tokens::RADIUS_CONTROL))
-                        .bg(colors.surface)
-                        .child(
-                            Button::new(("away", id))
-                                .icon(IconName::X)
-                                .variant(ButtonVariant::Secondary)
-                                .size(ButtonSize::Sm)
-                                .shape(Form::Rounded)
-                                .tooltip(language.pick("Remove", "Retirer"), None::<String>)
-                                .on_click(cx.listener(move |overlay, _, _, cx| {
-                                    overlay.home.read(cx).tell(Command::Unmark(Some(id)));
-                                })),
-                        ),
+            .child(
+                // How wide it is, for the pointer to be on it.
+                canvas(
+                    move |bounds, _, cx| {
+                        this.update(cx, |overlay, _| {
+                            let note = overlay.notes.iter_mut().find(|note| note.id == id);
+                            if let Some(note) = note {
+                                note.buttons_at.size.width = bounds.size.width;
+                            }
+                        });
+                    },
+                    |_, (), _, _| {},
                 )
-            })
-            .into_any_element()
+                .absolute()
+                .inset_0(),
+            )
+            .child(
+                Button::new(("copy", id))
+                    .icon(icon)
+                    .label(copy)
+                    .variant(ButtonVariant::Ghost)
+                    .size(ButtonSize::Sm)
+                    .shape(Form::Pill)
+                    .on_click(cx.listener(move |overlay, _, _, cx| overlay.copies(id, cx))),
+            )
+            .child(
+                Button::new(("away", id))
+                    .icon(IconName::X)
+                    .variant(ButtonVariant::Ghost)
+                    .size(ButtonSize::Sm)
+                    .shape(Form::Pill)
+                    .muted()
+                    .tooltip(language.pick("Close", "Fermer"), None::<String>)
+                    .on_click(cx.listener(move |overlay, _, _, cx| overlay.closes(id, cx))),
+            )
+            .into_any_element();
+        let links = self.notes[at].links().into_iter().enumerate().map(|(order, (area, link))| {
+            div()
+                .id(("link", id * 1000 + order as u64))
+                .absolute()
+                .left(area.origin.x)
+                .top(area.origin.y)
+                .w(area.size.width)
+                .h(area.size.height)
+                .cursor_pointer()
+                .on_click(move |_, _, cx| cx.open_url(&link))
+                .into_any_element()
+        });
+        std::iter::once(buttons).chain(links).collect()
     }
-}
 
-/// The room the words of a note take.
-fn measured(text: &str, font: Font, color: Hsla, window: &Window) -> Size<Pixels> {
-    let run = TextRun {
-        len: text.len(),
-        font,
-        color,
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-    let around = size(px(2. * tokens::SPACE_3), px(2. * tokens::SPACE_2));
-    let most = px(WORDS) - around.width;
-    let lines = window
-        .text_system()
-        .shape_text(
-            text.to_string().into(),
-            px(tokens::TEXT_SM),
-            &[run],
-            Some(most),
-            None,
-        )
-        .unwrap_or_default();
-    let (mut width, mut height) = (px(0.), px(0.));
-    for line in &lines {
-        let line = line.size(px(LINE));
-        width = width.max(line.width);
-        height += line.height;
+    fn copies(&mut self, id: u64, cx: &mut Context<Self>) {
+        let now = self.now();
+        if let Some(note) = self.notes.iter_mut().find(|note| note.id == id) {
+            cx.write_to_clipboard(ClipboardItem::new_string(note.text().replace("**", "")));
+            note.is_copied(now);
+            cx.notify();
+        }
     }
-    size(
-        px(f32::from(width).ceil() + 1.) + around.width,
-        height.max(px(LINE)) + around.height,
-    )
-}
 
-fn stroke(line: &[Point<Pixels>], thick: f32, color: Hsla, window: &mut Window) {
-    let Some((first, rest)) = line.split_first() else {
-        return;
-    };
-    let mut path = PathBuilder::default().with_style(PathStyle::Stroke(StrokeOptions {
-        line_width: thick,
-        line_cap: LineCap::Round,
-        line_join: LineJoin::Round,
-        ..StrokeOptions::default()
-    }));
-    path.move_to(*first);
-    for at in rest {
-        path.line_to(*at);
+    fn closes(&mut self, id: u64, cx: &mut Context<Self>) {
+        let now = self.now();
+        self.hand.borrow_mut().puts_one_away(id, now);
+        if let Some(note) = self.notes.iter_mut().find(|note| note.id == id) {
+            note.goes(now);
+        }
+        self.home.read(cx).tell(Command::Unmark(Some(id)));
+        cx.notify();
     }
-    if let Ok(path) = path.build() {
-        window.paint_path(path, color);
+
+    fn now(&self) -> Instant {
+        self.clock.unwrap_or_else(Instant::now)
     }
-}
 
-/// A line that is seen on anything: with a light edge.
-fn drawn(line: &[Point<Pixels>], color: Hsla, window: &mut Window) {
-    stroke(line, THICK + 2.5, gpui::white().opacity(0.85), window);
-    stroke(line, THICK, color, window);
-}
+    /// The lines, as much as there is of them.
+    fn paint_marks(&mut self, now: Instant, window: &mut Window, cx: &mut App) {
+        let hand = self.hand.clone();
+        let hand = hand.borrow();
+        let edge = Hsla::from(cx.theme().colors().surface).opacity(0.92);
+        for drawn in hand.drawn.iter().filter(|drawn| drawn.screen == self.screen) {
+            let seen = drawn.seen(now);
+            let color = Self::color(drawn.mark.color, cx);
+            let shown = seen.opacity;
+            let line = |line: &[Point<Pixels>], window: &mut Window| {
+                for (thick, color) in [(EDGE, edge), (THICK, color)] {
+                    if let Some(path) = surface::pen(line, thick) {
+                        window.paint_path(path, color.opacity(shown));
+                    }
+                }
+            };
+            if let Strokes::Wash(area) = &drawn.strokes {
+                let mut area = *area;
+                area.origin.x += area.size.width * seen.from;
+                area.size.width *= seen.to - seen.from;
+                if area.size.width > px(0.1) {
+                    let straight = surface::Turn { around: area.origin, size: 1., tilt: 0. };
+                    surface::fill(area, 5., color.opacity(WASH * shown), &straight, window);
+                }
+                continue;
+            }
+            let (Strokes::Line(trace) | Strokes::Arrow(trace)) = &drawn.strokes else {
+                continue;
+            };
+            if seen.to - seen.from < 0.004 {
+                continue;
+            }
+            if seen.from == 0. && seen.to == 1. {
+                // It is the same until it leaves.
+                let whole = self.whole.entry(drawn.mark.id).or_insert_with(|| {
+                    let all = trace.between(0., 1.);
+                    Some([surface::pen(&all, EDGE)?, surface::pen(&all, THICK)?])
+                });
+                if let Some([around, inside]) = whole {
+                    window.paint_path(around.clone(), edge.opacity(shown));
+                    window.paint_path(inside.clone(), color.opacity(shown));
+                }
+            } else {
+                line(&trace.between(seen.from, seen.to), window);
+            }
+            if seen.head > 0.02 && matches!(drawn.strokes, Strokes::Arrow(_)) {
+                line(&lines::head(&trace.between(0., 1.), seen.head), window);
+            }
+        }
+    }
 
-/// What is painted, of the shapes and of the pointer.
-enum Painted {
-    Line(Vec<Point<Pixels>>, Hsla),
-    Wash(Bounds<Pixels>, Hsla),
-    Ring(Point<Pixels>, f32, Hsla),
-    Pointer(Point<Pixels>, Hsla),
+    fn paint_notes(&mut self, now: Instant, window: &mut Window, cx: &mut App) {
+        // The one held is over the others.
+        for held in [false, true] {
+            for note in self.notes.iter_mut().filter(|note| note.is_held() == held) {
+                note.paint(now, window, cx);
+            }
+        }
+    }
+
+    /// What is over all the rest: what the agent does, the ball, and its
+    /// pointer.
+    fn paint_above(&mut self, now: Instant, window: &mut Window, cx: &mut App) {
+        let hand = self.hand.clone();
+        let mut hand = hand.borrow_mut();
+        let pointer = hand.pointer(now);
+        let ball = self.home.read(cx).ball.clone();
+        let mut ball = ball.borrow_mut();
+        let (middle, across) = ball.place_now(now);
+        let has = ball.is_out() && self.has(middle, across * LIGHT);
+        let middle = here(&self.screen, middle);
+        if self.doing.is_seen() {
+            if matches!(ball.seat(), Seat::Pointer(_)) {
+                let screen = self.screen;
+                let mut avoids: Vec<_> = hand
+                    .drawn
+                    .iter()
+                    .filter(|drawn| drawn.screen == screen)
+                    .filter_map(|drawn| place_of(&drawn.mark))
+                    .map(|area| area_here(&screen, area))
+                    .collect();
+                avoids.extend(self.notes.iter().map(Note::takes));
+                avoids.extend(self.target);
+                let stops = self.target.map_or(middle, |target| target.center() + SITS);
+                let room = area_here(&screen, screen.free);
+                self.doing.follows(middle, stops, room, &avoids, now);
+            }
+            self.doing.paint(now, window, cx);
+        }
+        if has {
+            // Asked for its place this way, it knows that a sheet draws it:
+            // the bar can stop.
+            let is = ball.at(now);
+            let share = ball.sheet_share(now);
+            ball.orb.lives(now);
+            let cast = Cast {
+                middle: here(&self.screen, is.middle),
+                across: is.across / self.screen.scale,
+                pull: is.pull,
+                opacity: 1.,
+            };
+            ball.orb.paint_share(cast, share, window, cx);
+        }
+        let accent = Hsla::from(cx.theme().colors().accent);
+        if let Some((at, share)) = hand.ring(now) {
+            let out = tokens::EASING_OUT_STRONG.ease(share);
+            let around = lines::circle_at(here(&self.screen, at), 4. + 13. * out);
+            if let Some(path) = surface::pen(&around, 2.) {
+                window.paint_path(path, accent.opacity(0.7 * (1. - share)));
+            }
+        }
+        if let Some(pointer) = pointer {
+            let line = lines::pointer(here(&self.screen, pointer.at), pointer.size);
+            let mut around = line.clone();
+            around.extend(line.first().copied());
+            // Dark with a light edge on both themes: it is told from the
+            // user's own, and seen on anything.
+            if let Some(edge) = surface::pen(&around, 2.6) {
+                window.paint_path(edge, gpui::white().opacity(pointer.opacity));
+            }
+            if let Some(inside) = surface::inside(&line) {
+                let ink = Hsla::from(tokens::LIGHT.ink);
+                window.paint_path(inside, ink.opacity(pointer.opacity));
+            }
+        }
+    }
+
+    /// Has the ball go along with the pointer, and the pointer come out of
+    /// the ball. Whether the ball is on this screen.
+    fn leads(&self, now: Instant, cx: &mut App) -> bool {
+        let ball = self.home.read(cx).ball.clone();
+        let mut ball = ball.borrow_mut();
+        let mut hand = self.hand.borrow_mut();
+        hand.settle(now);
+        if let Some(at) = hand.leads(now) {
+            // The bar decides whether the ball goes there. Once it does, it
+            // follows at each frame.
+            self.home.update(cx, |home, _| home.pointer_is(at, now));
+            if matches!(ball.seat(), Seat::Pointer(_)) {
+                ball.goes_to(Seat::Pointer(at), now);
+            }
+        }
+        let middle = ball.place_now(now).0;
+        if middle != (0., 0.) {
+            hand.is_at_home(middle);
+        }
+        ball.is_out() && self.has(middle, ball.reach(now))
+    }
 }
 
 impl Render for Overlay {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let now = Instant::now();
-        let theme = cx.theme();
-        let (accent, ink) = (theme.colors().accent.into(), theme.colors().ink.into());
-        let family = theme.font_family();
-        let still = theme.reduced_motion();
-        let room = {
-            let free = self.area(self.screen.free);
-            Bounds::from_corners(
-                free.origin + point(px(EDGE), px(TOP)),
-                free.bottom_right() - point(px(EDGE), px(EDGE)),
-            )
+        let now = {
+            let Area { x, y, .. } = self.screen.whole;
+            let mut ball = self.home.read(cx).ball.borrow_mut();
+            ball.begins(ball::Window::Sheet(x, y), self.now())
         };
-        let mut painted = Vec::new();
-        let mut moving = false;
-        let mut notes: Vec<(Mark, Bounds<Pixels>)> = Vec::new();
-        let mut taken: Vec<Bounds<Pixels>> = Vec::new();
-        let font = Font {
-            family: family.clone(),
-            weight: FontWeight::NORMAL,
-            ..window.text_style().font()
+        let out = self.leads(now, cx);
+        self.drawn = Some(now);
+        let hand_moves = {
+            let hand = self.hand.borrow();
+            hand.is_on(&self.screen, now) && hand.moves(now)
         };
-        for (mark, since) in &self.marks {
-            let share = now.saturating_duration_since(*since).as_secs_f32() / DRAWN.as_secs_f32();
-            let share = if still || share >= 1. {
-                1.
-            } else {
-                moving = true;
-                tokens::EASING_OUT_STRONG.ease(share)
-            };
-            let color = Self::color(mark.color, cx);
-            let about = match &mark.shape {
-                Shape::Circle(area) => {
-                    let line = lines::circle(self.area(*area));
-                    let about = lines::around(&line);
-                    painted.push(Painted::Line(lines::begun(&line, share), color));
-                    Some(about)
-                }
-                Shape::Box(area) => {
-                    let line = lines::frame(self.area(*area));
-                    let about = lines::around(&line);
-                    painted.push(Painted::Line(lines::begun(&line, share), color));
-                    Some(about)
-                }
-                Shape::Highlight(area) => {
-                    let about = self.area(*area).dilate(px(2.));
-                    let mut wash = about;
-                    wash.size.width *= share;
-                    painted.push(Painted::Wash(wash, color.opacity(0.32)));
-                    Some(about)
-                }
-                Shape::Arrow(area) => {
-                    let (shaft, head) = lines::arrow(self.area(*area), room);
-                    // The words are at its tail.
-                    let tail = Bounds::new(shaft[0], Size::default());
-                    taken.push(lines::around(&shaft));
-                    painted.push(Painted::Line(lines::begun(&shaft, share), color));
-                    if share >= 1. {
-                        painted.push(Painted::Line(head, color));
-                    }
-                    Some(tail)
-                }
-                Shape::Path(points) => {
-                    let line: Vec<_> = points
-                        .iter()
-                        .map(|at| self.here(at.x as f32, at.y as f32))
-                        .collect();
-                    let about = lines::around(&line);
-                    painted.push(Painted::Line(lines::begun(&line, share), color));
-                    Some(about)
-                }
-                Shape::Note(area) => area.map(|area| self.area(area)),
-            };
-            let Some(about) = about else { continue };
-            taken.push(about);
-            if !mark.text.trim().is_empty() {
-                let words = measured(&mark.text, font.clone(), ink, window);
-                let place = lines::beside(about, words, room, &taken);
-                taken.push(place);
-                notes.push((mark.clone(), place));
-            }
-        }
-        self.words = notes.iter().map(|(mark, place)| (mark.id, *place)).collect();
-        if let Some(going) = &self.going {
-            let ((x, y), goes) = going.at(now);
-            let at = self.here(x, y);
-            if let Some(pressed) = going.pressed {
-                let share =
-                    now.saturating_duration_since(pressed).as_secs_f32() / RING.as_secs_f32();
-                if share < 1. {
-                    moving = true;
-                    painted.push(Painted::Ring(at, share, accent));
-                }
-            }
-            painted.push(Painted::Pointer(at, accent));
-            moving |= goes;
-        }
-        if moving {
+        if out && self.ball_moves(cx) || hand_moves || self.moves(now) {
             window.request_animation_frame();
         }
-        let notes: Vec<AnyElement> = notes
-            .iter()
-            .map(|(mark, place)| self.note(mark, *place, window, cx))
-            .collect();
+        let family = cx.theme().font_family();
+        let mut held = Vec::new();
+        for at in 0..self.notes.len() {
+            held.extend(self.hold(at, now, cx));
+        }
         let answer = self.answer.render(&self.home.clone(), now, window, cx);
-        // The pointer is over the words.
-        let above = painted.split_off(
-            painted
-                .iter()
-                .position(|painted| matches!(painted, Painted::Ring(..) | Painted::Pointer(..)))
-                .unwrap_or(painted.len()),
-        );
+        let this = cx.entity();
+        let painted = |paint: fn(&mut Self, Instant, &mut Window, &mut App)| {
+            let this = this.clone();
+            canvas(
+                |_, _, _| {},
+                move |_, (), window, cx| {
+                    this.update(cx, |overlay, cx| paint(overlay, now, window, cx));
+                },
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+        };
         div()
             .relative()
             .size_full()
             .font_family(family)
-            .child(paint(painted))
-            .children(notes)
+            .child(painted(Self::paint_marks))
+            .child(painted(Self::paint_notes))
+            .children(held)
             .children(answer)
-            .child(paint(above))
+            .child(painted(Self::paint_above))
     }
-}
-
-fn paint(painted: Vec<Painted>) -> impl IntoElement {
-    canvas(
-        |_, _, _| {},
-        move |_, (), window, _| {
-            for painted in painted {
-                match painted {
-                    Painted::Line(line, color) => drawn(&line, color, window),
-                    Painted::Wash(area, color) => {
-                        window.paint_quad(fill(area, color).corner_radii(px(3.)));
-                    }
-                    Painted::Ring(at, share, color) => {
-                        let out = tokens::EASING_OUT_STRONG.ease(share);
-                        window.paint_quad(
-                            fill(lines::dot(at, 4. + 18. * out), color.opacity(0.4 * (1. - share)))
-                                .corner_radii(px(4. + 18. * out)),
-                        );
-                    }
-                    Painted::Pointer(tip, color) => {
-                        let mut line = lines::pointer(tip);
-                        line.push(line[0]);
-                        stroke(&line, 5., gpui::white(), window);
-                        let mut inside = PathBuilder::fill();
-                        inside.add_polygon(&line, true);
-                        if let Ok(inside) = inside.build() {
-                            window.paint_path(inside, color);
-                        }
-                        stroke(&line, 1.5, color, window);
-                    }
-                }
-            }
-        },
-    )
-    .absolute()
-    .top_0()
-    .left_0()
-    .size_full()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_pointer_turns_from_where_it_has_got_to() {
-        let now = Instant::now();
-        let told = Pointer {
-            at: Spot { x: 100, y: 0 },
-            over: Duration::from_millis(100),
-            moves: 1,
-            presses: 0,
-        };
-        let mut going = Going::follow(None, told, now);
-        going.from = Spot { x: 0, y: 0 };
-        assert_eq!(going.at(now + Duration::from_millis(100)), ((100., 0.), false));
-        let halfway = now + Duration::from_millis(50);
-        let ((x, _), goes) = going.at(halfway);
-        assert!(goes && x > 0. && x < 100.);
-        let back = Pointer {
-            at: Spot { x: 0, y: 0 },
-            moves: 2,
-            presses: 1,
-            ..told
-        };
-        let turned = Going::follow(Some(going), back, halfway);
-        let ((from, _), _) = turned.at(halfway);
-        assert!((from - x).abs() <= 0.5);
-        assert_eq!(turned.pressed, Some(halfway));
-    }
+    use screen::machine::Point as Spot;
 
     #[test]
     fn a_mark_is_drawn_on_one_screen() {

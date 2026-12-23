@@ -919,3 +919,62 @@ fn a_tool_takes_the_name_of_what_it_runs_once_it_is_written() {
         })]
     );
 }
+
+#[test]
+fn what_is_said_during_a_turn_stops_nothing() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let mut acp = acp::Acp::new(AgentKind::ClaudeCode, &setup(folder.path()));
+    let answered = |acp: &mut acp::Acp, id: u64, result: Value| {
+        acp.read(&answer(&json!(id), result).to_string()).events
+    };
+    let steer = |acp: &mut acp::Acp, said: &str| {
+        let lines = acp.steer(format!("<user>{said}</user>"), said.into())?;
+        assert_eq!(lines.len(), 1);
+        Some(serde_json::from_str::<Value>(&lines[0]).expect("JSON"))
+    };
+    acp.open();
+    answered(
+        &mut acp,
+        0,
+        json!({ "protocolVersion": 1, "_meta": { "steering": { "supported": true } } }),
+    );
+    answered(&mut acp, 1, json!({ "sessionId": "s1" }));
+    // Nothing is under way: it is a message like any other.
+    assert_eq!(steer(&mut acp, "Faster."), None);
+    acp.prompt("Tidy it".into());
+    let line = steer(&mut acp, "Faster.").expect("it takes it");
+    assert_eq!(line["method"], "_session/steering");
+    assert_eq!(line["params"]["sessionId"], "s1");
+    assert_eq!(line["params"]["prompt"][0]["text"], "<user>Faster.</user>");
+    assert_eq!(line["params"]["_meta"]["steering"]["idleBehavior"], "promptRequired");
+    assert_eq!(answered(&mut acp, 3, json!({ "outcome": "injected" })), []);
+    assert!(acp.under_way());
+    // Its turn was over, or it couldn't: nothing said is lost.
+    steer(&mut acp, "Slower.");
+    assert_eq!(
+        answered(&mut acp, 4, json!({ "outcome": "promptRequired" })),
+        [Event::TooLate("Slower.".into())]
+    );
+    steer(&mut acp, "Slower.");
+    let refused = json!({ "jsonrpc": "2.0", "id": 5, "error": { "code": -32603, "message": "no" } });
+    assert_eq!(acp.read(&refused.to_string()).events, [Event::TooLate("Slower.".into())]);
+
+    // One that takes nothing during its turn.
+    let mut acp = acp::Acp::new(AgentKind::Gemini, &setup(folder.path()));
+    acp.open();
+    answered(&mut acp, 0, json!({ "protocolVersion": 1 }));
+    answered(&mut acp, 1, json!({ "sessionId": "s1" }));
+    acp.prompt("Tidy it".into());
+    assert_eq!(steer(&mut acp, "Faster."), None);
+}
+
+#[test]
+fn what_the_program_says_is_not_the_agent_s_words() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let mut acp = acp::Acp::new(AgentKind::ClaudeCode, &setup(folder.path()));
+    let opened: Value = serde_json::from_str(&acp.open()[0]).expect("JSON");
+    // Without this, it is written among them.
+    assert!(opened["params"]["clientCapabilities"]["session"]["notices"].is_object());
+    let told = update(json!({ "sessionUpdate": "notice", "severity": "info", "title": "Connected" }));
+    assert_eq!(acp.read(&told.to_string()).events, []);
+}

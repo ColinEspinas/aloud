@@ -1,74 +1,85 @@
-//! The pill over the other windows: what is happening, in a few words, and
-//! under it what waits for the user.
+//! The bar over the other windows, the home of the ball: as wide as what
+//! there is to say, it becomes the question itself, and folds back around
+//! the next words.
 //!
-//! Its window is larger than what it shows, and never changes size: the
-//! pill grows with its words, and a card opens under it, without the window
-//! being drawn twice at two sizes. Everywhere else in it, the pointer goes
-//! through to the windows under.
+//! Its window is larger than what it shows, and never changes size: what
+//! moves in it moves by itself, without the window being drawn twice at two
+//! sizes. Everywhere else in it, the pointer goes through to the windows
+//! under.
 
 mod approval;
+mod bar;
+mod card;
+mod row;
 mod setup;
+mod show;
 mod written;
 
+use self::{
+    bar::{Bar, Holds, Room},
+    card::Pieces,
+    row::Row,
+    show::{End, Past, Seen, Show},
+};
 use crate::{
+    ball::{Calls, Spot},
     home::Home,
+    motion::{How, Value},
     native::{self, Native, Screen},
-    preferences, words,
+    orb::{Cast, Mood},
+    preferences,
+    saying::{Ink, Saying, Seen as InSight},
+    words,
 };
-use conversation::{
-    Command, Status,
-    engine::Agent,
-    settings::{Place, Reading},
-    talk::By,
-};
+use agents::Answer;
+use conversation::{Command, Status, settings::Place};
 use fndn::{
-    ActiveTheme as _, Button, ButtonSize, ButtonVariant, Icon, IconName, ScrollArea, Shape, Spinner,
-    TextArea, TextAreaEvent, elevation,
-    motion::{Timing, follow},
-    tokens,
+    ActiveTheme as _, Button, ButtonSize, ButtonVariant, Elevated as _, IconName, SegmentedControl,
+    TextArea, TextAreaEvent, elevation, tokens,
 };
 use gpui::{
-    AnyElement, App, AppContext as _, Bounds, Context, Div, Entity, Focusable as _, FontWeight,
-    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Pixels,
-    Render, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Task,
-    TextRun, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, canvas,
-    div, point, prelude::FluentBuilder as _, px, size,
+    AnyElement, App, AppContext as _, AvailableSpace, Bounds, ContentMask, Context, Entity,
+    Focusable as _, FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent,
+    MouseButton, ParentElement as _, Pixels, Render, ScrollHandle, Size,
+    StatefulInteractiveElement as _, Styled as _, Transformation, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, canvas, div, point,
+    prelude::FluentBuilder as _, px, size, svg,
 };
 use screen::{
-    machine::{Area, Point as Spot},
+    machine::{Area, Point as Pixel},
     marks::Shape as Drawn,
 };
-use speech::models::Model;
-use std::{cell::RefCell, rc::Rc, time::Duration};
+use std::{
+    cell::RefCell,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
-/// The window, and the room left in it around what it shows, for its shadow.
-const WIDTH: f32 = 400.;
-const TALL: f32 = 520.;
-const AROUND: f32 = 16.;
+/// The window: room for the bar to step aside, and for a card and its shadow.
+const WIDTH: f32 = 1040.;
+const TALL: f32 = 620.;
+const AROUND: f32 = 24.;
 /// From the edges of the screen.
-const EDGE: f32 = 8.;
-const HEIGHT: f32 = 40.;
-/// The most room the words take, and the width of a card.
-const WORDS: f32 = 240.;
-const CARD: f32 = 336.;
-/// The room a written answer takes: it scrolls.
-const TALLEST: f32 = 280.;
-/// The bars of the sound, and how often they are looked at.
-const BARS: [f32; 5] = [0.5, 0.8, 1., 0.7, 0.45];
-const BAR_STEPS: f32 = 16.;
-/// What a microphone hears of a quiet room.
-const QUIET: f32 = 0.12;
-const LOOK: Duration = Duration::from_millis(40);
-/// How often, while the pointer is near.
+const EDGE: f32 = 12.;
+/// Between the bar and the notes under it.
+const UNDER: f32 = 8.;
+/// How often it is looked at, and while the pointer is near.
+const LOOK: Duration = Duration::from_millis(16);
 const CLOSE_LOOK: Duration = Duration::from_millis(12);
-/// How far the pointer goes before the pill goes with it.
+/// While its window moves.
+const HELD_LOOK: Duration = Duration::from_millis(5);
+/// While it is put away.
+const AWAY_LOOK: Duration = Duration::from_millis(40);
+/// How far the pointer goes before the bar goes with it.
 const HELD: i32 = 5;
-/// How long what the application tells is shown, and an answer once it is
-/// over: the time to read it.
-const TOLD: Duration = Duration::from_secs(12);
-fn read_in(text: &str) -> Duration {
-    Duration::from_millis((text.chars().count() as u64 * 60).clamp(8_000, 40_000))
-}
+/// How long the buttons stay once the pointer left.
+const GRACE: Duration = Duration::from_millis(260);
+/// How long the ball asks with all its heart.
+const PATIENCE: Duration = Duration::from_secs(20);
+/// From how far the ball sees the user's pointer, in its own widths.
+const SIGHT: f32 = 16.;
+/// What a question is about, around the tip of the pointer.
+const ABOUT: (f32, f32) = (52., 18.);
 
 pub fn open(home: Entity<Home>, cx: &mut App) {
     let whole = size(px(WIDTH), px(TALL));
@@ -141,8 +152,7 @@ pub fn open(home: Entity<Home>, cx: &mut App) {
                     native.takes_keyboard(takes);
                 }
             }
-            let wait = if wish.close { CLOSE_LOOK } else { LOOK };
-            cx.background_executor().timer(wait).await;
+            cx.background_executor().timer(wish.wait).await;
         }
     })
     .detach();
@@ -154,16 +164,69 @@ struct Wish {
     passes: bool,
     shown: bool,
     keyboard: Option<bool>,
-    /// The pointer is near.
-    close: bool,
+    /// Until it is looked at again.
+    wait: Duration,
 }
 
-/// The pill, held by the pointer.
+/// The bar, held by the pointer.
 struct Hold {
     /// Where the pointer took it, and where the window was then.
-    from: Spot,
+    from: Pixel,
     window: Area,
     moved: bool,
+}
+
+/// A note under the bar, or on its way out.
+struct Note {
+    id: u64,
+    text: String,
+    shown: Value,
+    under: Value,
+    gone: bool,
+}
+
+/// What is drawn, as it moves.
+struct Face {
+    bar: Bar,
+    row: Row,
+    words: Saying,
+    since: Saying,
+    pieces: Pieces,
+    notes: Vec<Note>,
+    /// What it shows, as last drawn: the rest lets the pointer through.
+    shapes: Vec<Bounds<Pixels>>,
+}
+
+/// The agent's own pointer as it goes, until the sheet that draws it says
+/// where it is.
+#[derive(Default)]
+struct Goes {
+    at: Option<[Value; 2]>,
+    moves: u64,
+}
+
+impl Goes {
+    /// It comes out of the ball, which is `from` there.
+    fn follow(
+        &mut self,
+        told: Option<conversation::engine::Pointer>,
+        from: Spot,
+        now: Instant,
+    ) -> Option<Spot> {
+        let Some(told) = told else {
+            self.at = None;
+            return None;
+        };
+        let to = [told.at.x as f32, told.at.y as f32];
+        let at = self.at.get_or_insert_with(|| [Value::new(from.0), Value::new(from.1)]);
+        if self.moves != told.moves || at.iter().zip(to).any(|(at, to)| at.target() != to) {
+            self.moves = told.moves;
+            for (at, to) in at.iter_mut().zip(to) {
+                at.go(to, How::Over(told.over, tokens::EASING_MOVE), now);
+            }
+        }
+        Some((at[0].value(now), at[1].value(now)))
+    }
 }
 
 pub struct Pill {
@@ -172,29 +235,43 @@ pub struct Pill {
     /// Of the command asked for, and of an answer.
     reading: ScrollHandle,
     answered: ScrollHandle,
-    /// How loud what is heard or said is, in steps.
-    level: f32,
+    face: Rc<RefCell<Face>>,
+    past: Past,
+    /// What it shows, as last looked at.
+    show: Show,
+    goes: Goes,
     /// The user wants the tool asked for to be allowed from now on.
     always: bool,
-    /// The pointer is on the pill.
+    /// The pointer is on the bar, or was a moment ago.
     over: bool,
+    left: Option<Instant>,
     /// The user writes.
     writing: bool,
     keyboard: Option<bool>,
     hold: Option<Hold>,
+    /// On which side of its window the bar is, and where the window goes, as
+    /// it was let go of or sent elsewhere.
+    side: Value,
+    glides: Option<(Value, Value, Area)>,
     /// The screens, looked at now and then, and which one it is on.
     screens: Vec<Screen>,
     screen: usize,
-    /// What it shows, as last drawn: the rest lets the pointer through.
-    shapes: Rc<RefCell<Vec<Bounds<Pixels>>>>,
-    /// What the application last told, until it is read.
-    told: Option<SharedString>,
-    /// How many times it told something.
-    tellings: usize,
-    /// The answer put away: it isn't shown again.
-    put_away: Option<String>,
-    leaving: Option<Task<()>>,
     looks: usize,
+    /// The ball does more than breathe.
+    lively: bool,
+    /// What it does, and since when.
+    felt: Option<(Mood, Instant)>,
+    /// The instant it is drawn at, for a picture.
+    #[cfg(feature = "pictures")]
+    at: Option<Instant>,
+}
+
+fn side(place: Place) -> f32 {
+    match place {
+        Place::Left => 0.,
+        Place::Middle => 0.5,
+        Place::Right => 1.,
+    }
 }
 
 impl Pill {
@@ -223,159 +300,197 @@ impl Pill {
             }
         })
         .detach();
-        let mut pill = Self {
+        let place = home.read(cx).settings.place;
+        Self {
             home,
             composer,
             reading: ScrollHandle::new(),
             answered: ScrollHandle::new(),
-            level: 0.,
+            face: Rc::new(RefCell::new(Face {
+                bar: Bar::default(),
+                row: Row::default(),
+                words: Saying::new(tokens::TEXT_SM, 20., FontWeight::MEDIUM),
+                since: Saying::new(tokens::TEXT_SM, 20., FontWeight::NORMAL).letters(),
+                pieces: Pieces::default(),
+                notes: Vec::new(),
+                shapes: Vec::new(),
+            })),
+            past: Past::default(),
+            show: Show::default(),
+            goes: Goes::default(),
             always: false,
             over: false,
+            left: None,
             writing: false,
             keyboard: None,
             hold: None,
+            side: Value::new(side(place)),
+            glides: None,
             screens: Vec::new(),
             screen: 0,
-            shapes: Rc::default(),
-            told: None,
-            tellings: 0,
-            put_away: None,
-            leaving: None,
             looks: 0,
-        };
-        pill.follow(cx);
-        pill
+            lively: false,
+            felt: None,
+            #[cfg(feature = "pictures")]
+            at: None,
+        }
+    }
+
+    fn now(&self) -> Instant {
+        #[cfg(feature = "pictures")]
+        if let Some(at) = self.at {
+            return at;
+        }
+        Instant::now()
+    }
+
+    /// As it is at `now`, for a picture.
+    #[cfg(feature = "pictures")]
+    pub fn stands(
+        &mut self,
+        now: Instant,
+        over: bool,
+        writing: Option<&str>,
+        screen: Screen,
+        cx: &mut Context<Self>,
+    ) {
+        (self.at, self.over, self.writing) = (Some(now), over, writing.is_some());
+        if let Some(words) = writing
+            && self.composer.read(cx).text() != words
+        {
+            self.composer
+                .update(cx, |composer, cx| composer.set_text(words, cx));
+        }
+        self.screens = vec![screen];
+        self.sees(now, cx);
+    }
+
+    /// Whether it is held, what is in its card, and what was written in it.
+    #[cfg(feature = "pictures")]
+    pub fn state(&self, cx: &App) -> (bool, bool, String) {
+        let text = self.composer.read(cx).text().to_string();
+        (self.hold.is_some(), self.show.card.is_some(), text)
     }
 
     /// Takes in that the conversation changed.
     fn follow(&mut self, cx: &mut Context<Self>) {
         let home = self.home.read(cx);
-        let view = &home.shown.view;
-        if view.asked.is_none() {
+        if home.shown.view.asked.is_none() {
             self.always = false;
         } else if home.hidden {
             // It waits for the user, who couldn't know of it.
             let home = self.home.clone();
             cx.defer(move |cx| home.update(cx, |home, cx| home.show(cx)));
         }
-        let home = self.home.read(cx);
-        let view = &home.shown.view;
-        let notices: Vec<&str> = view
-            .lines
-            .iter()
-            .filter(|line| line.by == By::Notice)
-            .map(|line| line.text.as_str())
-            .collect();
-        if notices.len() > self.tellings
-            && let Some(last) = notices.last()
-        {
-            self.told = Some(last.to_string().into());
-            cx.spawn(async move |pill, cx| {
-                cx.background_executor().timer(TOLD).await;
-                let _ = pill.update(cx, |pill: &mut Self, cx| {
-                    pill.told = None;
-                    cx.notify();
-                });
-            })
-            .detach();
-        }
-        self.tellings = notices.len();
-        // An answer that is over stays for as long as it takes to read.
-        let rests = matches!(view.status, Status::Listening | Status::Muted);
-        match self.answer(cx) {
-            Some(answer) if rests => {
-                if self.leaving.is_none() {
-                    self.leaving = Some(cx.spawn(async move |pill, cx| {
-                        cx.background_executor().timer(read_in(&answer)).await;
-                        let _ = pill.update(cx, |pill: &mut Self, cx| {
-                            // Not while the user is on it.
-                            if !pill.over {
-                                pill.put_away = Some(answer);
-                            }
-                            pill.leaving = None;
-                            cx.notify();
-                        });
-                    }));
-                }
-            }
-            _ => self.leaving = None,
-        }
+        self.sees(self.now(), cx);
         cx.notify();
     }
 
-    /// The answer to read, when there is one.
-    fn answer(&self, cx: &App) -> Option<String> {
+    /// Works out what there is to show, and where the ball is wanted.
+    /// Whether that changed.
+    fn sees(&mut self, now: Instant, cx: &mut Context<Self>) -> bool {
         let home = self.home.read(cx);
-        let silent = home.settings.reading == Reading::Nothing;
-        written::answer(&home.shown.view.lines, silent)
-            .filter(|answer| self.put_away.as_ref() != Some(answer))
+        let ball = home.ball.clone();
+        let still = cx.theme().reduced_motion();
+        let mut ball = ball.borrow_mut();
+        let seen = |out: bool| Seen {
+            shown: &home.shown,
+            settings: &home.settings,
+            hidden: home.hidden,
+            over: self.over,
+            writing: self.writing,
+            out,
+        };
+        self.past.follows(&seen(!ball.is_home(now)), now);
+        let pointer = self.goes.follow(home.shown.pointer, ball.place_now(now).0, now);
+        let pointer = home.pointer(now).or(pointer);
+        let calls = self.past.calls(&seen(false), pointer, home.written);
+
+        ball.keeps_still(still);
+        ball.bar_is_away(home.hidden);
+        let screen = match calls {
+            Calls {
+                needed: false,
+                written: None,
+                pointer: Some(at),
+            } => {
+                let at = Pixel {
+                    x: at.0 as i32,
+                    y: at.1 as i32,
+                };
+                self.screens.iter().find(|screen| screen.whole.has(at))
+            }
+            _ => self.screens.get(self.screen),
+        };
+        if let Some(screen) = screen {
+            ball.is_on(screen.free, screen.scale);
+        }
+        let seat = home.decides.borrow_mut().seat(calls, now);
+        ball.goes_to(seat, now);
+
+        self.face.borrow_mut().bar.is_here(!home.hidden, now);
+        let show = self.past.shows(&seen(!ball.is_home(now)), now);
+        ball.orb.feels(show.mood);
+        ball.says.clone_from(&show.says);
+        drop(ball);
+        let changed = show != self.show;
+        self.show = show;
+        changed
     }
 
     /// Looks at the sound, and at the pointer: what the window is to be.
     fn look(&mut self, native: Option<Native>, cx: &mut Context<Self>) -> Wish {
         self.looks = self.looks.wrapping_add(1);
-        let home = self.home.read(cx);
-        let hidden = home.hidden;
-        let (heard, said) = home.levels();
-        let level = match home.shown.view.status {
-            Status::Speaking => said,
-            Status::Hearing | Status::Listening | Status::Asking => heard,
-            _ => 0.,
+        let now = self.now();
+        let (hidden, place, levels, ball) = {
+            let home = self.home.read(cx);
+            (
+                home.hidden,
+                home.settings.place,
+                home.levels(),
+                home.ball.clone(),
+            )
         };
-        // A quiet room draws nothing. It falls slower than it rises.
-        let level = ((level - QUIET) / (1. - QUIET)).clamp(0., 1.).max(self.level - 0.12);
-        let level = (level * BAR_STEPS).floor() / BAR_STEPS;
-        if (level - self.level).abs() > f32::EPSILON && !hidden {
-            self.level = level;
+        if self.sees(now, cx) {
             cx.notify();
         }
-        if hidden {
+        let seen = { self.face.borrow_mut().bar.is_seen(now) };
+        if !seen {
             // Started again from the desktop, it comes back.
             if self.looks.is_multiple_of(10) {
                 self.home.update(cx, |home, cx| home.answer_the_door(cx));
             }
+            // What the ball has to do elsewhere goes on.
+            let wait = if ball.borrow().moves() {
+                CLOSE_LOOK
+            } else {
+                AWAY_LOOK
+            };
             return Wish {
                 place: None,
                 passes: true,
                 shown: false,
                 keyboard: self.keyboard.take(),
-                close: false,
+                wait,
             };
         }
 
         let area = native.and_then(Native::area);
         let pointer = native::pointer();
-        if self.screens.is_empty() || self.looks.is_multiple_of(25) || self.hold.is_some() {
+        if self.screens.is_empty() || self.looks.is_multiple_of(60) || self.hold.is_some() {
             self.screens = native::screens();
         }
-        let mut goes = None;
-        if let (Some(hold), Some(at)) = (&mut self.hold, pointer) {
-            let by = (at.x - hold.from.x, at.y - hold.from.y);
-            hold.moved |= by.0.abs().max(by.1.abs()) >= HELD;
-            let moved = hold.moved;
-            let window = Area {
-                x: hold.window.x + by.0,
-                y: hold.window.y + by.1,
-                ..hold.window
-            };
-            if !native::pressing() {
-                self.hold = None;
-                if moved {
-                    self.let_go(window, cx);
-                } else {
-                    self.write(true, cx);
-                }
-            } else if moved {
-                goes = Some(window);
-            }
-        }
-        let screen = self.screens.get(self.screen).or(self.screens.first()).copied();
+        let mut goes = self.held(pointer, now, cx);
+        let screen = self
+            .screens
+            .get(self.screen)
+            .or(self.screens.first())
+            .copied();
         if self.hold.is_none()
-            && let Some(screen) = screen
+            && let (Some(screen), Some(area)) = (screen, area)
         {
             // Another place was chosen, another scale, a screen went away.
-            let wanted = placed(self.home.read(cx).settings.place, &screen);
-            goes = (area != Some(wanted)).then_some(wanted);
+            goes = self.glides(area, placed(place, &screen), side(place), now, cx);
         }
 
         let scale = screen.map_or(1., |screen| screen.scale);
@@ -387,47 +502,171 @@ impl Pill {
                 px((at.x - area.x) as f32 / scale),
                 px((at.y - area.y) as f32 / scale),
             );
-            self.shapes
-                .borrow()
+            let face = self.face.borrow();
+            face.shapes
                 .iter()
                 .any(|shape| shape.dilate(px(by)).contains(&at))
         };
-        let inside = near(0.) && !screen::borrows_pointer();
-        let over = (inside || self.hold.is_some()) && !self.writing;
+        let inside = near(0.) && !hidden && !screen::borrows_pointer();
+        let held = self.hold.is_some();
+        if inside || held {
+            self.left = None;
+        } else if self.over {
+            self.left.get_or_insert(now);
+        }
+        let over = (inside || held || self.over)
+            && self
+                .left
+                .is_none_or(|left| now.saturating_duration_since(left) < GRACE)
+            && !self.writing;
         if over != self.over {
             self.over = over;
             cx.notify();
         }
+
+        let mut ball = ball.borrow_mut();
+        ball.orb.hears(levels.0, levels.1);
+        let watched = self.watched(pointer, &mut ball, now, cx);
+        ball.orb.looks_at(watched);
+        // At rest it breathes, all day: that needs no more than this look.
+        // Anything else it does is drawn as often as the screen shows it.
+        // So does a question nobody comes to answer.
+        let mood = self.show.mood;
+        if self.felt.is_none_or(|(felt, _)| felt != mood) {
+            self.felt = Some((mood, now));
+        }
+        let long = self.felt.is_some_and(|(_, since)| now - since > PATIENCE);
+        let rests = matches!(mood, Mood::Away | Mood::Waits | Mood::Sleeps)
+            || long && matches!(mood, Mood::Asks | Mood::Wrong);
+        self.lively = !rests || watched.is_some() || levels.0.max(levels.1) > 0.05;
+        if ball.is_in_bar() || ball.moves() {
+            cx.notify();
+        }
+        drop(ball);
         Wish {
             place: goes,
-            passes: !inside && self.hold.is_none(),
+            passes: !inside && !held,
             shown: true,
             keyboard: self.keyboard.take(),
-            close: self.hold.is_some() || near(120.),
+            wait: if held || self.glides.is_some() {
+                HELD_LOOK
+            } else if near(120.) {
+                CLOSE_LOOK
+            } else {
+                LOOK
+            },
         }
     }
 
-    /// The user let go of the pill: it goes to the nearest of its places.
-    fn let_go(&mut self, window: Area, cx: &mut Context<Self>) {
-        let screens = &self.screens;
-        let middle = Spot {
-            x: window.x + window.width / 2,
-            y: window.y + window.height / 8,
+    /// What the ball looks at: the agent's pointer while that works, the
+    /// user's when it is near.
+    fn watched(
+        &self,
+        pointer: Option<Pixel>,
+        ball: &mut crate::ball::Ball,
+        now: Instant,
+        cx: &App,
+    ) -> Option<Spot> {
+        let home = self.home.read(cx);
+        let (middle, across) = ball.place_now(now);
+        let toward = |at: Spot| ((at.0 - middle.0) / across, (at.1 - middle.1) / across);
+        if self.show.mood == Mood::Works
+            && let Some(at) = home.pointer(now).or_else(|| {
+                home.shown
+                    .pointer
+                    .map(|pointer| (pointer.at.x as f32, pointer.at.y as f32))
+            })
+        {
+            return Some(toward(at));
+        }
+        let at = toward(pointer.map(|at| (at.x as f32, at.y as f32))?);
+        (at.0.hypot(at.1) < SIGHT && !screen::borrows_pointer()).then_some(at)
+    }
+
+    /// Goes with the pointer that holds it.
+    fn held(
+        &mut self,
+        pointer: Option<Pixel>,
+        now: Instant,
+        cx: &mut Context<Self>,
+    ) -> Option<Area> {
+        let (hold, at) = (self.hold.as_mut()?, pointer?);
+        let by = (at.x - hold.from.x, at.y - hold.from.y);
+        hold.moved |= by.0.abs().max(by.1.abs()) >= HELD;
+        let moved = hold.moved;
+        let window = Area {
+            x: hold.window.x + by.0,
+            y: hold.window.y + by.1,
+            ..hold.window
         };
-        let nearest = (0..screens.len()).min_by_key(|at| {
-            let at = screens[*at].whole.nearest(middle);
-            i64::from(at.x - middle.x).pow(2) + i64::from(at.y - middle.y).pow(2)
+        if native::pressing() {
+            return moved.then_some(window);
+        }
+        self.hold = None;
+        if moved {
+            self.let_go(at, cx);
+        } else if self.show.card.is_none() {
+            self.write(true, cx);
+        }
+        let _ = now;
+        None
+    }
+
+    /// Where the window goes on its way to `wanted`: it glides there on its
+    /// screen, and is at once on another.
+    fn glides(
+        &mut self,
+        area: Area,
+        wanted: Area,
+        side: f32,
+        now: Instant,
+        cx: &App,
+    ) -> Option<Area> {
+        if self.side.target() != side || self.glides.is_some_and(|(.., to)| to != wanted) {
+            self.glides = None;
+        }
+        self.side.go(side, How::FOLD, now);
+        if area == wanted {
+            self.glides = None;
+            return None;
+        }
+        let same = (area.width, area.height) == (wanted.width, wanted.height);
+        if !same || cx.theme().reduced_motion() {
+            self.side.set(side);
+            self.glides = None;
+            return Some(wanted);
+        }
+        let (x, y, _) = self.glides.get_or_insert_with(|| {
+            let (mut x, mut y) = (Value::new(area.x as f32), Value::new(area.y as f32));
+            x.go(wanted.x as f32, How::FOLD, now);
+            y.go(wanted.y as f32, How::FOLD, now);
+            (x, y, wanted)
         });
-        let Some(at) = nearest else { return };
-        let free = screens[at].free;
-        self.screen = at;
-        let place = match (middle.x - free.x) * 3 / free.width.max(1) {
+        Some(Area {
+            x: x.value(now).round() as i32,
+            y: y.value(now).round() as i32,
+            ..wanted
+        })
+    }
+
+    /// The user let go of the bar: it goes to the nearest of its places.
+    fn let_go(&mut self, at: Pixel, cx: &mut Context<Self>) {
+        let screens = &self.screens;
+        let nearest = (0..screens.len()).min_by_key(|screen| {
+            let near = screens[*screen].whole.nearest(at);
+            i64::from(near.x - at.x).pow(2) + i64::from(near.y - at.y).pow(2)
+        });
+        let Some(screen) = nearest else { return };
+        let free = screens[screen].free;
+        self.screen = screen;
+        let place = match (at.x - free.x) * 3 / free.width.max(1) {
             ..=0 => Place::Left,
             1 => Place::Middle,
             _ => Place::Right,
         };
-        self.home
-            .update(cx, |home, cx| home.change(|settings| settings.place = place, cx));
+        self.home.update(cx, |home, cx| {
+            home.change(|settings| settings.place = place, cx)
+        });
     }
 
     /// Opens the field to write in, or closes it.
@@ -435,6 +674,7 @@ impl Pill {
         if self.writing != writing {
             self.writing = writing;
             self.keyboard = Some(writing);
+            self.sees(self.now(), cx);
             cx.notify();
         }
     }
@@ -442,8 +682,12 @@ impl Pill {
     fn send(&mut self, cx: &mut Context<Self>) {
         let text = self.composer.read(cx).text().trim().to_string();
         if !text.is_empty() {
-            self.composer.update(cx, |composer, cx| composer.set_text("", cx));
-            self.home.read(cx).tell(Command::Tell(text));
+            self.composer
+                .update(cx, |composer, cx| composer.set_text("", cx));
+            let home = self.home.read(cx);
+            home.tell(Command::Tell(text));
+            // It takes in what it is given.
+            home.ball.borrow_mut().orb.is_pushed();
         }
         self.write(false, cx);
     }
@@ -460,251 +704,151 @@ impl Pill {
         )
     }
 
-    /// Whether nothing goes on until the user does what is asked under it.
-    /// A voice that is to come isn't that: another speaks until then.
-    fn waits(&self, cx: &Context<Self>) -> bool {
-        let shown = &self.home.read(cx).shown;
-        let hears = ![Model::Recogniser, Model::Activity]
-            .iter()
-            .any(|model| shown.missing.contains(model));
-        self.step(cx).is_some_and(|step| step.action.is_some())
-            && !(hears && shown.agent == Agent::Ready)
-    }
-
-    fn mark(&self, status: Status, waits: bool, cx: &App) -> AnyElement {
-        let colors = cx.theme().colors();
-        if waits {
-            return Icon::new(IconName::WarningCircle)
-                .size(px(16.))
-                .color(colors.orange)
-                .into_any_element();
-        }
-        let color = match status {
-            Status::Starting | Status::Thinking | Status::Working => {
-                return Spinner::new("busy").size(px(16.)).into_any_element();
-            }
-            Status::Muted => {
-                return Icon::new(IconName::MicrophoneSlash)
-                    .size(px(16.))
-                    .color(colors.ink_3)
-                    .into_any_element();
-            }
-            Status::Yielding => {
-                return Icon::new(IconName::HandPointing)
-                    .size(px(16.))
-                    .color(colors.ink_2)
-                    .into_any_element();
-            }
-            Status::Hearing | Status::Speaking => colors.accent,
-            Status::Asking => colors.orange,
-            Status::Listening => colors.ink_3,
-        };
-        div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .justify_between()
-            .size(px(18.))
-            .children(BARS.map(|share| {
-                div()
-                    .w(px(2.))
-                    .h(px(4. + 14. * self.level * share))
-                    .rounded(px(1.))
-                    .bg(color)
-            }))
-            .into_any_element()
-    }
-
-    /// What the pill says, and whether it is the end of it that matters.
-    fn label(&self, waits: bool, cx: &App) -> (String, bool) {
-        let home = self.home.read(cx);
-        let language = home.language();
-        let shown = &home.shown;
-        let view = &shown.view;
-        let status = words::status(view.status, language).to_string();
-        if waits {
-            return (language.pick("Setup needed", "À configurer").into(), false);
-        }
-        match view.status {
-            // The words as they are heard.
-            Status::Hearing => match view.lines.last() {
-                Some(line) if line.by == By::User && !line.text.trim().is_empty() => {
-                    (line.text.trim().to_string(), true)
-                }
-                _ => (status, false),
-            },
-            Status::Speaking => (shown.saying.clone().unwrap_or(status), false),
-            Status::Working | Status::Thinking if view.compacting => {
-                (words::compacting(language).into(), false)
-            }
-            Status::Working | Status::Thinking => {
-                let tool = view
-                    .lines
-                    .iter()
-                    .rev()
-                    .find(|line| line.by == By::Tool && line.going)
-                    .map(|line| words::tool(&line.text));
-                (shown.doing.clone().or(tool).unwrap_or(status), false)
-            }
-            _ => (status, false),
-        }
-    }
-
     fn button(id: &'static str, icon: IconName) -> Button {
         Button::new(id)
             .icon(icon)
             .variant(ButtonVariant::Ghost)
             .size(ButtonSize::Sm)
-            .shape(Shape::Rounded)
-            .muted()
     }
 
-    fn pill(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    /// A button of an icon alone, `grown` as large as it is to be.
+    fn grows(id: &'static str, icon: IconName, grown: Option<f32>, color: Hsla) -> Button {
+        match grown {
+            // GPUI scales a drawing, and not what holds it.
+            Some(grown) => Button::new(id)
+                .picture(
+                    svg()
+                        .path(icon.path())
+                        .size(px(15.))
+                        .text_color(color)
+                        .with_transformation(Transformation::scale(size(grown, grown))),
+                )
+                .variant(ButtonVariant::Ghost)
+                .size(ButtonSize::Sm),
+            None => Self::button(id, icon),
+        }
+    }
+
+    fn end(&self, end: End, live: bool, grown: Option<f32>, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.theme().colors();
-        let family = cx.theme().font_family();
         let home = self.home.read(cx);
         let language = home.language();
-        let status = home.shown.view.status;
         let muted = home.shown.muted;
-        let shortcut = (!home.settings.shortcut.is_empty())
-            .then(|| words::keys(&home.settings.shortcut));
-        let waits = self.waits(cx);
-        let busy = self.busy(cx);
-        let (label, end_matters) = self.label(waits, cx);
-        let measured = |text: &str| {
-            let mut style = window.text_style();
-            style.font_family.clone_from(&family);
-            style.font_weight = FontWeight::MEDIUM;
-            let run = TextRun {
-                len: text.len(),
-                font: style.font(),
-                color: colors.ink.into(),
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            };
-            let text: SharedString = text.to_string().into();
-            f32::from(
-                window
-                    .text_system()
-                    .shape_line(text, px(tokens::TEXT_SM), &[run], None)
-                    .width(),
-            )
+        let writes = home.settings.writes;
+        let shortcut = |keys: &str| (!keys.is_empty()).then(|| words::keys(keys));
+        let keys = shortcut(&home.settings.shortcut);
+        let on = |does: fn(&mut Self, &mut Context<Self>)| {
+            cx.listener(move |pill: &mut Self, _: &gpui::ClickEvent, _, cx| {
+                if live {
+                    does(pill, cx);
+                }
+            })
         };
-        let label = fitted(&label.replace('\n', " "), WORDS, end_matters, measured);
-        let wide = measured(&label).ceil().min(WORDS) + 1.;
-
-        let mut buttons: Vec<AnyElement> = Vec::new();
-        if busy {
-            buttons.push(
-                Self::button("stop", IconName::Stop)
-                    .tooltip(
-                        language.pick("Stop", "Arrêter"),
-                        Some(language.pick("Esc twice", "Échap deux fois")),
-                    )
-                    .on_click(cx.listener(|pill, _, _, cx| {
-                        pill.home.read(cx).tell(Command::Stop);
-                    }))
-                    .into_any_element(),
-            );
-        }
-        if !busy || self.over {
-            buttons.push(
-                Self::button(
-                    "microphone",
-                    if muted {
-                        IconName::MicrophoneSlash
-                    } else {
-                        IconName::Microphone
-                    },
-                )
+        let quiet = Hsla::from(colors.ink_3);
+        match end {
+            End::Stop => Self::grows("stop", IconName::Stop, grown, colors.ink.into())
                 .tooltip(
-                    if muted {
-                        language.pick("Turn the microphone on", "Activer le micro")
-                    } else {
-                        language.pick("Turn the microphone off", "Couper le micro")
-                    },
-                    shortcut.clone(),
+                    language.pick("Stop", "Arrêter"),
+                    Some(language.pick("Esc twice", "Échap deux fois")),
                 )
-                .on_click(cx.listener(|pill, _, _, cx| {
-                    pill.home.update(cx, |home, _| home.toggle_microphone());
+                .on_click(on(|pill, cx| pill.home.read(cx).tell(Command::Stop)))
+                .into_any_element(),
+            End::Switch => {
+                let home = self.home.downgrade();
+                let keys = shortcut(&self.home.read(cx).settings.writes_shortcut);
+                let name = language.pick("Voice or text", "Voix ou texte");
+                div()
+                    .id("switch")
+                    .child(
+                        SegmentedControl::new("voice-or-text", usize::from(writes))
+                            .small()
+                            .segment_width(px(24.))
+                            .icon(IconName::SpeakerHigh)
+                            .icon(IconName::TextAa)
+                            .on_change(move |to, _, cx| {
+                                let _ = home.update(cx, |home, cx| {
+                                    home.ball.borrow_mut().orb.is_pushed();
+                                    home.change(|settings| settings.writes = to == 1, cx);
+                                });
+                            }),
+                    )
+                    .tooltip(move |_, cx| {
+                        fndn::Tooltip::build(name, keys.clone().map(Into::into), cx)
+                    })
+                    .into_any_element()
+            }
+            End::Between => div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(9.))
+                .h(px(28.))
+                .child(div().w(px(1.)).h(px(16.)).bg(colors.line))
+                .into_any_element(),
+            End::Microphone => {
+                let icon = if muted {
+                    IconName::MicrophoneSlash
+                } else {
+                    IconName::Microphone
+                };
+                let color = if muted { colors.ink.into() } else { quiet };
+                Self::grows("microphone", icon, grown, color)
+                    .when(!muted, Button::muted)
+                    .tooltip(
+                        if muted {
+                            language.pick("Turn the microphone on", "Activer le micro")
+                        } else {
+                            language.pick("Turn the microphone off", "Couper le micro")
+                        },
+                        keys,
+                    )
+                    .on_click(on(|pill, cx| {
+                        pill.home.update(cx, |home, _| home.toggle_microphone());
+                    }))
+                    .into_any_element()
+            }
+            End::Settings => Self::grows("settings", IconName::Gear, grown, quiet)
+                .muted()
+                .tooltip(language.pick("Settings", "Réglages"), None::<String>)
+                .on_click(on(|pill, cx| preferences::open(&pill.home, cx)))
+                .into_any_element(),
+            End::Hide => Self::grows("hide", IconName::X, grown, quiet)
+                .muted()
+                .tooltip(language.pick("Hide", "Masquer"), keys)
+                .on_click(on(|pill, cx| {
+                    pill.home.update(cx, |home, cx| home.hide(cx))
                 }))
                 .into_any_element(),
-            );
+            End::Retry => Button::new("retry")
+                .icon(IconName::ArrowClockwise)
+                .label(language.pick("Try again", "Réessayer"))
+                .variant(ButtonVariant::Secondary)
+                .size(ButtonSize::Sm)
+                .on_click(on(|pill, cx| pill.home.read(cx).tell(Command::Anew)))
+                .into_any_element(),
+            End::No => Button::new("no")
+                .label(language.pick("No", "Non"))
+                .variant(ButtonVariant::Ghost)
+                .size(ButtonSize::Sm)
+                .on_click(on(|pill, cx| pill.answers(Answer::Deny, cx)))
+                .into_any_element(),
+            End::Yes => Button::new("yes")
+                .label(language.pick("Yes", "Oui"))
+                .variant(ButtonVariant::Accent)
+                .size(ButtonSize::Sm)
+                .on_click(on(|pill, cx| pill.answers(Answer::Allow, cx)))
+                .into_any_element(),
         }
-        if self.over {
-            buttons.push(
-                Self::button("settings", IconName::Gear)
-                    .tooltip(language.pick("Settings", "Réglages"), None::<String>)
-                    .on_click(cx.listener(|pill, _, _, cx| preferences::open(&pill.home, cx)))
-                    .into_any_element(),
-            );
-            buttons.push(
-                Self::button("hide", IconName::X)
-                    .tooltip(language.pick("Hide", "Masquer"), shortcut)
-                    .on_click(cx.listener(|pill, _, _, cx| {
-                        pill.home.update(cx, |home, cx| home.hide(cx));
-                    }))
-                    .into_any_element(),
-            );
-        }
-        let count = buttons.len() as f32;
-        let width = tokens::SPACE_3 + 18. + tokens::SPACE_2 + wide + tokens::SPACE_2
-            + count * 28.
-            + (count - 1.) * 2.
-            + 6.;
-        let width = follow("width", width, Timing::MOVE, window, cx);
-        self.surface(px(HEIGHT / 2.), cx)
-            .flex()
-            .items_center()
-            .h(px(HEIGHT))
-            .w(px(width))
-            .pr(px(6.))
-            .gap(px(tokens::SPACE_2))
-            .child(
-                div()
-                    .id("words")
-                    .flex()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .items_center()
-                    .pl(px(tokens::SPACE_3))
-                    .gap(px(tokens::SPACE_2))
-                    .overflow_hidden()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|pill, _, window, _| {
-                            if let (Some(from), Some(area)) =
-                                (native::pointer(), Native::of(window).and_then(Native::area))
-                            {
-                                pill.hold = Some(Hold {
-                                    from,
-                                    window: area,
-                                    moved: false,
-                                });
-                            }
-                        }),
-                    )
-                    .when(!cfg!(windows), |words| {
-                        words.on_click(cx.listener(|pill, _, _, cx| pill.write(true, cx)))
-                    })
-                    .child(self.mark(status, waits, cx))
-                    .child(
-                        div()
-                            .flex_none()
-                            .whitespace_nowrap()
-                            .text_size(px(tokens::TEXT_SM))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(colors.ink)
-                            .child(label),
-                    ),
-            )
-            .child(div().flex().flex_none().gap(px(2.)).children(buttons))
-            .into_any_element()
     }
 
-    fn composer(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    /// The field to write in, in the bar.
+    fn field(
+        &self,
+        pops: &card::Pops,
+        shown: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let language = self.home.read(cx).language();
         let empty = self.composer.read(cx).text().trim().is_empty();
         self.composer.update(cx, |composer, cx| {
@@ -714,205 +858,186 @@ impl Pill {
             );
         });
         let focus = self.composer.focus_handle(cx);
-        if !focus.is_focused(window) {
+        if pops.live && !focus.is_focused(window) {
             window.focus(&focus, cx);
         }
-        let width = follow("width", CARD, Timing::MOVE, window, cx);
-        self.surface(px(HEIGHT / 2.), cx)
-            .flex()
-            .items_end()
-            .w(px(width))
-            .min_h(px(HEIGHT))
-            .pl(px(tokens::SPACE_4))
-            .pr(px(6.))
-            .py(px(6.))
-            .gap(px(tokens::SPACE_2))
+        let live = pops.live;
+        // At the foot of the bar, as that makes room for one more line.
+        let foot = self.face.borrow_mut().bar.high(pops.now) - 32.;
+        div()
+            .id(if live { "field" } else { "field-gone" })
+            .relative()
+            .w(px(bar::CARD))
+            .min_h(px(bar::HIGH))
+            .pl(px(bar::TO_WORDS))
+            .pr(px(40.))
+            .py(px(4.))
+            .opacity(shown)
             .text_size(px(tokens::TEXT_SM))
             .line_height(px(18.))
+            .child(div().py(px(5.)).occlude().child(self.composer.clone()))
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .py(px(5.))
-                    .child(self.composer.clone()),
-            )
-            .child(
-                Button::new("send")
-                    .icon(if empty { IconName::X } else { IconName::ArrowUp })
-                    .variant(if empty {
-                        ButtonVariant::Ghost
-                    } else {
-                        ButtonVariant::Primary
-                    })
-                    .size(ButtonSize::Sm)
-                    .shape(Shape::Rounded)
-                    .tooltip(
-                        if empty {
-                            language.pick("Close", "Fermer")
-                        } else {
-                            language.pick("Send", "Envoyer")
-                        },
-                        Some(if empty { "Esc" } else { "Enter" }),
-                    )
-                    .on_click(cx.listener(|pill, _, _, cx| pill.send(cx))),
+                div().absolute().right(px(4.)).top(px(foot)).child(
+                    pops.pressed(
+                        0,
+                        Button::new("send")
+                            .icon(if empty {
+                                IconName::X
+                            } else {
+                                IconName::ArrowUp
+                            })
+                            .variant(if empty {
+                                ButtonVariant::Ghost
+                            } else {
+                                ButtonVariant::Primary
+                            })
+                            .size(ButtonSize::Sm)
+                            .tooltip(
+                                if empty {
+                                    language.pick("Close", "Fermer")
+                                } else {
+                                    language.pick("Send", "Envoyer")
+                                },
+                                Some(if empty { "Esc" } else { "Enter" }),
+                            )
+                            .on_click(cx.listener(move |pill, _, _, cx| {
+                                if live {
+                                    pill.send(cx);
+                                }
+                            })),
+                    ),
+                ),
             )
             .into_any_element()
     }
 
-    /// Something that floats: the pointer is its own.
-    fn surface(&self, radius: Pixels, cx: &App) -> Div {
-        let theme = cx.theme();
-        let shapes = self.shapes.clone();
-        div()
-            .relative()
-            .flex_none()
-            .rounded(radius)
-            .bg(theme.colors().surface)
-            .shadow(elevation(theme.shadows().raised))
-            .child(
-                canvas(
-                    move |bounds, _, _| shapes.borrow_mut().push(bounds),
-                    |_, (), _, _| {},
-                )
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full(),
-            )
-    }
-
-    fn card(&self, inside: AnyElement, cx: &App) -> AnyElement {
-        self.surface(px(tokens::RADIUS_WINDOW), cx)
-            .w(px(CARD))
-            .child(inside)
-            .into_any_element()
-    }
-
-    /// Words with a button that puts them away.
-    fn told(
-        &self,
-        id: &'static str,
-        inside: impl IntoElement,
-        away: impl Fn(&mut Self, &mut Context<Self>) + 'static,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    /// The notes the agent wrote that are about no place in particular: what
+    /// fits, the last ones.
+    fn notes(&mut self, still: bool, now: Instant, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let language = self.home.read(cx).language();
-        let body = div()
-            .flex()
-            .items_start()
-            .gap(px(tokens::SPACE_2))
-            .p(px(6.))
-            .pl(px(tokens::SPACE_3))
-            .text_size(px(tokens::TEXT_SM))
-            .line_height(px(19.5))
-            .child(div().flex_1().min_w_0().py(px(4.)).child(inside))
-            .child(
-                Self::button(id, IconName::X)
-                    .tooltip(language.pick("Close", "Fermer"), None::<String>)
-                    .on_click(cx.listener(move |pill, _, _, cx| {
-                        away(pill, cx);
-                        cx.notify();
-                    })),
-            )
-            .into_any_element();
-        self.card(body, cx)
-    }
-
-    /// The notes the agent wrote that are about no place in particular.
-    fn notes(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let notes: Vec<(u64, String)> = self
-            .home
-            .read(cx)
-            .shown
-            .marks
+        let marks = &self.home.read(cx).shown.marks;
+        let there: Vec<(u64, String)> = marks
             .iter()
             .filter(|mark| mark.shape == Drawn::Note(None))
             .map(|mark| (mark.id, mark.text.clone()))
             .collect();
-        // What fits: the last ones.
-        let from = notes.len().saturating_sub(3);
-        notes[from..]
-            .iter()
-            .map(|(id, text)| {
-                let id = *id;
-                let text = written::shown(text, cx);
-                self.told(
-                    "note",
-                    text,
-                    move |pill, cx| pill.home.read(cx).tell(Command::Unmark(Some(id))),
-                    cx,
+        let there = &there[there.len().saturating_sub(3)..];
+        let mut face = self.face.borrow_mut();
+        face.notes
+            .retain_mut(|note| !(note.gone && note.shown.value(now) <= 0.01));
+        for note in &mut face.notes {
+            if !note.gone && !there.iter().any(|(id, _)| *id == note.id) {
+                note.gone = true;
+                note.shown.go(0., How::HIDE, now);
+            }
+        }
+        for (id, text) in there {
+            if let Some(note) = face.notes.iter_mut().find(|note| note.id == *id) {
+                note.text.clone_from(text);
+                continue;
+            }
+            let mut note = Note {
+                id: *id,
+                text: text.clone(),
+                shown: Value::new(0.),
+                under: Value::new(if still { 0. } else { -14. }),
+                gone: false,
+            };
+            note.shown.go(1., How::SHOW, now);
+            note.under.go(0., How::POP, now);
+            face.notes.push(note);
+        }
+        let theme = cx.theme();
+        let (colors, shadows) = (theme.colors(), theme.shadows());
+        let radius = px(tokens::RADIUS_WINDOW);
+        let all: Vec<(u64, String, f32, bool)> = face
+            .notes
+            .iter_mut()
+            .map(|note| {
+                (
+                    note.id,
+                    note.text.clone(),
+                    note.shown.value(now),
+                    !note.gone,
                 )
             })
-            .enumerate()
-            .map(|(at, note)| div().id(("note", at)).child(note).into_any_element())
+            .collect();
+        drop(face);
+        all.into_iter()
+            .map(|(id, text, shown, live)| {
+                div()
+                    .id(("note", id))
+                    .relative()
+                    .flex()
+                    .items_start()
+                    .gap(px(tokens::SPACE_2))
+                    .w(px(bar::CARD))
+                    .p(px(6.))
+                    .pl(px(tokens::SPACE_3))
+                    .rounded(radius)
+                    .bg(colors.surface)
+                    .opacity(shown)
+                    .text_size(px(tokens::TEXT_SM))
+                    .line_height(px(19.5))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .py(px(4.))
+                            .child(written::shown(&text, cx)),
+                    )
+                    .child(
+                        Button::new(("away", id))
+                            .icon(IconName::X)
+                            .variant(ButtonVariant::Ghost)
+                            .size(ButtonSize::Sm)
+                            .muted()
+                            .tooltip(language.pick("Close", "Fermer"), None::<String>)
+                            .on_click(cx.listener(move |pill, _, _, cx| {
+                                if live {
+                                    pill.home.read(cx).tell(Command::Unmark(Some(id)));
+                                }
+                            })),
+                    )
+                    .elevated(radius, elevation(shadows.raised))
+                    .into_any_element()
+            })
             .collect()
     }
 
-    fn cards(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let mut cards = Vec::new();
-        if let Some(setup) = self.setup(cx) {
-            cards.push(self.card(setup, cx));
+    /// Where what the question is about is in the window.
+    fn about(&self, origin: Spot, scale: f32, cx: &App) -> Option<(f32, f32, f32)> {
+        let shown = &self.home.read(cx).shown;
+        shown.view.asked.as_ref()?;
+        let marked = shown.marks.iter().rev().find_map(|mark| match &mark.shape {
+            Drawn::Circle(area)
+            | Drawn::Box(area)
+            | Drawn::Highlight(area)
+            | Drawn::Arrow(area) => Some(*area),
+            _ => None,
+        });
+        let x = |x: f32| (x - origin.0) / scale;
+        let y = |y: f32| (y - origin.1) / scale;
+        match (marked, shown.pointer) {
+            (Some(area), _) => Some((
+                x(area.x as f32),
+                x((area.x + area.width) as f32),
+                y(area.y as f32),
+            )),
+            (_, Some(pointer)) => {
+                let (middle, top) = (x(pointer.at.x as f32), y(pointer.at.y as f32));
+                Some((middle - ABOUT.0, middle + ABOUT.0, top - ABOUT.1))
+            }
+            _ => None,
         }
-        if let Some(approval) = self.approval(cx) {
-            cards.push(self.card(approval, cx));
-        }
-        if let Some(told) = self.told.clone() {
-            cards.push(self.told("told", told, |pill, _| pill.told = None, cx));
-        }
-        if let Some(answer) = self.answer(cx) {
-            let text = div()
-                .id("answer")
-                .max_h(px(TALLEST))
-                .overflow_y_scroll()
-                .track_scroll(&self.answered)
-                .child(written::shown(&answer, cx));
-            let text = ScrollArea::element("answer-area", text).tracking(&self.answered);
-            cards.push(self.told(
-                "answered",
-                text,
-                move |pill, _| pill.put_away = Some(answer.clone()),
-                cx,
-            ));
-        }
-        cards.extend(self.notes(cx));
-        cards
     }
 }
 
-/// `text`, cut to take no more than `most`: at its beginning when its end
-/// is what matters.
-fn fitted(text: &str, most: f32, end_matters: bool, width: impl Fn(&str) -> f32) -> String {
-    if width(text) <= most {
-        return text.to_string();
-    }
-    let letters: Vec<char> = text.chars().collect();
-    let cut = |kept: usize| -> String {
-        if end_matters {
-            let end: String = letters[letters.len() - kept..].iter().collect();
-            format!("…{}", end.trim_start())
-        } else {
-            let start: String = letters[..kept].iter().collect();
-            format!("{}…", start.trim_end())
-        }
-    };
-    // The most letters that fit.
-    let (mut fits, mut too_many) = (0, letters.len());
-    while too_many - fits > 1 {
-        let middle = usize::midpoint(fits, too_many);
-        if width(&cut(middle)) <= most {
-            fits = middle;
-        } else {
-            too_many = middle;
-        }
-    }
-    cut(fits)
-}
-
-/// Where the window goes for the pill to be at `place` of `screen`.
+/// Where the window goes for the bar to be at `place` of `screen`.
 fn placed(place: Place, screen: &Screen) -> Area {
     let long = |points: f32| (points * screen.scale).round() as i32;
     let free = screen.free;
-    let (width, height) = (long(WIDTH), long(TALL));
+    let (width, height) = (long(WIDTH).min(free.width), long(TALL));
     // What it shows is this far inside its window.
     let out = long(EDGE - AROUND);
     Area {
@@ -927,29 +1052,338 @@ fn placed(place: Place, screen: &Screen) -> Area {
     }
 }
 
+fn measured(
+    element: &mut AnyElement,
+    wide: Option<f32>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Size<Pixels> {
+    let wide = wide.map_or(AvailableSpace::MaxContent, |wide| {
+        AvailableSpace::Definite(px(wide))
+    });
+    element.layout_as_root(size(wide, AvailableSpace::MaxContent), window, cx)
+}
+
 impl Render for Pill {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one frame, from what it holds to what is painted"
+    )]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let (colors, family) = (theme.colors(), theme.font_family());
-        let place = self.home.read(cx).settings.place;
-        self.shapes.borrow_mut().clear();
-        let first = if self.writing {
-            self.composer(window, cx)
-        } else {
-            self.pill(window, cx)
+        let now = {
+            let mut ball = self.home.read(cx).ball.borrow_mut();
+            ball.begins(crate::ball::Window::Bar, self.now())
         };
-        let cards = self.cards(cx);
+        self.sees(now, cx);
+        let show = self.show.clone();
+        let theme = cx.theme();
+        let (colors, family, still) = (theme.colors(), theme.font_family(), theme.reduced_motion());
+        let shadows = theme.shadows();
+        // Of the places of the desktop, which aren't everywhere counted in the
+        // pixels a window is drawn in.
+        let scale = self
+            .screens
+            .get(self.screen)
+            .map_or(1., |screen| screen.scale);
+        let native = Native::of(window);
+        let area = native.and_then(Native::area);
+        let origin = area.map_or((0., 0.), |area| (area.x as f32, area.y as f32));
+        let about = self.about(origin, scale, cx);
+        let writes = self.home.read(cx).settings.writes;
+        let ball = self.home.read(cx).ball.clone();
+        let is_home = ball.borrow().is_home(now);
+        let opacity = {
+            let mut face = self.face.borrow_mut();
+            let face = &mut *face;
+            face.bar.keeps_still(still);
+            face.words.keeps_still(still);
+            face.since.keeps_still(still);
+            // Out, it says it where it is.
+            let text = if is_home && show.card.is_none() {
+                show.says.text.as_str()
+            } else {
+                ""
+            };
+            face.words.says(text, show.says.unsure, now, window, cx);
+            face.words
+                .shimmers(show.says.shimmers && !text.is_empty(), now);
+            face.since.says(
+                show.since.as_deref().unwrap_or_default(),
+                0,
+                now,
+                window,
+                cx,
+            );
+            face.row.holds(&show.ends, still, now);
+            face.pieces.holds(show.card.as_ref(), now);
+            face.bar.line(now)
+        };
+        let slots: Vec<(End, bool, f32, Option<f32>)> = {
+            let mut face = self.face.borrow_mut();
+            let slots = face.row.slots.iter_mut();
+            slots
+                .map(|slot| {
+                    let (shown, grown) = slot.now(now);
+                    let grown = (!slot.is_settled()).then_some(grown);
+                    (slot.end, !slot.gone, shown, grown)
+                })
+                .collect()
+        };
+        let mut ends: Vec<AnyElement> = slots
+            .into_iter()
+            .map(|(end, live, shown, grown)| {
+                let button = self.end(end, live, grown, cx);
+                div()
+                    // Apart from the bar, which is held anywhere else.
+                    .occlude()
+                    .flex()
+                    .opacity((shown * opacity).clamp(0., 1.))
+                    .child(button)
+                    .into_any_element()
+            })
+            .collect();
+        let mut cards = self.cards(still, now, window, cx);
+        let mut notes = self.notes(still, now, cx);
+        let holds = cx.listener(|pill, _, window, cx| {
+            if let (Some(from), Some(area)) =
+                (native::pointer(), Native::of(window).and_then(Native::area))
+            {
+                pill.hold = Some(Hold {
+                    from,
+                    window: area,
+                    moved: false,
+                });
+                pill.home.read(cx).ball.borrow_mut().orb.is_pushed();
+            }
+        });
+        let clicks = cx.listener(|pill: &mut Self, _: &gpui::ClickEvent, _, cx| {
+            if pill.show.card.is_none() {
+                pill.write(true, cx);
+            }
+        });
+        let ink = Ink {
+            color: colors.ink.into(),
+            unsure: colors.ink_3.into(),
+        };
+        let quiet = Ink {
+            color: colors.ink_3.into(),
+            unsure: colors.ink_3.into(),
+        };
+        let side = self.side.value(now);
+        let mark = if writes {
+            IconName::TextAa
+        } else {
+            IconName::SpeakerHigh
+        };
+        let mark_color = Hsla::from(colors.ink_2);
+        let field = show.card == Some(show::Card::Writes);
+        let glides = self.side.moves() || self.glides.is_some();
+        let lively = self.lively;
+        let (face, painted) = (self.face.clone(), self.face.clone());
+        let painted_ball = ball.clone();
+
+        let all = canvas(
+            move |bounds, window, cx| {
+                let mut face = face.borrow_mut();
+                let face = &mut *face;
+                let mut ball = ball.borrow_mut();
+                let room = Room {
+                    wide: f32::from(bounds.size.width),
+                    top: AROUND,
+                    around: AROUND,
+                    side,
+                };
+                let wide: Vec<f32> = ends
+                    .iter_mut()
+                    .map(|end| f32::from(measured(end, None, window, cx).width))
+                    .collect();
+                let high: Vec<f32> = cards
+                    .iter_mut()
+                    .map(|card| f32::from(measured(card, Some(bar::CARD), window, cx).height))
+                    .collect();
+                let card = face
+                    .pieces
+                    .0
+                    .iter()
+                    .zip(&high)
+                    .find(|(piece, _)| !piece.gone)
+                    .map(|(_, high)| *high);
+                let holds_now = Holds {
+                    ball: ball.is_home(now),
+                    words: face.words.width(),
+                    leads: show.leads,
+                    since: face.since.width(),
+                    mark: show.mark,
+                    ends: face.row.measured(&wide, still, now),
+                    apart: matches!(show.ends.first(), Some(End::Retry | End::Switch)),
+                    card: card.filter(|_| !field),
+                    field: card.filter(|_| field),
+                    about,
+                };
+                face.bar.holds(&holds_now, &room, now);
+                let shape = face.bar.shape(&room, now);
+                let mut goes = face.bar.clone();
+                ball.bar_goes(move |now| {
+                    let (x, y, across) = goes.shape(&room, now).ball;
+                    ((origin.0 + x * scale, origin.1 + y * scale), across * scale)
+                });
+                ball.bar_reaches(area.map(|area| {
+                    let (right, bottom) = (area.x + area.width, area.y + area.height);
+                    [area.x, area.y, right, bottom].map(|at| at as f32)
+                }));
+                ball.bar_covers([
+                    origin.0 + shape.left * scale,
+                    origin.1 + shape.top * scale,
+                    origin.0 + (shape.left + shape.wide) * scale,
+                    origin.1 + (shape.top + shape.high) * scale,
+                ]);
+
+                let at = |x: f32, y: f32| bounds.origin + point(px(x), px(y));
+                let radius = px(shape.radius);
+                let mut surface = div()
+                    .id("bar")
+                    .size_full()
+                    .rounded(radius)
+                    .bg(colors.surface)
+                    .opacity(shape.opacity)
+                    .map(|bar| {
+                        if native.is_some() {
+                            bar.on_mouse_down(MouseButton::Left, holds)
+                        } else {
+                            bar.on_click(clicks)
+                        }
+                    })
+                    .elevated(radius, elevation(shadows.overlay))
+                    .into_any_element();
+                let long = size(px(shape.wide), px(shape.high));
+                let within = Bounds::new(at(shape.left, shape.top), long);
+                surface.prepaint_as_root(
+                    within.origin,
+                    long.map(AvailableSpace::Definite),
+                    window,
+                    cx,
+                );
+                window.with_content_mask(Some(ContentMask { bounds: within }), |window| {
+                    for (slot, end) in face.row.slots.iter_mut().zip(&mut ends) {
+                        let x = shape.left + shape.wide - 4. - slot.reach(now);
+                        end.prepaint_at(at(x, shape.top + 4.), window, cx);
+                    }
+                    for card in &mut cards {
+                        card.prepaint_at(within.origin, window, cx);
+                    }
+                });
+                face.shapes.clear();
+                face.shapes.push(within);
+                let mut top = shape.top + shape.high + UNDER;
+                for (note, element) in face.notes.iter_mut().zip(&mut notes) {
+                    let long = measured(element, Some(bar::CARD), window, cx);
+                    let x = room.around + (room.wide - 2. * room.around - bar::CARD) * room.side;
+                    let place = at(x, top + note.under.value(now));
+                    element.prepaint_at(place, window, cx);
+                    if !note.gone {
+                        face.shapes.push(Bounds::new(place, long));
+                        top += f32::from(long.height) + UNDER;
+                    }
+                }
+                (surface, ends, cards, notes, shape, within)
+            },
+            move |bounds,
+                  (mut surface, mut ends, mut cards, mut notes, shape, within),
+                  window,
+                  cx| {
+                let mut face = painted.borrow_mut();
+                let face = &mut *face;
+                let mut ball = painted_ball.borrow_mut();
+                for note in &mut notes {
+                    note.paint(window, cx);
+                }
+                surface.paint(window, cx);
+                window.with_content_mask(Some(ContentMask { bounds: within }), |window| {
+                    let there = shape.line * shape.opacity;
+                    let at = |x: f32| within.origin + point(px(x), px((bar::HIGH - 20.) / 2.));
+                    // Never under what is at its end.
+                    let end = face
+                        .row
+                        .slots
+                        .iter_mut()
+                        .map(|slot| slot.reach(now) * slot.now(now).0.min(1.))
+                        .fold(0., f32::max);
+                    let since = face.since.width();
+                    let taken = 4. + end + if end > 0. { 2. } else { 0. };
+                    let after = shape.wide - taken - if since > 0. { since + 12. } else { 0. };
+                    let room = after - shape.words;
+                    let reach = face.words.reach(now) - shape.gone;
+                    let seen = InSight {
+                        gone: shape.gone,
+                        room: (reach > room + 0.5).then_some(room),
+                    };
+                    face.words
+                        .paint(at(shape.words), ink, seen, there, now, window);
+                    let reach = face.since.reach(now).max(since);
+                    face.since.paint(
+                        at(shape.wide - taken - reach - if end > 0. { 6. } else { 8. }),
+                        quiet,
+                        InSight::default(),
+                        there,
+                        now,
+                        window,
+                    );
+                    let ((x, y), grown, marked) = shape.mark;
+                    if marked * there > 0.01 {
+                        let middle = bounds.origin + point(px(x), px(y));
+                        let place = Bounds::centered_at(middle, size(px(bar::MARK), px(bar::MARK)));
+                        let _ = window.paint_svg(
+                            place,
+                            mark.path().into(),
+                            None,
+                            scaled(grown, place, window.scale_factor()),
+                            mark_color.opacity(marked * there),
+                            cx,
+                        );
+                    }
+                    for end in &mut ends {
+                        end.paint(window, cx);
+                    }
+                    for card in &mut cards {
+                        card.paint(window, cx);
+                    }
+                });
+                if let Some(is) = ball.in_bar(now) {
+                    ball.orb.lives(now);
+                    let middle = bounds.origin
+                        + point(
+                            px((is.middle.0 - origin.0) / scale),
+                            px((is.middle.1 - origin.1) / scale),
+                        );
+                    let cast = Cast {
+                        middle,
+                        across: is.across / scale,
+                        pull: is.pull,
+                        opacity: shape.opacity,
+                    };
+                    let share = ball.bar_share(now);
+                    ball.orb.paint_share(cast, share, window, cx);
+                }
+                let moves = glides
+                    || lively && ball.is_in_bar()
+                    || ball.moves()
+                    || face.bar.moves()
+                    || face.row.moves()
+                    || face.words.moves()
+                    || face.since.moves()
+                    || face.pieces.moves(still, now)
+                    || face
+                        .notes
+                        .iter()
+                        .any(|note| note.gone || note.shown.moves() || note.under.moves());
+                if moves {
+                    window.request_animation_frame();
+                }
+            },
+        )
+        .size_full();
         div()
             .size_full()
-            .flex()
-            .flex_col()
-            .map(|all| match place {
-                Place::Left => all.items_start(),
-                Place::Middle => all.items_center(),
-                Place::Right => all.items_end(),
-            })
-            .gap(px(tokens::SPACE_2))
-            .p(px(AROUND))
             .font_family(family)
             .text_color(colors.ink)
             .on_key_down(cx.listener(|pill, event: &KeyDownEvent, _, cx| {
@@ -961,9 +1395,17 @@ impl Render for Pill {
                     }
                 }
             }))
-            .child(first)
-            .children(cards)
+            .child(all)
     }
+}
+
+/// As large as `share` of `place`, around its middle.
+fn scaled(share: f32, place: Bounds<Pixels>, scale: f32) -> gpui::TransformationMatrix {
+    let middle = place.center().scale(scale);
+    gpui::TransformationMatrix::unit()
+        .translate(middle)
+        .scale(size(share, share))
+        .translate(middle.map(|at| -at))
 }
 
 #[cfg(test)]
@@ -971,19 +1413,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn words_are_cut_where_they_matter_least() {
-        let width = |text: &str| text.chars().count() as f32;
-        assert_eq!(fitted("Open the settings", 20., true, width), "Open the settings");
-        assert_eq!(fitted("Open the settings", 9., true, width), "…settings");
-        assert_eq!(fitted("Open the settings", 9., false, width), "Open the…");
-        assert_eq!(fitted("éééé", 3., true, width), "…éé");
-    }
-
-    #[test]
-    fn the_pill_stays_on_its_screen() {
+    fn the_bar_stays_on_its_screen() {
         let screen = Screen {
-            whole: Area { x: 3440, y: -206, width: 1920, height: 1080 },
-            free: Area { x: 3440, y: -206, width: 1920, height: 1040 },
+            whole: Area {
+                x: 3440,
+                y: -206,
+                width: 1920,
+                height: 1080,
+            },
+            free: Area {
+                x: 3440,
+                y: -206,
+                width: 1920,
+                height: 1040,
+            },
             scale: 1.,
         };
         let left = placed(Place::Left, &screen);
@@ -993,7 +1436,42 @@ mod tests {
         assert_eq!((right.x + right.width) as f32 - AROUND, 5360. - EDGE);
         let middle = placed(Place::Middle, &screen);
         assert_eq!(middle.x + middle.width / 2, 3440 + 960);
-        let sharper = placed(Place::Middle, &Screen { scale: 1.25, ..screen });
-        assert_eq!(sharper.width, 500);
+        let sharper = placed(
+            Place::Middle,
+            &Screen {
+                scale: 1.25,
+                ..screen
+            },
+        );
+        assert_eq!(sharper.width, 1300);
+        // Never wider than a small screen.
+        let small = Screen {
+            free: Area {
+                width: 900,
+                ..screen.free
+            },
+            ..screen
+        };
+        assert_eq!(placed(Place::Middle, &small).width, 900);
+    }
+
+    #[test]
+    fn the_agent_s_pointer_is_followed_on_its_way() {
+        let now = Instant::now();
+        let told = conversation::engine::Pointer {
+            at: Pixel { x: 500, y: 100 },
+            over: Duration::from_millis(400),
+            onto: None,
+            moves: 1,
+            presses: 0,
+        };
+        let mut goes = Goes::default();
+        // It comes out of the ball, wherever the user's own pointer is.
+        let ball = (100., 100.);
+        assert_eq!(goes.follow(Some(told), ball, now), Some((100., 100.)));
+        let half = goes.follow(Some(told), ball, now + Duration::from_millis(200)).expect("a place");
+        assert!(half.0 > 150. && half.0 < 450.);
+        assert_eq!(goes.follow(Some(told), ball, now + Duration::from_millis(500)), Some((500., 100.)));
+        assert_eq!(goes.follow(None, ball, now), None);
     }
 }

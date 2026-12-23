@@ -3,6 +3,7 @@
 //! Every place is in the pixels of the whole desktop, as the system counts
 //! them: a screen on the left of the first one has negative ones.
 
+use crate::reading::Word;
 use std::fmt;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -256,6 +257,11 @@ pub trait Machine: Send + Sync {
     fn pointer(&self) -> Point;
     /// Where the application's own windows are, which `pixels` leaves out.
     fn ours(&self) -> Vec<Area> {
+        Vec::new()
+    }
+    /// The words written in `pixels`, line by line. They are the picture of
+    /// `area`, on a screen of this scale.
+    fn read(&self, _pixels: &Pixels, _area: Area, _scale: f32) -> Vec<Vec<Word>> {
         Vec::new()
     }
     /// The windows that can be seen or brought back, the front one first,

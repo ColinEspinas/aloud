@@ -86,6 +86,8 @@ pub enum Step {
     },
     Path(Vec<(f64, f64)>, Color),
     Clear,
+    /// Does what was left when the user spoke, as it was written.
+    Continue,
     /// What the user asked is done.
     Done,
     /// A line that names a step but can't be read, and why.
@@ -104,7 +106,7 @@ const VERBS: [&str; 23] = [
     "maximize", "restore", "close", "wait", "look", "read", "ask", "circle", "box", "highlight",
     "arrow", "note", "draw",
 ];
-const ALONE: [&str; 2] = ["clear", "done"];
+const ALONE: [&str; 3] = ["clear", "continue", "done"];
 
 fn names_a_step(verb: &str) -> bool {
     VERBS.contains(&verb) || ALONE.contains(&verb)
@@ -419,6 +421,7 @@ fn step(verb: &str, rest: &str) -> Result<Step, &'static str> {
             Step::Path(points, words.label().1)
         }
         "clear" => Step::Clear,
+        "continue" => Step::Continue,
         "done" => Step::Done,
         _ => return Err("there is no such step"),
     };
@@ -580,6 +583,7 @@ impl Step {
             Self::Ask(what) => format!("/ask \"{}\"", short(what)),
             Self::Draw { .. } | Self::Note { .. } | Self::Path(..) => "the drawing".into(),
             Self::Clear => "/clear".into(),
+            Self::Continue => "/continue".into(),
             Self::Done => "/done".into(),
             Self::Wrong(line, _) => short(line),
         }

@@ -9,10 +9,14 @@ mod elements;
 mod frames;
 mod hands;
 mod input;
+mod reading;
 
-use crate::machine::{
-    Area, Button, Chord, Display, Done, Element, Frame, Hands, Handling, Machine, Modifier, Pixels,
-    Point,
+use crate::{
+    machine::{
+        Area, Button, Chord, Display, Done, Element, Frame, Hands, Handling, Machine, Modifier,
+        Pixels, Point,
+    },
+    reading::Word,
 };
 use windows::Win32::UI::{
     HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext},
@@ -58,6 +62,15 @@ impl Machine for Computer {
     fn pointer(&self) -> Point {
         aware();
         pointer()
+    }
+
+    fn ours(&self) -> Vec<Area> {
+        aware();
+        capture::our_areas()
+    }
+
+    fn read(&self, pixels: &Pixels, area: Area, scale: f32) -> Vec<Vec<Word>> {
+        reading::read(pixels, area, scale)
     }
 
     fn frames(&self) -> Vec<Frame> {

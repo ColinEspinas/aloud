@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
     machine::{Display, Frame, Hands, Pixels},
+    reading::Word,
     script::{Part, Splitter},
     view::tests::element,
 };
@@ -12,6 +13,9 @@ struct Pretend {
     done: Mutex<Vec<String>>,
     front: Mutex<Option<Frame>>,
     elements: Mutex<Vec<Element>>,
+    /// What is written in its picture, a line each, and how often it was read.
+    written: Mutex<Vec<Word>>,
+    readings: AtomicU64,
     text: Mutex<String>,
     focused: Mutex<Option<Element>>,
     hands: Mutex<Hands>,
@@ -57,6 +61,10 @@ impl Machine for Pretend {
     }
     fn pointer(&self) -> Point {
         Point::default()
+    }
+    fn read(&self, _: &Pixels, _: Area, _: f32) -> Vec<Vec<Word>> {
+        self.readings.fetch_add(1, Ordering::SeqCst);
+        lock(&self.written).iter().map(|word| vec![word.clone()]).collect()
     }
     fn frames(&self) -> Vec<Frame> {
         lock(&self.front).clone().into_iter().collect()
@@ -477,4 +485,119 @@ fn what_is_drawn_stays_until_something_else_is_asked() {
     tried.until(|what| matches!(what, Happened::Marks(marks) if marks.len() == 1));
     tried.doer.begin(Request::default());
     tried.until(|what| matches!(what, Happened::Marks(marks) if marks.is_empty()));
+}
+
+#[test]
+fn what_the_user_says_sets_the_steps_left_aside() {
+    let tried = Tried::new("mail", buttons());
+    tried.write("/click #1\n/wait 400\n/type \"Hello\"\n/click #4\n/done");
+    tried.until(|what| *what == Happened::Doing(Doing::Waiting));
+    tried.doer.hold(true);
+    tried.doer.set_aside();
+    let (told, _) = tried.outcome().next.expect("it is told");
+    // The one under way is done, and the rest is named.
+    assert_eq!(tried.done(), ["press 50,10 x1"]);
+    assert!(told.contains("Done: /click #1, /wait."), "{told}");
+    assert!(told.contains("waiting for you: /type \"Hello\", /click #4, /done."), "{told}");
+    // It changes nothing: they are done as they were written.
+    tried.doer.takes_up();
+    tried.doer.join(Request::default());
+    tried.write("Sure.\n/continue");
+    assert_eq!(tried.outcome().next, None);
+    assert_eq!(tried.done(), ["press 50,10 x1", "write Hello", "press 650,10 x1"]);
+    // They are done once.
+    tried.write("/continue\n/done");
+    assert_eq!(tried.outcome().next, None);
+    assert_eq!(tried.done().len(), 3);
+}
+
+#[test]
+fn steps_set_aside_are_let_go_for_others() {
+    let tried = Tried::new("mail", buttons());
+    // Before any was done, and while it asks.
+    tried.write("/click #2\n/key a");
+    tried.asked();
+    tried.doer.set_aside();
+    let (told, _) = tried.outcome().next.expect("it is told");
+    assert!(told.contains("None was done yet.") && told.contains("/click #2, /key"), "{told}");
+    tried.doer.takes_up();
+    tried.doer.join(Request::default());
+    tried.write("/key b\n/done");
+    assert_eq!(tried.outcome().next, None);
+    assert_eq!(tried.done(), ["key Writes('b')"]);
+    tried.write("/continue\n/done");
+    assert_eq!(tried.outcome().next, None);
+    // All were done: there is nothing to go on with.
+    tried.write("/key c\n/wait 300");
+    tried.until(|what| *what == Happened::Doing(Doing::Waiting));
+    tried.doer.set_aside();
+    let (told, _) = tried.outcome().next.expect("it is told");
+    assert!(told.contains("That was all of them."), "{told}");
+    assert_eq!(tried.done(), ["key Writes('b')", "key Writes('c')"]);
+}
+
+#[test]
+fn keys_set_aside_midway_go_on_from_there() {
+    let tried = Tried::new("mail", buttons());
+    tried.write("/key a*40\n/done");
+    while tried.done().len() < 2 {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    tried.doer.set_aside();
+    let (told, _) = tried.outcome().next.expect("it is told");
+    let before = tried.done().len();
+    assert!(before < 40 && told.contains("Done: the first part of /key."), "{told}");
+    tried.doer.takes_up();
+    tried.write("/continue");
+    assert_eq!(tried.outcome().next, None);
+    assert_eq!(tried.done().len(), 40);
+}
+
+#[test]
+fn what_a_window_doesn_t_say_is_read_in_its_picture() {
+    let tried = Tried::new("browser", Vec::new());
+    let word = |text: &str, x, y| Word {
+        text: text.into(),
+        area: Area { x, y, width: 60, height: 14 },
+    };
+    *lock(&tried.machine.written) = vec![word("Work tabs", 20, 100), word("Send", 20, 140)];
+    tried.write("/key f5");
+    let (told, view) = tried.outcome().next.expect("it is told");
+    let number = |name: &str| {
+        let found = view.elements.iter().find(|one| one.element.name == name);
+        found.expect("it was read").number
+    };
+    assert!(told.contains("words \"Work tabs\" @50,107"), "{told}");
+    assert!(told.contains("read in the picture"), "{told}");
+    // It is pressed as any other, and asked about as any other.
+    tried.write(&format!("/click #{}\n/click #{}", number("Work tabs"), number("Send")));
+    assert_eq!(tried.asked(), Question::Press("Send".into(), "browser".into()));
+    assert_eq!(tried.done(), ["key Function(5)", "press 50,107 x1"]);
+    tried.doer.answer(false);
+    tried.outcome();
+    // The same picture isn't read again.
+    tried.machine.still.store(true, Ordering::SeqCst);
+    tried.write("/look");
+    tried.outcome();
+    let readings = tried.machine.readings.load(Ordering::SeqCst);
+    tried.write("/look");
+    tried.outcome();
+    assert_eq!(tried.machine.readings.load(Ordering::SeqCst), readings);
+    // One that names what it has is taken at its word.
+    let many = (0..40).map(|at| element("button", &format!("Button {at}"), (at % 8) * 100, at * 14));
+    *lock(&tried.machine.elements) = many.collect();
+    tried.write("/key f6");
+    let (told, _) = tried.outcome().next.expect("it is told");
+    assert!(!told.contains("Work tabs"), "{told}");
+}
+
+#[test]
+fn a_far_place_takes_a_little_longer_than_a_near_one() {
+    let from = Point { x: 0, y: 0 };
+    for pace in [Pace::Calm, Pace::Usual, Pace::Fast] {
+        let glide = |x| pace.glide(from, Point { x, y: 0 });
+        assert!(glide(40) < glide(400) && glide(400) < glide(1600));
+        assert_eq!(glide(1600), glide(6000));
+    }
+    assert!(Pace::Usual.glide(from, Point { x: 9000, y: 0 }) <= Duration::from_millis(250));
 }

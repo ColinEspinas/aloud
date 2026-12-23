@@ -116,8 +116,9 @@ fn seen(screen: CGDirectDisplayID) -> Result<(Seen, bool), String> {
         .unwrap_or_else(|_| Err("macOS didn't answer".into()))
 }
 
-fn take(seen: &Seen, part: Area, screen: Area) -> Result<Pixels, String> {
-    let (width, height) = (part.width as usize, part.height as usize);
+/// Takes `part` of `screen`, with so many pixels for each point.
+fn take(seen: &Seen, part: Area, screen: Area, sharp: usize) -> Result<Pixels, String> {
+    let (width, height) = (part.width as usize * sharp, part.height as usize * sharp);
     let (answer, answered) = channel();
     let taken = RcBlock::new(move |image: *mut CGImage, error: *mut NSError| {
         // SAFETY: the picture lives for the time of the call, or is none.
@@ -183,7 +184,19 @@ fn read(image: &CGImage, width: usize, height: usize) -> Result<Pixels, String> 
     })
 }
 
+/// The pixels of `wanted`, one for each point.
 pub fn pixels(wanted: Area) -> Done<Pixels> {
+    let (taken, part) = sharp(wanted, 1)?;
+    Ok(if part == wanted {
+        taken
+    } else {
+        within(&taken, part, wanted)
+    })
+}
+
+/// The pixels of the part of `wanted` that is on a screen, so many for each
+/// point, and that part.
+pub fn sharp(wanted: Area, sharp: usize) -> Done<(Pixels, Area)> {
     if !access::has(Need::Screen) {
         return Err(Trouble(
             "macOS doesn't let the application see the screen. The user has to allow it in System Settings, under Privacy & Security, Screen & System Audio Recording, then start the application again.".into(),
@@ -201,7 +214,7 @@ pub fn pixels(wanted: Area) -> Done<Pixels> {
     let start = Instant::now();
     let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
     let known = kept.iter().position(|seen| seen.screen == id);
-    let taken = known.map(|at| take(&kept[at], part, screen));
+    let taken = known.map(|at| take(&kept[at], part, screen, sharp));
     let taken = match (known, taken) {
         (_, Some(Ok(taken))) => Ok(taken),
         (known, _) => {
@@ -210,7 +223,7 @@ pub fn pixels(wanted: Area) -> Done<Pixels> {
                 kept.remove(at);
             }
             seen(id).and_then(|(seen, whole)| {
-                let taken = take(&seen, part, screen);
+                let taken = take(&seen, part, screen, sharp);
                 if whole && taken.is_ok() {
                     kept.push(seen);
                 }
@@ -224,11 +237,7 @@ pub fn pixels(wanted: Area) -> Done<Pixels> {
         Trouble(format!("The screen can't be seen now: {why}."))
     })?;
     log::debug!("screen: a picture took {:?}", start.elapsed());
-    Ok(if part == wanted {
-        taken
-    } else {
-        within(&taken, part, wanted)
-    })
+    Ok((taken, part))
 }
 
 /// `taken`, of `part`, in the middle of nothing: as large as `wanted`.

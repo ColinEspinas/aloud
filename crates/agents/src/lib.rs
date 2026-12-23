@@ -331,6 +331,9 @@ pub enum Event {
     /// does by itself once it is long, or is done with it. It answers
     /// nothing meanwhile, and stopped, it has it all to do again.
     Compacting(bool),
+    /// What the user said during a turn, that the agent didn't take: the turn
+    /// was over. It is to be given as another message.
+    TooLate(String),
     /// The session is there, its options set: the agent is signed in.
     Ready,
 }
@@ -404,6 +407,15 @@ impl Session {
     pub fn send(&mut self, message: Message) -> io::Result<()> {
         let lines = self.protocol.prompt(message);
         self.write(&lines)
+    }
+
+    /// Gives the agent what the user `said` during its turn, as it is `told`:
+    /// it goes on, and reads it between two of its tools. Whether it can be.
+    pub fn steer(&mut self, told: String, said: String) -> io::Result<bool> {
+        match self.protocol.steer(told, said) {
+            Some(lines) => self.write(&lines).map(|()| true),
+            None => Ok(false),
+        }
     }
 
     /// Asks the agent to stop the turn under way. Whether there is one,

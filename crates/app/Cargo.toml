@@ -10,11 +10,12 @@ publish.workspace = true
 # Draws the application in the states given and writes them as pictures, with
 # no microphone, voice or agent: see src/pictures.rs. It needs GPUI to hand
 # out its frames: --features pictures,gpui_platform/test-support
-pictures = ["dep:image"]
+pictures = ["image/png"]
 
 [dependencies]
 agents.workspace = true
 anyhow.workspace = true
+companion.workspace = true
 conversation.workspace = true
 dirs = "6"
 fndn.workspace = true
@@ -22,12 +23,14 @@ futures.workspace = true
 global-hotkey = "0.11"
 gpui.workspace = true
 gpui_platform.workspace = true
-image = { version = "0.25", default-features = false, features = ["png"], optional = true }
+image = { version = "0.25", default-features = false }
 log.workspace = true
 screen.workspace = true
 serde_json.workspace = true
 speech.workspace = true
 sys-locale = "0.3"
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
+ttf-parser = "0.25"
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"

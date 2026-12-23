@@ -1,14 +1,15 @@
 //! segmented control — a choice between a few options, all in view.
 //!
 //! A track on the control height scale, with one thumb that glides to the
-//! chosen segment: 28px segments in a 32px track. The segments are equal in
+//! chosen segment: 28px segments in a 32px track, or small, 24px ones in the
+//! track of a small button. The segments are equal in
 //! width, so the thumb needs no measuring and does not slide in on first
 //! paint: each as wide as it is told, or, filling (fndn's `fill`), a share
 //! of the width the control is given. It glides to a choice made from the keyboard as to one
 //! made with the pointer.
 
 use crate::{
-    ActiveTheme as _, Elevated as _, Shape, elevation, focus,
+    ActiveTheme as _, Elevated as _, Glyph, Icon, Shape, elevation, focus,
     motion::{self, Timing, mix},
     tokens,
 };
@@ -20,17 +21,27 @@ use gpui::{
 use std::{rc::Rc, sync::Arc};
 
 const SEGMENT_HEIGHT: f32 = 28.;
+/// Of the small one, and its icons.
+const SMALL_SEGMENT: f32 = 24.;
+const SMALL_ICON: f32 = 13.;
 /// The track's padding around the segments.
 const PADDING: f32 = 2.;
+
+/// What an option shows.
+enum Face {
+    Label(SharedString),
+    Icon(Glyph),
+}
 
 type ChangeHandler = Rc<dyn Fn(usize, &mut Window, &mut App) + 'static>;
 
 #[derive(IntoElement)]
 pub struct SegmentedControl {
     id: ElementId,
-    options: Vec<SharedString>,
+    options: Vec<Face>,
     selected: usize,
     segment_width: Pixels,
+    small: bool,
     fill: bool,
     shape: Shape,
     on_change: Option<ChangeHandler>,
@@ -44,6 +55,7 @@ impl SegmentedControl {
             options: Vec::new(),
             selected,
             segment_width: px(76.),
+            small: false,
             fill: false,
             shape: Shape::default(),
             on_change: None,
@@ -51,7 +63,20 @@ impl SegmentedControl {
     }
 
     pub fn option(mut self, label: impl Into<SharedString>) -> Self {
-        self.options.push(label.into());
+        self.options.push(Face::Label(label.into()));
+        self
+    }
+
+    /// An option that is an icon alone, in a square segment: give the control
+    /// segments as wide as they are high.
+    pub fn icon(mut self, icon: impl Into<Glyph>) -> Self {
+        self.options.push(Face::Icon(icon.into()));
+        self
+    }
+
+    /// fndn's `sm`: as high as a small button.
+    pub fn small(mut self) -> Self {
+        self.small = true;
         self
     }
 
@@ -88,8 +113,11 @@ impl RenderOnce for SegmentedControl {
         let shadows = cx.theme().shadows();
         let part =
             |name: &'static str| ElementId::NamedChild(Arc::new(self.id.clone()), name.into());
+        let small = self.small;
+        let height = if small { SMALL_SEGMENT } else { SEGMENT_HEIGHT };
         let radius = match self.shape {
             Shape::Pill => tokens::RADIUS_PILL,
+            Shape::Rounded if small => tokens::RADIUS_CHIP,
             Shape::Rounded => tokens::RADIUS_CONTROL,
         };
         // Concentric: the thumb's corners are the track's less the padding.
@@ -129,7 +157,7 @@ impl RenderOnce for SegmentedControl {
             .options
             .into_iter()
             .enumerate()
-            .map(|(index, label)| {
+            .map(|(index, face)| {
                 let key = ElementId::NamedInteger("segment".into(), index as u64);
                 let (hovered, on_hover) = motion::hover(
                     ElementId::NamedChild(Arc::new(part("hover")), index.to_string().into()),
@@ -147,7 +175,7 @@ impl RenderOnce for SegmentedControl {
                     })
                     .items_center()
                     .justify_center()
-                    .h(px(SEGMENT_HEIGHT))
+                    .h(px(height))
                     .whitespace_nowrap()
                     .text_color(if chosen {
                         colors.ink
@@ -170,7 +198,12 @@ impl RenderOnce for SegmentedControl {
                                 option.child(focus::ring(thumb_radius, colors.accent))
                             })
                     })
-                    .child(label)
+                    .map(|option| match face {
+                        Face::Label(label) => option.child(label),
+                        Face::Icon(icon) => option.child(
+                            Icon::new(icon).size(px(if small { SMALL_ICON } else { 14. })),
+                        ),
+                    })
             })
             .collect();
 
@@ -183,7 +216,7 @@ impl RenderOnce for SegmentedControl {
             .p(px(PADDING))
             .rounded(px(radius))
             .bg(colors.field)
-            .text_size(px(tokens::TEXT_SM))
+            .text_size(px(if small { tokens::TEXT_XS } else { tokens::TEXT_SM }))
             .font_weight(FontWeight::MEDIUM)
             .child(
                 div()
@@ -198,7 +231,7 @@ impl RenderOnce for SegmentedControl {
                                 true => thumb.left(relative(place / count)).w(relative(1. / count)),
                                 false => thumb.left(px(segment_width * place)).w(px(segment_width)),
                             })
-                            .h(px(SEGMENT_HEIGHT))
+                            .h(px(height))
                             .rounded(px(thumb_radius))
                             .bg(colors.surface)
                             .elevated(px(thumb_radius), elevation(shadows.btn)),

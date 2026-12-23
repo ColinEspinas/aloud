@@ -38,6 +38,20 @@ fn lines(text: &str) -> Vec<String> {
     lines
 }
 
+/// Which piece of `said` is heard, as in [`at`].
+pub fn piece(said: &[String], given: f32, left: f32, whole: bool) -> usize {
+    let long = |piece: &String| piece.chars().count() as f32;
+    let all: f32 = said.iter().map(long).sum();
+    let lasts = if whole { given } else { given.max(all / PACE) };
+    let mut heard = all * ((given - left) / lasts.max(0.1)).clamp(0., 1.);
+    said.iter()
+        .position(|piece| {
+            heard -= long(piece);
+            heard < 0.
+        })
+        .unwrap_or(said.len())
+}
+
 /// The line of `said` that is heard when `left` seconds are still to be of
 /// the `given` ones. `whole` once there is no other sound to come.
 pub fn at(said: &[String], given: f32, left: f32, whole: bool) -> Option<String> {
@@ -78,5 +92,8 @@ mod tests {
         // Only the first has its sound yet.
         assert_eq!(at(&said, 1.5, 0.3, false).as_deref(), Some("The first one is here."));
         assert_eq!(at(&[], 1., 0., true), None);
+        assert_eq!(piece(&said, 3., 3., true), 0);
+        assert_eq!(piece(&said, 3., 1., true), 1);
+        assert_eq!(piece(&said, 3., 0., true), 2);
     }
 }

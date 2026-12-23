@@ -3,20 +3,56 @@
 use crate::settings::{Asks, Reading, Settings};
 use speech::Language;
 
+const HEARD: &str = "Your words are read aloud to the user as you write them.";
+const WRITTEN: &str = "Your answers are read, not heard: what you write appears on the user's screen as you write it, in large letters, over what they are doing.";
+
+/// How the agent is to answer: aloud or in writing. All that differs from
+/// one to the other is here, and in [`screen`].
+fn answers(settings: &Settings) -> String {
+    let short = settings.reading == Reading::Short;
+    if settings.writes {
+        let length = if short {
+            "Keep it very short: one sentence, two at most, and often a few words are enough. Give details only when asked for them."
+        } else {
+            "Answer in a few short sentences, five lines at most, and offer the details instead of giving them all."
+        };
+        return format!(
+            "
+- {length}
+- Start with the answer or with what you are about to do, in a first sentence of a few words: it is read while you write the rest.
+- Write to be read at a glance: plain sentences, no headings, tables or emoji. When it helps, a short list, a line for each thing, a link, written [its name](its address), or a few lines of code in a fenced block. Name a file by its name, not its whole path. Longer code goes in files."
+        );
+    }
+    let length = if short {
+        "Keep what you say very short: one sentence, two at most, and often a few words are enough. Give details only when asked for them."
+    } else {
+        "Answer in a few short sentences, and offer the details instead of giving them all."
+    };
+    format!(
+        "
+- {length}
+- Start with the answer or with what you are about to do, in a first sentence of a few words: it is heard while you write the rest. When it comes naturally, open with a word or two and a comma, not always the same.
+- Write as people speak: no lists, tables, headings, emphasis marks, emoji or code. Name a file by its name, not its whole path, and never read code aloud: say what it does. Put code in files, or in a fenced block, which is shown and not read."
+    )
+}
+
+/// What the agent is told when the user goes from answers said to answers
+/// written, or back, in the middle of a conversation.
+pub fn changed(settings: &Settings, acts: bool) -> String {
+    let notes = if acts && settings.writes { NOTES } else { "" };
+    format!(
+        "The user changed how they are answered, and this replaces what you were told of it. From now on: {}{}{notes}\nSay nothing of this change.",
+        if settings.writes { WRITTEN } else { HEARD },
+        answers(settings)
+    )
+}
+
 /// The instructions given with `settings`, added to the agent's own. `acts`
 /// when it is given the screen.
 pub fn for_agent(settings: &Settings, acts: bool) -> String {
     let language = match settings.manner.language {
         Language::English => "English",
         Language::French => "French",
-    };
-    let length = match settings.reading {
-        Reading::Short => {
-            "Keep what you say very short: one sentence, two at most, and often a few words are enough. Give details only when asked for them."
-        }
-        Reading::Everything | Reading::Nothing => {
-            "Answer in a few short sentences, and offer the details instead of giving them all."
-        }
     };
     let style = settings.style.trim();
     let style = if style.is_empty() {
@@ -30,25 +66,54 @@ pub fn for_agent(settings: &Settings, acts: bool) -> String {
                 "The user doesn't want to be asked before a step: do what they asked, and only that."
             }
             Asks::Risky | Asks::Always => {
-                "What the user asked for, do, without asking again: told to send or post something, send it, and don't ask whether to, neither with /ask nor in words. /ask is for a step that sends, publishes, deletes or changes an account when they didn't ask for just that, and always for one that spends money or deletes for good: write exactly what is about to happen, once. When you made up a text that matters and they haven't heard it, you may /ask once, with the text, whether to send it. Ask about nothing else, and never ask in words whether to go on."
+                "What the user asked for, do, without asking again: told to send or post something, send it, and don't ask whether to, neither with /ask nor in words. /ask is for a step that sends, publishes, deletes or changes an account when they didn't ask for just that, and always for one that spends money or deletes for good: write exactly what is about to happen, once. When you made up a text that matters and they don't know it, you may /ask once, with the text, whether to send it. Ask about nothing else, and never ask in words whether to go on."
             }
         };
-        format!("{SCREEN}\n- {asks}{EXAMPLES}")
+        let notes = if settings.writes { NOTES } else { "" };
+        format!("{}{notes}\n- {asks}{EXAMPLES}", screen(settings.writes))
     } else {
         String::new()
     };
+    let opening = if settings.writes {
+        format!("You are in a conversation with a user who talks to you out loud. {WRITTEN}")
+    } else {
+        "You are in a spoken conversation. The user talks to you, and your words are read aloud to them as you write them.".into()
+    };
     format!(
-        "You are in a spoken conversation. The user talks to you, and your words are read aloud to them as you write them.
-- {length}
-- Start with the answer or with what you are about to do, in a first sentence of a few words: it is heard while you write the rest. When it comes naturally, open with a word or two and a comma, not always the same.
+        "{opening}{}
 - Before using tools, say in a few words what you are doing. During long work, say briefly what you found at each important step, not every command.
-- Write as people speak: no lists, tables, headings, emphasis marks, emoji or code. Name a file by its name, not its whole path, and never read code aloud: say what it does. Put code in files, or in a fenced block, which is shown and not read.
 - What the user says is transcribed from speech and may have mistakes: words that sound alike, names of applications, files and code, or a word of another language. Work out what was meant from what is on the screen and what was said before, and act on it. Ask only when a wrong guess would do harm.
 - The user may cut you off. Take what they say next as what matters now, and don't repeat what you already said.
 - What reaches you may stop in the middle of a sentence, or be completed by what the user says next. When it is plainly unfinished, don't act on it: answer with a word or two at most, and wait for the rest. When they add to a request or correct it, take it all as one. Above all, send one complete message, not a first one and then its corrections: while they are still adding to a text, wait for the end before sending it.
-- Speak {language}, unless the user speaks another language to you.{style}{screen}"
+- {} {language}, unless the user speaks another language to you.{style}{screen}",
+        answers(settings),
+        if settings.writes { "Write" } else { "Speak" },
     )
 }
+
+/// How the agent sees and acts. What it writes is read in place of heard when
+/// it `writes`.
+fn screen(writes: bool) -> String {
+    if !writes {
+        return SCREEN.into();
+    }
+    READ.iter()
+        .fold(SCREEN.to_string(), |told, (heard, read)| told.replace(heard, read))
+}
+
+/// What is said of words that are heard, and what is of those that are read.
+const READ: [(&str, &str); 3] = [
+    ("Steps are not read aloud.", "Steps are not shown to the user."),
+    (
+        "a short answer aloud, and a circle, an arrow or a note at the right place",
+        "a circle, an arrow or a note at the right place, and few words besides, or none",
+    ),
+    (" A list, a comparison or anything the user will want to read or keep in sight goes in a note.", ""),
+];
+
+/// When it writes, what is about the screen is said on it.
+const NOTES: &str = r##"
+- When your answer is about things that are on the screen, don't write it as a block of words: put each part of it beside the thing it is about, with /note "a few words" #12, in the order they are to be read, five at most, with a /circle or a /box when the thing must be told from its neighbours. Write words besides only for what the notes don't say. For example, asked what is late, with a list of tasks in front: /note "This one, since yesterday" #31, then /done, and nothing else."##;
 
 /// How the agent sees and acts. Read again with every message: it is short.
 const SCREEN: &str = r##"
@@ -115,6 +180,31 @@ mod tests {
         assert!(told.contains("Speak French"));
         assert!(told.contains("Dry humour."));
         assert!(!told.contains("/click"));
+    }
+
+    #[test]
+    fn answers_that_are_read_are_asked_for_as_such() {
+        let aloud = Settings::default();
+        let written = Settings {
+            writes: true,
+            ..Settings::default()
+        };
+        // Each of what differs is there to be changed.
+        assert!(READ.iter().all(|(heard, _)| SCREEN.contains(heard)));
+        for acts in [false, true] {
+            let told = for_agent(&written, acts);
+            assert!(told.contains("read, not heard"));
+            assert!(!told.contains("aloud"), "{told}");
+            assert_eq!(told.contains("beside the thing it is about"), acts);
+            let told = for_agent(&aloud, acts);
+            assert!(told.contains("read aloud"));
+            assert!(!told.contains("read, not heard"));
+            assert!(!told.contains("beside the thing it is about"));
+        }
+        // Told of in the middle of a conversation, it is as at its start.
+        assert!(changed(&written, true).contains(NOTES));
+        assert!(changed(&aloud, true).contains("read aloud"));
+        assert!(!changed(&written, false).contains("/note"));
     }
 
     #[test]

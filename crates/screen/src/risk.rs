@@ -4,7 +4,7 @@
 //! The agent is told to ask by itself before such a step. This doesn't
 //! count on it: what is written on the screen may have led it astray.
 
-use crate::machine::Element;
+use crate::{machine::Element, reading};
 
 /// What is asked of the user before a step.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -78,9 +78,13 @@ const WARNS: [&str; 32] = [
     "désinstaller", "envoyer",
 ];
 
-/// The parts of a window that commit to something when they are pressed.
+/// The parts of a window that commit to something when they are pressed. A
+/// word read in the picture may be that of a button.
 fn can_commit(element: &Element) -> bool {
-    matches!(element.role, "button" | "link" | "menu item" | "control" | "item")
+    matches!(
+        element.role,
+        "button" | "link" | "menu item" | "control" | "item" | reading::ROLE
+    )
 }
 
 /// The name of `element` when pressing it sends, pays or deletes. `wrote`

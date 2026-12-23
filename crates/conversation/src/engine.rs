@@ -6,7 +6,7 @@
 
 use crate::{
     acting, approval, french, instructions,
-    settings::{Asks, Pace, Reading, Settings, Voice},
+    settings::{Asks, Pace, Settings, Voice},
     subtitles,
     talk::{Act, Status, Talk, View},
 };
@@ -19,9 +19,10 @@ use futures::StreamExt as _;
 use screen::{
     doer::{self, Doer, Doing},
     leave::Request,
-    machine::{Machine, Point},
+    machine::{Area, Machine, Point},
     marks::Mark,
     picture::Sharpness,
+    quiet::Quiet,
     script::{Part, Splitter},
 };
 use speech::{
@@ -62,6 +63,8 @@ pub enum Command {
     Sound(Vec<f32>),
     /// Takes a mark off the screen, or all of them.
     Unmark(Option<u64>),
+    /// Whether the rest of what is written can be asked for out loud.
+    Offers(bool),
 }
 
 /// How far the agent is from being talked to.
@@ -85,6 +88,8 @@ pub struct Pointer {
     pub at: Point,
     /// How long it takes to go there.
     pub over: Duration,
+    /// What it goes onto, when that is known.
+    pub onto: Option<Area>,
     /// How many times it went somewhere, and pressed.
     pub moves: u64,
     pub presses: u64,
@@ -113,6 +118,11 @@ pub struct Shown {
     pub pointer: Option<Pointer>,
     /// What is drawn over the screen.
     pub marks: Vec<Mark>,
+    /// Where there is room on the screen for what is written.
+    pub room: Option<Quiet>,
+    /// How many times the user said how they want to be answered, and the
+    /// last: in writing, or aloud. The settings follow it.
+    pub switched: (u64, bool),
 }
 
 /// Where the engine keeps what it downloads.
@@ -228,8 +238,10 @@ impl Engine {
                     splitter: Splitter::default(),
                     steps: 0,
                     finishing: false,
+                    finished: None,
                     asked: None,
                     looks: 0,
+                    told_writes: false,
                     watching: false,
                     next: Shown::default(),
                 };
@@ -358,10 +370,14 @@ struct Running {
     steps: usize,
     /// The message is whole, its steps are not all done.
     finishing: bool,
+    /// What came of them, that waits for the user to be done speaking.
+    finished: Option<Box<doer::Outcome>>,
     /// What the user said, until the screen it goes with is seen.
     asked: Option<String>,
     /// The looks that haven't been answered: the last one is waited for.
     looks: usize,
+    /// The agent was last told that its answers are written.
+    told_writes: bool,
     /// The user's hands are watched, for the agent to give way to them.
     watching: bool,
     next: Shown,
@@ -410,16 +426,26 @@ impl Running {
         }
     }
 
+    /// How many seconds of sound are still to be heard.
+    fn left(&self) -> f32 {
+        self.audio
+            .as_ref()
+            .map_or(0., |audio| audio.player.left().as_secs_f32())
+    }
+
+    /// Tells how far the voice is, for what it doesn't say to be written.
+    fn tell_reached(&mut self) {
+        let piece =
+            subtitles::piece(self.talk.said(), self.given.1, self.left(), self.done.is_some());
+        self.talk.reaches(piece);
+    }
+
     /// What the window reads is what is known now.
     fn show(&mut self) {
         self.next.view = self.talk.view();
         self.next.saying = (self.next.view.status == Status::Speaking)
             .then(|| {
-                let left = self
-                    .audio
-                    .as_ref()
-                    .map_or(0., |audio| audio.player.left().as_secs_f32());
-                subtitles::at(self.talk.said(), self.given.1, left, self.done.is_some())
+                subtitles::at(self.talk.said(), self.given.1, self.left(), self.done.is_some())
             })
             .flatten();
         let mut shown = lock(&self.shown);
@@ -485,6 +511,7 @@ impl Running {
     fn stop_acting(&mut self) {
         self.asked = None;
         self.finishing = false;
+        self.finished = None;
         self.steps = 0;
         self.splitter = Splitter::default();
         self.next.doing = None;
@@ -518,7 +545,7 @@ impl Running {
 
     /// The settings the rules follow.
     fn settle(&mut self) {
-        self.talk.reads = self.settings.reading != Reading::Nothing;
+        self.talk.reads = !self.settings.writes;
         self.talk.approves_aloud = self.settings.approves_aloud;
         self.talk.language = self.settings.manner.language;
     }
@@ -544,7 +571,12 @@ impl Running {
     /// What is to be downloaded for the settings as they are.
     fn missing(&self) -> Vec<Model> {
         let french = self.settings.manner.from_france().is_some();
-        self.models.missing(Model::needed(french))
+        let mut missing = self.models.missing(Model::needed(french));
+        if self.settings.writes {
+            // Nothing is said: no voice is needed.
+            missing.retain(|model| !matches!(model, Model::Voice | Model::French));
+        }
+        missing
     }
 
     fn start_hearing(&mut self) {
@@ -583,6 +615,8 @@ impl Running {
             },
             ..usual
         }));
+        // A short phrase says too little of the language it is in.
+        self.hear(Listen::Language(self.settings.manner.language));
         self.hear(Listen::Muted(self.next.muted));
     }
 
@@ -705,6 +739,7 @@ impl Running {
             servers: Vec::new(),
             options,
         };
+        self.told_writes = self.settings.writes;
         match Session::start(&System, kind, &program, &setup) {
             Ok((session, mut hearing)) => {
                 self.session = Some(session);
@@ -739,6 +774,7 @@ impl Running {
                     Heard::Said { .. } => Some(false),
                     _ => None,
                 };
+                self.tell_reached();
                 let acts = self.talk.heard(heard, now);
                 if let (Some(hold), Some(doer)) = (hold, &self.doer) {
                     if hold {
@@ -748,6 +784,10 @@ impl Running {
                         self.act(acts);
                         if let Some(doer) = &self.doer {
                             doer.hold(false);
+                        }
+                        if let Some(outcome) = self.finished.take() {
+                            let acts = self.screen(doer::Happened::Finished(outcome), now);
+                            self.act(acts);
                         }
                         return;
                     }
@@ -907,13 +947,8 @@ impl Running {
                     log::debug!("screen: {}", step.told());
                     // What was written before it is said while it is done.
                     acts.extend(self.talk.goes_on());
-                    if self.talk.keeps() {
-                        // The user said something it hasn't been told, which
-                        // may be not to do it.
-                        self.talk.undone();
-                        continue;
-                    }
                     self.steps += 1;
+                    self.talk.at_steps(true);
                     if let Some(doer) = &self.doer {
                         doer.step(step);
                     }
@@ -951,10 +986,13 @@ impl Running {
                 if self.looks > 0 {
                     return Vec::new();
                 }
+                if let Ok(view) = seen.as_ref() {
+                    self.next.room = view.quiet;
+                }
                 match self.asked.take() {
                     Some(asked) => {
-                        let undone = self.talk.follows().undone;
-                        self.send(acting::message(&asked, *seen, undone))
+                        let midway = self.talk.follows().midway;
+                        self.send(acting::message(&asked, *seen, midway))
                     }
                     None => Vec::new(),
                 }
@@ -964,7 +1002,7 @@ impl Running {
                 self.talk.acts(doing != Doing::Looking);
                 Vec::new()
             }
-            Of::Pointer(at, over) => {
+            Of::Pointer(at, over, onto) => {
                 let (moves, presses) = self
                     .next
                     .pointer
@@ -972,6 +1010,7 @@ impl Running {
                 self.next.pointer = Some(Pointer {
                     at,
                     over,
+                    onto,
                     moves: moves + 1,
                     presses,
                 });
@@ -997,18 +1036,27 @@ impl Running {
             }
             // Of steps that were stopped since.
             Of::Finished(_) if !self.finishing => Vec::new(),
+            // What they are saying may change what comes next.
+            Of::Finished(outcome) if self.talk.hears() => {
+                self.finished = Some(outcome);
+                Vec::new()
+            }
             Of::Finished(outcome) => {
                 self.finishing = false;
+                self.talk.at_steps(false);
+                if let Some(doer) = &self.doer {
+                    doer.takes_up();
+                }
                 self.next.doing = None;
                 self.talk.acts(false);
                 if let Some((told, view)) = outcome.next {
+                    self.next.room = view.quiet;
                     // What the user said meanwhile comes with it.
                     let said = self.talk.joins(now);
                     if let (Some(said), Some(doer)) = (&said, &self.doer) {
-                        doer.begin(self.request(said));
+                        doer.join(self.request(said));
                     }
-                    let undone = said.is_some() && self.talk.follows().undone;
-                    return self.send(acting::outcome(told, view, said.as_deref(), undone));
+                    return self.send(acting::outcome(told, view, said.as_deref()));
                 }
                 if outcome.lost {
                     self.talk.notice(language.pick(
@@ -1023,9 +1071,17 @@ impl Running {
     }
 
     /// Gives the agent a message.
-    fn send(&mut self, message: Message) -> Vec<Act> {
+    fn send(&mut self, mut message: Message) -> Vec<Act> {
         self.splitter = Splitter::default();
         self.steps = 0;
+        if self.told_writes != self.settings.writes && self.session.is_some() {
+            // Its instructions are given once, as its session starts.
+            self.told_writes = self.settings.writes;
+            let changed = instructions::changed(&self.settings, self.acting());
+            // With the screen, the user's words are told from the rest.
+            let says = if self.acting() { "" } else { "The user says: " };
+            message.text = format!("{changed}\n\n{says}{}", message.text);
+        }
         match &mut self.session {
             Some(session) => {
                 if let Err(error) = session.send(message) {
@@ -1124,6 +1180,10 @@ impl Running {
                 self.hear(Listen::Muted(muted));
                 Vec::new()
             }
+            Command::Offers(offers) => {
+                self.talk.offers(offers);
+                Vec::new()
+            }
             Command::Settings(settings) => self.change(*settings),
             Command::Key(key) => {
                 if key != self.key {
@@ -1200,6 +1260,9 @@ impl Running {
 
     fn change(&mut self, settings: Settings) -> Vec<Act> {
         let before = std::mem::replace(&mut self.settings, settings);
+        self.tell_reached();
+        let switched = self.talk.writes(self.settings.writes);
+        self.act(switched);
         self.settle();
         if chosen(&before) != chosen(&self.settings)
             && let Some(audio) = &self.audio
@@ -1221,8 +1284,14 @@ impl Running {
             || before.folder != self.settings.folder
             || before.acts != self.settings.acts;
         let acts = self.acting();
+        // Whether it writes or speaks is told with the next message: nobody
+        // waits for the agent to start again for it.
+        let before_it = Settings {
+            writes: self.settings.writes,
+            ..before.clone()
+        };
         if another
-            || instructions::for_agent(&before, acts)
+            || instructions::for_agent(&before_it, acts)
                 != instructions::for_agent(&self.settings, acts)
         {
             // Told once, at the start of its session.
@@ -1244,6 +1313,33 @@ impl Running {
             }
         }
         Vec::new()
+    }
+
+    /// Tells the agent what the user said while it acts. With steps on the
+    /// screen, those left wait for it, and it is told once the one under way
+    /// is done.
+    fn meanwhile(&mut self, now: Instant) -> Vec<Act> {
+        if self.steps > 0 || self.finishing {
+            if let Some(doer) = &self.doer {
+                doer.set_aside();
+            }
+            return Vec::new();
+        }
+        let Some(said) = self.talk.steers(now) else {
+            return Vec::new();
+        };
+        let steered = self
+            .session
+            .as_mut()
+            .map_or(Ok(false), |session| session.steer(acting::meanwhile(&said), said.clone()));
+        match steered {
+            Ok(true) => Vec::new(),
+            Ok(false) => self.talk.cuts(said, now),
+            Err(error) => {
+                log::warn!("agent: couldn't be told: {error}");
+                self.talk.cuts(said, now)
+            }
+        }
     }
 
     fn act(&mut self, acts: Vec<Act>) {
@@ -1285,12 +1381,14 @@ impl Running {
                     Ok(())
                 }
                 Act::Hold => {
-                    if self.steps > 0
-                        && let Some(doer) = &self.doer
-                    {
-                        doer.stop();
-                        self.talk.undone();
+                    if let Some(doer) = &self.doer {
+                        doer.set_aside();
                     }
+                    Ok(())
+                }
+                Act::Meanwhile => {
+                    let acts = self.meanwhile(Instant::now());
+                    self.act(acts);
                     Ok(())
                 }
                 Act::Answer(question, answer) if acting::is_own(&question) => {
@@ -1304,7 +1402,7 @@ impl Running {
                     .as_mut()
                     .map_or(Ok(()), |session| session.answer(&question, answer)),
                 Act::Warm => {
-                    if self.settings.reading != Reading::Nothing
+                    if self.talk.reads
                         && let Some(voice) = self.voice(self.speaks())
                     {
                         let _ = voice.send(Say::Soon);
@@ -1345,6 +1443,15 @@ impl Running {
                 Act::Resume => {
                     if let Some(audio) = &self.audio {
                         audio.player.resume();
+                    }
+                    Ok(())
+                }
+                Act::Writes(writes) => {
+                    self.settings.writes = writes;
+                    self.next.switched = (self.next.switched.0 + 1, writes);
+                    self.next.missing = self.missing();
+                    if !writes && self.local.is_none() {
+                        self.start_voices();
                     }
                     Ok(())
                 }

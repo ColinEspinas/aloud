@@ -97,9 +97,10 @@ pub struct Jpeg {
 /// Small letters stay readable at this quality.
 const QUALITY: u8 = 82;
 
-pub fn smaller(pixels: Pixels, width: u32, height: u32) -> Done<Pixels> {
+/// `pixels` at this size. `None` when it is theirs already.
+pub fn smaller(pixels: &Pixels, width: u32, height: u32) -> Done<Option<Pixels>> {
     if (pixels.width, pixels.height) == (width, height) {
-        return Ok(pixels);
+        return Ok(None);
     }
     let failed = |error: &dyn std::fmt::Display| Trouble(format!("The picture failed: {error}"));
     let from = ImageRef::new(pixels.width, pixels.height, &pixels.bytes, PixelType::U8x4)
@@ -111,11 +112,11 @@ pub fn smaller(pixels: Pixels, width: u32, height: u32) -> Done<Pixels> {
     Resizer::new()
         .resize(&from, &mut to, &options)
         .map_err(|error| failed(&error))?;
-    Ok(Pixels {
+    Ok(Some(Pixels {
         width,
         height,
         bytes: to.into_vec(),
-    })
+    }))
 }
 
 pub fn jpeg(pixels: &Pixels) -> Done<Jpeg> {
@@ -140,12 +141,19 @@ pub fn jpeg(pixels: &Pixels) -> Done<Jpeg> {
 }
 
 /// The picture of `sight`, from its pixels when they were just taken.
-pub fn take(machine: &dyn Machine, sight: &Sight, taken: Option<Pixels>) -> Done<Jpeg> {
+pub fn take(machine: &dyn Machine, sight: &Sight, taken: Option<&Pixels>) -> Done<Jpeg> {
+    let own;
     let pixels = match taken {
         Some(pixels) => pixels,
-        None => machine.pixels(sight.area)?,
+        None => {
+            own = machine.pixels(sight.area)?;
+            &own
+        }
     };
-    jpeg(&smaller(pixels, sight.width, sight.height)?)
+    match smaller(pixels, sight.width, sight.height)? {
+        Some(small) => jpeg(&small),
+        None => jpeg(pixels),
+    }
 }
 
 #[cfg(test)]
@@ -193,7 +201,7 @@ mod tests {
             height: 32,
             bytes: [10, 20, 200, 0].repeat(64 * 32),
         };
-        let small = smaller(pixels, 32, 16).expect("smaller");
+        let small = smaller(&pixels, 32, 16).expect("smaller").expect("another size");
         assert_eq!(small.bytes.len(), 32 * 16 * 4);
         assert_eq!(small.bytes[..3], [10, 20, 200]);
         let picture = jpeg(&small).expect("a picture");

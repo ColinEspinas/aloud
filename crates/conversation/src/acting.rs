@@ -10,22 +10,31 @@ use speech::Language;
 /// Tells the questions asked before a step from the agent's own.
 const ID: &str = "screen";
 
-/// Before what the user said, when the agent's steps waited for it.
-const UNDONE: &str = "The steps you wrote weren't done, or not all of them: the user had said this, and you hadn't been told yet. Write again those that still hold.\n";
+/// Before what the user said, when it cut the agent in the middle of what it
+/// was doing.
+const MIDWAY: &str = "You were in the middle of a task when the user said this. Go on with what is left of it, unless this changes or stops it.\n";
 
-/// What the user said, with the screen they said it before. `undone` when
-/// the agent's last steps weren't, for it to be told this first.
-pub fn message(said: &str, seen: Done<View>, undone: bool) -> Message {
-    let undone = if undone { UNDONE } else { "" };
+/// After what the user said while the agent uses its tools.
+const MEANWHILE: &str = "They said this while you work, and nothing was stopped. If it calls for an answer, give it now, in a few words. Then go on with what you were doing, unless this changes or stops it.";
+
+/// What the user said while the agent uses its tools, which go on.
+pub fn meanwhile(said: &str) -> String {
+    format!("<user>{said}</user>\n{MEANWHILE}")
+}
+
+/// What the user said, with the screen they said it before. `midway` when
+/// the agent was doing something for them, that this cut.
+pub fn message(said: &str, seen: Done<View>, midway: bool) -> Message {
+    let midway = if midway { MIDWAY } else { "" };
     match seen {
         Ok(view) => Message {
-            text: format!("{}\n{undone}<user>{said}</user>", view.told().trim_end()),
+            text: format!("{}\n{midway}<user>{said}</user>", view.told().trim_end()),
             picture: view.picture.map(|picture| picture.bytes.clone()),
         },
         Err(why) => {
             log::warn!("screen: {why}");
             Message {
-                text: format!("The screen can't be seen: {why}.\n{undone}<user>{said}</user>"),
+                text: format!("The screen can't be seen: {why}.\n{midway}<user>{said}</user>"),
                 picture: None,
             }
         }
@@ -33,12 +42,11 @@ pub fn message(said: &str, seen: Done<View>, undone: bool) -> Message {
 }
 
 /// What came of the agent's steps, with the screen as it is now, and with
-/// what the user `said` meanwhile, `undone` as in [`message`].
-pub fn outcome(told: String, view: View, said: Option<&str>, undone: bool) -> Message {
-    let undone = if undone { UNDONE } else { "" };
+/// what the user `said` meanwhile.
+pub fn outcome(told: String, view: View, said: Option<&str>) -> Message {
     Message {
         text: match said {
-            Some(said) => format!("{}\n{undone}<user>{said}</user>", told.trim_end()),
+            Some(said) => format!("{}\n<user>{said}</user>", told.trim_end()),
             None => told,
         },
         picture: view.picture.map(|picture| picture.bytes.clone()),
@@ -138,13 +146,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn steps_that_waited_for_the_user_s_words_are_told_before_them() {
+    fn what_was_cut_is_told_before_the_user_s_words() {
         let unseen = || Err(screen::machine::Trouble("no screen".into()));
         let told = message("No, to Marc.", unseen(), false).text;
         assert_eq!(told, "The screen can't be seen: no screen.\n<user>No, to Marc.</user>");
         let told = message("No, to Marc.", unseen(), true).text;
         let (before, said) = told.split_once("<user>").expect("their words");
-        assert!(before.ends_with(UNDONE));
+        assert!(before.ends_with(MIDWAY));
         assert_eq!(said, "No, to Marc.</user>");
     }
 

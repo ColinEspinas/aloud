@@ -1,7 +1,7 @@
 //! Where the system isn't asked for anything: the windows are as GPUI makes
 //! them.
 
-use super::Screen;
+use super::{Key, Screen};
 use gpui::Window;
 use screen::machine::{Area, Point};
 
@@ -27,6 +27,10 @@ pub fn pointer() -> Option<Point> {
 }
 
 pub fn pressing() -> bool {
+    false
+}
+
+pub fn is_down(_: Key) -> bool {
     false
 }
 

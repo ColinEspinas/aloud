@@ -9,6 +9,7 @@
 //!   way ([`this_computer`]);
 //! - [`script`] tells the steps from the words;
 //! - [`view`] is what the agent is given to see;
+//! - [`quiet`] finds where there is room to write on it;
 //! - [`doer`] does the steps, one after the other: the user's own hands come
 //!   first, and what can't be undone waits for their yes ([`risk`]), unless
 //!   it is what they asked for ([`leave`]).
@@ -20,6 +21,8 @@ pub mod leave;
 pub mod machine;
 pub mod marks;
 pub mod picture;
+pub mod quiet;
+pub mod reading;
 pub mod risk;
 pub mod script;
 pub mod view;
