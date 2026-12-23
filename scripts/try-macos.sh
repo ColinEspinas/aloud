@@ -127,6 +127,20 @@ if cargo build --release -p aloud --features pictures,gpui_platform/test-support
             "queue: $(grep -o 'queue: [0-9]*' "$said" | grep -o '[0-9]*' | tr '\n' ' ')"
         sleep 1
     done
+    # What it costs to only listen, drawn as often as it needs then, and always.
+    for how in rests-1 rests-always-1 rests-2 rests-always-2; do
+        said="$root/trial/$how.txt"
+        open -n --env ALOUD_HELD="$how" --env ALOUD_LOG=debug \
+            --stdout "$said" --stderr "$said" "$looks_app" --args --live 0
+        sleep 8
+        looks="$(pgrep -f -- '--live 0' | head -1)"
+        top -l 3 -s 6 -pid "$looks" -stats pid,cpu,idlew,power > "$root/trial/$how-cost.txt" 2>&1
+        [ "$how" = rests-1 ] && screencapture -x -t jpg "$root/trial/$how.jpg"
+        [ -n "$looks" ] && kill "$looks"
+        echo "$how: $(grep "^ *$looks " "$root/trial/$how-cost.txt" | tail -2 | tr -s ' ' | tr '\n' ',')" \
+            "$(grep -o 'pill: [0-9]* frames a second' "$said" | tail -8 | grep -o '[0-9]*' | tr '\n' ' ')frames a second"
+        sleep 1
+    done
     # The voices as they are chosen: how it looks, then a hand that chooses.
     voices="$(mktemp -d)"
     mkdir -p trial/voices

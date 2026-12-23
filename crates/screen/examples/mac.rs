@@ -227,6 +227,9 @@ mod trial {
         trial.says("open TextEdit", opened.is_ok(), format!("{opened:?}"));
         moment(2500);
         trial.key(command('n'));
+        // It grows as it opens.
+        let _ = trial.front("TextEdit");
+        moment(1500);
         let Some(frame) = trial.front("TextEdit") else {
             let frames = computer.frames();
             trial.picture("no-textedit");

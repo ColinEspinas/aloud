@@ -719,6 +719,9 @@ impl Pill {
         }
         let calm = !self.lively && !ball.moves();
         let rest = ball.orb.rests().filter(|_| calm).map_or(LOOK, |rest| rest.max(LOOK));
+        // To see what it costs without.
+        #[cfg(feature = "pictures")]
+        let rest = if std::env::var("ALOUD_HELD").is_ok_and(|how| how.contains("always")) { LOOK } else { rest };
         drop(ball);
         let moves = !matches!(self.way, Way::Rests);
         Wish {

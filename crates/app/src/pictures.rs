@@ -425,6 +425,16 @@ pub fn live(seconds: u64) {
                 let step = Duration::from_secs(seconds) / steps.len() as u32;
                 // The bar takes its place first.
                 cx.background_executor().timer(Duration::from_secs(1)).await;
+                if seconds == 0 {
+                    // It only rests, for what that costs to be measured.
+                    let rests = |shown: &mut Shown| {
+                        shown.agent = Agent::Ready;
+                        shown.view.status = Status::Listening;
+                    };
+                    told(&home, rests, cx);
+                    cx.background_executor().timer(Duration::from_secs(40)).await;
+                    return cx.update(|cx| cx.quit());
+                }
                 for (at, change) in steps.into_iter().enumerate() {
                     log::debug!("step {at}");
                     told(&home, change, cx);
