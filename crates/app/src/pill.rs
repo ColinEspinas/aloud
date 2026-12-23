@@ -22,6 +22,7 @@ use self::{
     show::{End, Past, Seen, Show},
 };
 use crate::{
+    awake::Frames,
     ball::{Calls, Spot},
     home::Home,
     motion::{How, Value},
@@ -230,6 +231,7 @@ impl Goes {
 }
 
 pub struct Pill {
+    frames: Frames,
     home: Entity<Home>,
     composer: Entity<TextArea>,
     /// Of the command asked for, and of an answer.
@@ -302,6 +304,7 @@ impl Pill {
         .detach();
         let place = home.read(cx).settings.place;
         Self {
+            frames: Frames::of("pill"),
             home,
             composer,
             reading: ScrollHandle::new(),
@@ -1072,6 +1075,7 @@ impl Render for Pill {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = {
             let mut ball = self.home.read(cx).ball.borrow_mut();
+            self.frames.drawn(Instant::now());
             ball.begins(crate::ball::Window::Bar, self.now())
         };
         self.sees(now, cx);

@@ -152,10 +152,15 @@ mod trial {
             let Some((seen, Ok(pixels))) = taken else {
                 return self.says("read in a picture", false, format!("{taken:?}"));
             };
-            for _ in 0..3 {
+            for _ in 0..5 {
                 let start = Instant::now();
                 let lines = self.computer.read(&pixels, seen, scale);
-                println!("         {} lines in {:?}", lines.len(), start.elapsed());
+                let long = start.elapsed();
+                println!("         {} lines in {long:?}", lines.len());
+                if long > Duration::from_millis(900) {
+                    self.says("read soon enough", false, format!("{long:?}"));
+                }
+                moment(900);
             }
             let read = reading::untold(self.computer.read(&pixels, seen, scale), &[], seen);
             let line = read.iter().find(|one| one.name.contains("Second line"));

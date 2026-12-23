@@ -29,7 +29,12 @@ ALOUD_LOG=debug "$program" --silent --profile "$profile" > trial/pill.txt 2>&1 &
 pill=$!
 sleep 12
 screencapture -x trial/pill.png
+# What it costs when nobody talks to it.
+sleep 3
+top -l 3 -s 5 -pid "$pill" -stats pid,cpu,mem,idlew,power,threads > trial/rest.txt 2>&1
+footprint "$pill" >> trial/rest.txt 2>&1
 kill "$pill" 2> /dev/null
+echo "at rest:"; grep "^ *$pill " trial/rest.txt
 
 # All that it shows, one thing after the other, over the desktop.
 if cargo build --release -p aloud --features pictures,gpui_platform/test-support \
@@ -46,17 +51,21 @@ if cargo build --release -p aloud --features pictures,gpui_platform/test-support
         sleep 0.3
     done
     kill "$looks" 2> /dev/null
-    # And with nothing else asked of the computer, which photographs slow.
-    for again in 1 2 3; do
-        ALOUD_LOG=debug target/release/aloud --live 12 > "trial/looks-again-$again.txt" 2>&1 &
+    # And with nothing else asked of the computer: photographs keep macOS from
+    # putting it to sleep. The last two let it.
+    for again in 1 2 3 4 5 6 naps-1 naps-2; do
+        said="trial/looks-again-$again.txt"
+        case "$again" in naps*) export ALOUD_NAPS=1 ;; esac
+        ALOUD_LOG=debug target/release/aloud --live 12 > "$said" 2>&1 &
         looks=$!
-        sleep 9
+        sleep 9.5
         screencapture -x -t jpg "trial/looks-again-$again.jpg"
         sleep 6
-        kill "$looks" 2> /dev/null && echo "it had to be stopped" >> "trial/looks-again-$again.txt"
+        kill "$looks" 2> /dev/null && echo "it had to be stopped" >> "$said"
+        echo "again, $again: $(grep -c ' step ' "$said") steps, held up $(grep -c 'held up' "$said") times"
     done
-    echo "held up, photographed: $(grep -c 'held up' trial/looks.txt)"
-    grep -h -c 'held up' trial/looks-again-*.txt
+    unset ALOUD_NAPS
+    echo "photographed: $(grep -c ' step ' trial/looks.txt) steps, held up $(grep -c 'held up' trial/looks.txt) times"
 else
     tail -20 trial/looks-build.txt
 fi

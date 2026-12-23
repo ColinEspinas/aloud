@@ -8,6 +8,7 @@
 // No terminal window alongside it, outside development.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod awake;
 mod ball;
 mod home;
 #[cfg(target_os = "macos")]
@@ -130,6 +131,7 @@ fn main() -> ExitCode {
     menus::bring_back(&application);
     application.run(move |cx| {
         fndn::init(cx);
+        awake::stay(cx);
         let settings = home::settings(&start.folder);
         home::apply_theme(&settings, cx);
         #[cfg(target_os = "macos")]

@@ -166,7 +166,8 @@ impl Reader {
             Some((.., lines)) => lines.clone(),
             None => {
                 let lines = machine.read(&pixels, part, scale);
-                self.last = Some((part, seal, lines.clone()));
+                // Nothing read isn't kept: there may have been no time to.
+                self.last = (!lines.is_empty()).then(|| (part, seal, lines.clone()));
                 lines
             }
         };

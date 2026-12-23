@@ -20,6 +20,7 @@ use self::{
     note::{Around, Note},
 };
 use crate::{
+    awake::Frames,
     ball::{self, LIGHT, Seat, Spot as Middle},
     home::Home,
     native::{self, Native, Screen},
@@ -334,6 +335,7 @@ pub struct Overlay {
     moved: bool,
     /// When it was last drawn.
     drawn: Option<Instant>,
+    frames: Frames,
     /// Until when it stays though nothing is on it any more: it is drawn once
     /// more, for its last picture not to be what it shows first the next time.
     ends: Option<Instant>,
@@ -354,6 +356,7 @@ impl Overlay {
             target: None,
             moved: false,
             drawn: None,
+            frames: Frames::of("overlay"),
             ends: None,
             clock: None,
         }
@@ -835,6 +838,7 @@ impl Render for Overlay {
         };
         let out = self.leads(now, cx);
         self.drawn = Some(now);
+        self.frames.drawn(Instant::now());
         let hand_moves = {
             let hand = self.hand.borrow();
             hand.is_on(&self.screen, now) && hand.moves(now)

@@ -345,6 +345,10 @@ pub fn live(seconds: u64) {
         .with_assets(fndn::Assets)
         .run(move |cx| {
             fndn::init(cx);
+            // To see what the system does to it otherwise.
+            if std::env::var_os("ALOUD_NAPS").is_none() {
+                crate::awake::stay(cx);
+            }
             cx.set_quit_mode(QuitMode::Explicit);
             let home = cx.new(|_| Home::still(Settings::default(), Shown::default()));
             crate::overlay::open(&home, cx);
