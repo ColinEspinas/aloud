@@ -6,7 +6,10 @@
 #   scripts/package-macos.sh
 #
 # It is signed for this machine only: opened on another Mac, macOS asks the
-# user to allow it, until it is signed with an Apple Developer ID.
+# user to allow it, until it is signed with an Apple Developer ID. It is
+# signed by ALOUD_SIGN_AS, or by what scripts/local-identity.sh makes. By
+# nobody without them: macOS then takes each build for another application, and
+# forgets what the user allowed to the one before.
 set -eu
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -82,8 +85,18 @@ cat > "$app/Contents/Resources/fr.lproj/InfoPlist.strings" <<EOF
 "NSAudioCaptureUsageDescription" = "Pour écrire ce que disent les autres, quand vous demandez des notes. Le son est compris sur ce Mac et n'est pas gardé.";
 EOF
 plutil -lint "$app/Contents/Info.plist"
-codesign --force --sign - "$app"
+signs="${ALOUD_SIGN_AS:-}"
+if [ -z "$signs" ] && security find-identity -p codesigning | grep -q '"Aloud local"'; then
+    signs="Aloud local"
+fi
+codesign --force --sign "${signs:--}" "$app"
 codesign --verify --strict "$app"
+if [ -n "$signs" ]; then
+    echo "signed by $signs"
+else
+    echo "signed by nobody: what is allowed to this build is asked again for the next one" \
+        "(sh scripts/local-identity.sh, once, to change that)"
+fi
 
 # What the disk image shows when it is opened.
 image="$root/dist/Aloud-macos-$(uname -m).dmg"

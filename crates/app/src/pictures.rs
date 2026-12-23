@@ -151,7 +151,8 @@ async fn list(folder: &Path, cx: &mut AsyncApp) -> anyhow::Result<()> {
 /// What a Mac asks the user, at its first start and halfway.
 async fn permissions(folder: &Path, cx: &mut AsyncApp) -> anyhow::Result<()> {
     use crate::permissions::{Known, Permissions};
-    let known = |allowed, asked| Known { allowed, asked };
+    let known = |allowed, asked| Known { allowed, asked, next: false };
+    let later = Known { allowed: false, asked: true, next: true };
     let pictures = [
         ("first", Language::English, Mode::Light, [known(false, false); 3]),
         (
@@ -160,19 +161,26 @@ async fn permissions(folder: &Path, cx: &mut AsyncApp) -> anyhow::Result<()> {
             Mode::Dark,
             [known(true, true), known(false, true), known(false, false)],
         ),
+        (
+            "screen",
+            Language::English,
+            Mode::Light,
+            [known(true, true), known(true, true), known(false, true)],
+        ),
+        ("later", Language::English, Mode::Light, [known(true, true), known(true, true), later]),
         ("done", Language::English, Mode::Light, [known(true, true); 3]),
     ];
     for (name, language, mode, states) in pictures {
         cx.update(|cx| fndn::Theme::set_mode(mode, cx));
         let window = cx
             .update(move |cx| {
-                cx.open_window(options(560., 560.), move |_, cx| {
+                cx.open_window(options(560., 460.), move |_, cx| {
                     cx.new(move |_| Permissions::still(PathBuf::new(), language, false, states))
                 })
             })
             .await?;
         // Windows gives one that isn't shown a size of its own.
-        window.update(cx, |_, window, _| window.resize(size(px(560.), px(560.))))?;
+        window.update(cx, |_, window, _| window.resize(size(px(560.), px(460.))))?;
         write(&folder.join(format!("permissions-{name}.png")), window, cx).await?;
     }
     Ok(())
@@ -254,6 +262,9 @@ async fn all(folder: &Path, cx: &mut AsyncApp) -> anyhow::Result<()> {
     }
     if only("--voices") {
         return voices::all(folder, cx).await;
+    }
+    if only("--permissions") {
+        return permissions(folder, cx).await;
     }
     writing::all(folder, cx).await?;
     if only("--writing") {

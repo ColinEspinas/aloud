@@ -160,16 +160,25 @@ apart from yours.
 
 ### On a Mac
 
-On its first start, it shows what macOS wants you to allow: the microphone, to
-hear you; screen recording, to see the screen; accessibility, to read the
-window in front, press and type. It starts again by itself once the screen may
-be recorded, since macOS only counts it then. Without the last two, it can
-still talk with you.
+On its first start, it shows what macOS wants you to allow, from the top: the
+microphone, to hear you; accessibility, to read the window in front, press and
+type; screen recording, to see the screen. Once that last one is on, macOS
+offers to quit and reopen Aloud: accept, and it comes back ready. Without the
+last two, it can still talk with you.
 
-The application isn't signed with an Apple Developer ID yet. The first time,
-macOS refuses to open it: allow it in System Settings › Privacy & Security ›
-Open Anyway. macOS takes each new build for another application, and may ask
-for everything again.
+If you build it yourself, make it an application rather than starting it from a
+terminal, which macOS would ask you to allow in its place:
+
+```sh
+sh scripts/local-identity.sh   # once: macOS then keeps what you allow from one build to the next
+cargo build --release && sh scripts/package-macos.sh
+open dist/Aloud.app
+```
+
+The one made on GitHub isn't signed with an Apple Developer ID yet. The first
+time, macOS refuses to open it: allow it in System Settings › Privacy &
+Security › Open Anyway. macOS takes each new one for another application, and
+asks for everything again.
 
 | To | Run |
 | --- | --- |

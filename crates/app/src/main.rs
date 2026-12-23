@@ -33,6 +33,8 @@ mod secret;
 mod window;
 mod words;
 
+use conversation::settings::Settings;
+use gpui::App;
 use home::{Home, Start};
 use std::{
     fs,
@@ -71,6 +73,10 @@ impl log::Log for Log {
 }
 
 fn main() -> ExitCode {
+    // Asked by the one that runs, which can't know it of itself.
+    if std::env::args().nth(1).is_some_and(|argument| argument == permissions::SEES) {
+        return permissions::sees();
+    }
     let level = match std::env::var("ALOUD_LOG").as_deref() {
         Ok("debug") => log::LevelFilter::Debug,
         Ok("warn") => log::LevelFilter::Warn,
@@ -173,29 +179,41 @@ fn main() -> ExitCode {
         fndn::init(cx);
         fndn::Theme::set_reduced_motion(native::reduces_motion(), cx);
         awake::stay(cx);
+        cx.on_app_quit(|_| {
+            log::info!("it ends");
+            async {}
+        })
+        .detach();
         let settings = home::settings(&start.folder);
         home::apply_theme(&settings, cx);
         #[cfg(target_os = "macos")]
         menus::first(settings.manner.language, cx);
         // Nothing is heard nor seen before the user allows it.
         if screen::access::ASKED && !start.silent && permissions::wait(&start.folder) {
-            permissions::open(start.folder, settings.manner.language, false, cx);
+            let (folder, language) = (start.folder.clone(), settings.manner.language);
+            let begins = Box::new(move |cx: &mut App| begin(&start, settings, cx));
+            permissions::open(folder, language, Some(begins), cx);
             return;
         }
-        match Home::open(&start, settings, cx) {
-            Ok(home) => {
-                #[cfg(target_os = "macos")]
-                menus::whole(&home, cx);
-                overlay::open(&home, cx);
-                pill::open(home, cx);
-            }
-            Err(error) => {
-                log::error!("it could not start: {error:#}");
-                cx.quit();
-            }
-        }
+        begin(&start, settings, cx);
     });
     ExitCode::SUCCESS
+}
+
+/// Shows the pill, once nothing is left to ask.
+fn begin(start: &Start, settings: Settings, cx: &mut App) {
+    match Home::open(start, settings, cx) {
+        Ok(home) => {
+            #[cfg(target_os = "macos")]
+            menus::whole(&home, cx);
+            overlay::open(&home, cx);
+            pill::open(home, cx);
+        }
+        Err(error) => {
+            log::error!("it could not start: {error:#}");
+            cx.quit();
+        }
+    }
 }
 
 /// Keeps the log in `folder`, and the one of the time before beside it: it

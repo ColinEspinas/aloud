@@ -11,7 +11,9 @@ pub enum Need {
 }
 
 impl Need {
-    pub const ALL: [Need; 3] = [Need::Microphone, Need::Screen, Need::Acting];
+    /// In the order they are asked for. Once the screen is allowed, macOS
+    /// offers to quit the application: nothing is to be left after it.
+    pub const ALL: [Need; 3] = [Need::Microphone, Need::Acting, Need::Screen];
 }
 
 /// Whether the system asks the user at all.

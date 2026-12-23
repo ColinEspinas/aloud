@@ -47,7 +47,23 @@ sleep 4
 screencapture -x trial/full.png
 killall TextEdit 2> /dev/null
 sleep 2
-kill "$pill" 2> /dev/null
+# As the settings of macOS quit it, to open it again once the screen is allowed.
+osascript -l JavaScript -e 'ObjC.import("AppKit")' \
+    -e "\$.NSRunningApplication.runningApplicationWithProcessIdentifier($pill).terminate" \
+    > trial/quits.txt 2>&1
+at=0
+while kill -0 "$pill" 2> /dev/null && [ "$at" -lt 10 ]; do
+    at=$((at + 1))
+    sleep 0.5
+done
+if kill -0 "$pill" 2> /dev/null; then
+    echo "FAILED it quits when macOS asks: $(cat trial/quits.txt)"
+    kill "$pill"
+elif grep -q 'it ends' trial/pill.txt; then
+    echo "ok     it quits when macOS asks"
+else
+    echo "FAILED it quits when macOS asks: it ended without a word"
+fi
 echo "at rest:"; grep "^ *$pill " trial/rest.txt
 echo "the application held up: $(grep -o '[a-z]*: held up for [0-9]*' trial/first.txt trial/pill.txt | tr '\n' ',')"
 
@@ -182,6 +198,35 @@ if cargo build --release -p aloud --features pictures,gpui_platform/test-support
     echo "photographed: $(grep -c ' step ' trial/looks.txt) steps, held up $(grep -c 'held up' trial/looks.txt) times"
 else
     tail -20 trial/looks-build.txt
+fi
+
+# Two builds signed by the same one are the same application to macOS: in a
+# keychain of its own, gone after.
+kept="$(mktemp -d)/trial.keychain-db"
+{
+    security create-keychain -p trial "$kept"
+    security unlock-keychain -p trial "$kept"
+    security list-keychains -d user -s "$kept" "$HOME/Library/Keychains/login.keychain-db"
+    ALOUD_KEYCHAIN="$kept" sh scripts/local-identity.sh
+    security set-key-partition-list -S apple-tool:,apple: -s -k trial "$kept" > /dev/null
+    for build in one two; do
+        copy="$(dirname "$kept")/$build/Aloud.app"
+        mkdir -p "$(dirname "$copy")"
+        cp -R "$root/dist/Aloud.app" "$copy"
+        echo "$build" > "$copy/Contents/Resources/build.txt"
+        codesign --force --sign "Aloud local" "$copy" < /dev/null
+        codesign --verify --strict "$copy"
+        codesign -d -r- "$copy" 2> /dev/null > "trial/signed-$build.txt"
+    done
+    security list-keychains -d user -s "$HOME/Library/Keychains/login.keychain-db"
+    security delete-keychain "$kept"
+} > trial/signed.txt 2>&1
+if [ -s trial/signed-one.txt ] && cmp -s trial/signed-one.txt trial/signed-two.txt \
+    && ! grep -q cdhash trial/signed-one.txt; then
+    echo "ok     two builds are one application: $(cat trial/signed-one.txt)"
+else
+    echo "FAILED two builds are one application:"
+    cat trial/signed.txt trial/signed-one.txt trial/signed-two.txt
 fi
 
 for picture in trial/*.bmp; do

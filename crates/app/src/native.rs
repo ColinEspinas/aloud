@@ -16,7 +16,9 @@ mod system;
 #[path = "native/other.rs"]
 mod system;
 
+use gpui::App;
 use screen::machine::{Area, Point};
+use std::path::Path;
 pub use system::{Native, drawn_for, lets_another_answer, reduces_motion, screens};
 
 /// Whether a window between two screens is seen on both. On macOS, where each
@@ -27,6 +29,54 @@ pub fn spans() -> bool {
         return false;
     }
     cfg!(not(target_os = "macos"))
+}
+
+/// Whether `program` is in an application macOS knows as one, and not a
+/// program started from a terminal: it is the terminal that macOS then lists,
+/// and lets see the screen or act.
+pub fn is_an_application(program: &Path) -> bool {
+    let above = |up: usize| program.ancestors().nth(up);
+    above(2).is_some_and(|contents| contents.ends_with("Contents"))
+        && above(3).and_then(Path::extension).is_some_and(|is| is == "app")
+}
+
+/// Waits for the program `$0` to have ended, since two never run at once, and
+/// becomes the one that follows.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+const AFTER: &str = r#"while kill -0 "$0" 2> /dev/null; do sleep 0.1; done; exec "$@""#;
+
+/// Ends the application and starts it again, as it was started.
+pub fn starts_again(cx: &mut App) {
+    let arguments: Vec<_> = std::env::args_os()
+        .skip(1)
+        .filter(|argument| !argument.to_string_lossy().starts_with("-psn_"))
+        .collect();
+    // GPUI has macOS open it, which opens a program that is in no application
+    // in a new terminal: what is allowed is then asked of that one.
+    #[cfg(target_os = "macos")]
+    if let Ok(program) = std::env::current_exe()
+        && !is_an_application(&program)
+    {
+        use std::os::unix::process::CommandExt as _;
+        let follows = std::process::Command::new("/bin/sh")
+            .args(["-c", AFTER])
+            .arg(std::process::id().to_string())
+            .arg(program)
+            .args(&arguments)
+            .process_group(0)
+            .spawn();
+        match follows {
+            Ok(_) => {
+                log::info!("it starts again, from where it was started");
+                cx.quit();
+            }
+            Err(error) => log::error!("it couldn't start again: {error}"),
+        }
+        return;
+    }
+    log::info!("it starts again");
+    cx.set_restart_arguments(arguments);
+    cx.restart();
 }
 
 /// Where the user's pointer is.
@@ -136,4 +186,36 @@ fn known_by(name: &str) -> u64 {
     name.bytes().fold(0xcbf2_9ce4_8422_2325, |known, byte| {
         (known ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_program_in_an_application_is_told_from_one_of_a_terminal() {
+        assert!(is_an_application(Path::new("/Applications/Aloud.app/Contents/MacOS/aloud")));
+        assert!(is_an_application(Path::new("/Users/a/aloud/dist/Aloud.app/Contents/MacOS/aloud")));
+        for alone in ["/Users/a/aloud/target/release/aloud", "/Users/a/My.app/aloud", "/aloud", "aloud"] {
+            assert!(!is_an_application(Path::new(alone)), "{alone}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_starts_again_waits_for_the_one_before_and_is_told_the_same() {
+        use std::process::Command;
+        let mut before = Command::new("sleep").arg("0.6").spawn().expect("it sleeps");
+        let began = std::time::Instant::now();
+        // Its end is waited for by whoever started it, or it stays there.
+        let id = before.id().to_string();
+        let ends = std::thread::spawn(move || before.wait());
+        let told = Command::new("/bin/sh")
+            .args(["-c", AFTER, &id, "/bin/echo", "--profile", "a folder"])
+            .output()
+            .expect("it follows");
+        assert!(began.elapsed().as_millis() >= 500, "it waited {:?}", began.elapsed());
+        assert_eq!(String::from_utf8_lossy(&told.stdout), "--profile a folder\n");
+        let _ = ends.join();
+    }
 }

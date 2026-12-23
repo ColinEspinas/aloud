@@ -889,7 +889,7 @@ impl Preferences {
                     "Le microphone, l'écran, et agir dans les autres applications.",
                 ),
                 small("permissions", l.pick("Look at them", "Les voir"))
-                    .on_click(move |_, _, cx| permissions::open(folder.clone(), l, true, cx)),
+                    .on_click(move |_, _, cx| permissions::open(folder.clone(), l, None, cx)),
             ));
         }
         rows_of(Card::new(), rows)
