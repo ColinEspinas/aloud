@@ -105,7 +105,8 @@ fn a_question_is_answered_out_loud_as_it_is_written() {
     assert_eq!(prompts(&acts), ["What is broken?"]);
     assert_eq!(told.talk.status(), Status::Thinking);
     told.now += Duration::from_millis(600);
-    assert!(told.agent(text("Two tests")).is_empty());
+    // The voice gets ready for a sentence that is being written.
+    assert_eq!(told.agent(text("Two tests")), [Act::Warm]);
     assert_eq!(says(&told.agent(text(" fail. Both are"))), ["Two tests fail."]);
     told.now += Duration::from_millis(200);
     told.talk.sound(told.talk.turn, told.now);

@@ -103,7 +103,7 @@ if cargo build --release -p aloud --features pictures,gpui_platform/test-support
         sleep 4
         drag 512 55 60 400 &
         sleep 0.6
-        for at in a b c; do photo "1-held-$at"; done
+        for at in a b c d e f g h; do photo "1-held-$at"; sleep 0.08; done
         wait $!
         sleep 1.5
         photo 2-side
@@ -113,7 +113,7 @@ if cargo build --release -p aloud --features pictures,gpui_platform/test-support
         if [ $# -eq 4 ]; then
             drag $(($1 + $3 / 2)) $(($2 + $4 / 2)) 512 700 &
             sleep 0.6
-            for at in a b c; do photo "3-held-$at"; done
+            for at in a b c d e f g h; do photo "3-held-$at"; sleep 0.08; done
             wait $!
             sleep 1.5
             photo 4-bottom
@@ -127,18 +127,31 @@ if cargo build --release -p aloud --features pictures,gpui_platform/test-support
             "queue: $(grep -o 'queue: [0-9]*' "$said" | grep -o '[0-9]*' | tr '\n' ' ')"
         sleep 1
     done
-    # What it costs to only listen, drawn as often as it needs then, and always.
+    # What it costs to only listen, drawn as often as it needs then, and always:
+    # the pointer far from it, near it and still, then near it and moving.
+    spent() { ps -o cputime= -p "$1" | awk -F: '{ print $(NF - 1) * 60 + $NF }'; }
     for how in rests-1 rests-always-1 rests-2 rests-always-2; do
         said="$root/trial/$how.txt"
         open -n --env ALOUD_HELD="$how" --env ALOUD_LOG=debug \
             --stdout "$said" --stderr "$said" "$looks_app" --args --live 0
-        sleep 8
+        sleep 5
         looks="$(pgrep -f -- '--live 0' | head -1)"
-        top -l 3 -s 6 -pid "$looks" -stats pid,cpu,idlew,power > "$root/trial/$how-cost.txt" 2>&1
-        [ "$how" = rests-1 ] && screencapture -x -t jpg "$root/trial/$how.jpg"
+        for where in far near moving; do
+            case "$where" in
+                far) target/release/examples/mac point 20 700 > /dev/null 2>&1 ;;
+                near) target/release/examples/mac point 420 260 > /dev/null 2>&1 ;;
+                moving) target/release/examples/mac point 420 260 620 300 18 > /dev/null 2>&1 & ;;
+            esac
+            sleep 4
+            before="$(spent "$looks")"
+            sleep 10
+            after="$(spent "$looks")"
+            echo "$how $where: $(echo "$before $after" | awk '{ printf "%.1f", ($2 - $1) * 10 }') % of a core," \
+                "$(grep -o 'pill: [0-9]* frames a second' "$said" | tail -8 | grep -o '[0-9]*' | tr '\n' ' ')frames a second," \
+                "$(grep -o 'the pointer is at.*' "$said" | tail -1)"
+        done
+        wait $!
         [ -n "$looks" ] && kill "$looks"
-        echo "$how: $(grep "^ *$looks " "$root/trial/$how-cost.txt" | tail -2 | tr -s ' ' | tr '\n' ',')" \
-            "$(grep -o 'pill: [0-9]* frames a second' "$said" | tail -8 | grep -o '[0-9]*' | tr '\n' ' ')frames a second"
         sleep 1
     done
     # The voices as they are chosen: how it looks, then a hand that chooses.
@@ -153,8 +166,19 @@ if cargo build --release -p aloud --features pictures,gpui_platform/test-support
         "$looks_app" --args --chosen "$voices" &
     waits=$!
     (sleep 300; kill "$(pgrep -f -- "--chosen $voices" | head -1)") > /dev/null 2>&1 &
+    at=0
+    while kill -0 "$waits" 2> /dev/null && [ "$at" -lt 300 ]; do
+        at=$((at + 1))
+        if grep -q "on the screen" trial/chosen.txt; then
+            sleep 1
+            screencapture -x trial/chosen-on-screen.png
+            break
+        fi
+        sleep 1
+    done
     wait "$waits"
-    echo "a hand that chooses: $(tail -1 trial/chosen.txt)"
+    cp "$voices/chosen.png" trial/ 2> /dev/null
+    echo "a hand that chooses: $(grep -o 'the voices of a graphics card.*' trial/chosen.txt), $(tail -1 trial/chosen.txt)"
     echo "photographed: $(grep -c ' step ' trial/looks.txt) steps, held up $(grep -c 'held up' trial/looks.txt) times"
 else
     tail -20 trial/looks-build.txt

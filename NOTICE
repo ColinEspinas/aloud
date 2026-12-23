@@ -50,6 +50,15 @@ The recordings of ElevenLabs' voices are read with nanomp3
 
 Copyright (c) 2025 Robert B. Langer.
 
+The voices of a graphics card
+-----------------------------
+They are made by qwentts.cpp (https://github.com/ServeurpersoCom/qwentts.cpp),
+Copyright (c) 2023-2026 The omnivoice.cpp authors, a program of its own that is
+started beside the application. It is made with ggml
+(https://github.com/ggml-org/ggml), Copyright (c) 2023-2026 The ggml authors,
+cpp-httplib, Copyright (c) Yuji Hirose, and yyjson, Copyright (c) 2020 YaoYuan.
+All four are MIT licensed.
+
 Speech models
 -------------
 The models are not part of this repository nor of the application: it
@@ -80,6 +89,13 @@ impersonate someone without their consent, nor to deceive.
 
 The recordings in `crates/speech/samples`, for the voices to be heard before
 they are chosen, were made by those voices: nobody said them.
+
+Qwen3-TTS, by the Qwen team of Alibaba Cloud, makes the voices of a graphics
+card. It is Apache-2.0 licensed: https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-Base.
+It is downloaded as made ready for qwentts.cpp and quantised:
+https://huggingface.co/Serveurperso/Qwen3-TTS-GGUF. Its voices, in
+`crates/speech/voices/`, are nobody's: they were made with its voice design
+model from a few words about each.
 
 Silero VAD, Copyright (c) 2020-present Silero Team, tells speech from
 silence. It is MIT licensed: https://github.com/snakers4/silero-vad

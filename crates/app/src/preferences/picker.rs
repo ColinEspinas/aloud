@@ -710,8 +710,8 @@ impl Picker {
             Need::Card if shown.card => (
                 l.pick("Your graphics card can run it", "Votre carte graphique convient"),
                 l.pick(
-                    "Free, and the most natural. Uses 3\u{a0}GB of the card's memory.",
-                    "Gratuit, et le plus naturel. Utilise 3\u{a0}Go de sa mémoire.",
+                    "Free, and the most natural. Uses 3.5\u{a0}GB of the card's memory.",
+                    "Gratuit, et le plus naturel. Utilise 3,5\u{a0}Go de sa mémoire.",
                 ),
             ),
             Need::Card => (

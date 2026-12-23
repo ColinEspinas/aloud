@@ -1,7 +1,8 @@
 //! Tries on this Mac all that is done for the agent there: opens TextEdit,
 //! writes in it, reads it back, presses, drags, scrolls, looks. It says what
 //! worked and what didn't, and leaves pictures of the screen in the folder
-//! given. With `drag` and two places, it only drags from one to the other.
+//! given. With `drag` and two places, it only drags from one to the other,
+//! and with `point` it only moves the pointer.
 //!
 //! It takes the pointer and the keyboard: it is for a Mac nobody is at, such
 //! as the one that builds the application.
@@ -187,6 +188,28 @@ mod trial {
             println!("FAILED nothing can be done here");
             return 1;
         };
+        if std::env::args().nth(1).as_deref() == Some("point") {
+            // There, or from one place to the other and back, for so long.
+            let at: Vec<i32> = std::env::args().skip(2).filter_map(|at| at.parse().ok()).collect();
+            let hover = |x, y| computer.hover(Point { x, y }).is_ok();
+            let there = match at[..] {
+                [x, y] => hover(x, y),
+                [x, y, to_x, to_y, seconds] => {
+                    let start = Instant::now();
+                    let mut there = true;
+                    while start.elapsed() < Duration::from_secs(seconds.unsigned_abs().into()) {
+                        let part = (1. - (start.elapsed().as_secs_f64() * 3.).cos()) / 2.;
+                        let along = |from: i32, to: i32| from + (f64::from(to - from) * part) as i32;
+                        there &= hover(along(x, to_x), along(y, to_y));
+                        moment(16);
+                    }
+                    there
+                }
+                _ => false,
+            };
+            println!("the pointer is at {:?}", computer.pointer());
+            return usize::from(!there);
+        }
         if std::env::args().nth(1).as_deref() == Some("drag") {
             let at: Vec<i32> = std::env::args().skip(2).filter_map(|at| at.parse().ok()).collect();
             let [x, y, to_x, to_y] = at[..] else {

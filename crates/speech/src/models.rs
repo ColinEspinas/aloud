@@ -9,7 +9,8 @@ use std::{
 
 const RELEASES: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download";
 
-const QWEN: &str = "https://huggingface.co/Serveurperso/Qwen3-TTS-GGUF/resolve/main";
+/// As it was on a given day: what is there may be replaced.
+const QWEN: &str = "https://huggingface.co/Serveurperso/Qwen3-TTS-GGUF/resolve/b7ee2e8c7459c3bea99da23e3d178125a7d1713c";
 
 /// Where the program that runs the voices of a graphics card is downloaded
 /// from, as an archive of the folder `natural`, with its SHA-256 and its
@@ -216,7 +217,8 @@ impl Models {
 
     /// Downloads `model` with `fetch`, which writes what is at an address
     /// into a file. Waits. A download that isn't the one expected is not
-    /// kept, and a model is there whole or not at all.
+    /// kept, and a model is there whole or not at all. What came of one that
+    /// was cut stays, for `fetch` to go on with it another time.
     pub fn download(
         &self,
         model: Model,
@@ -228,7 +230,10 @@ impl Models {
         };
         fs::create_dir_all(&self.0).map_err(unwritable)?;
         let partial = Partial(self.0.join(format!(".{}.download", model.name())));
-        fetch(&model.url(), &partial.0)?;
+        if let Err(why) = fetch(&model.url(), &partial.0) {
+            std::mem::forget(partial);
+            return Err(why);
+        }
         let mut hasher = Sha256::new();
         io::copy(
             &mut fs::File::open(&partial.0).map_err(unwritable)?,
@@ -328,6 +333,24 @@ mod tests {
         }
         assert_eq!(models.missing(&needed), [Model::Voice, Model::Recogniser]);
         assert_eq!(models.missing(&Model::needed(true)), [Model::French, Model::Recogniser]);
+    }
+
+    #[test]
+    fn a_download_that_was_cut_goes_on() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let models = Models::new(folder.path());
+        let cut = models.download(Model::Natural, |_, file| {
+            std::fs::write(file, b"half").map_err(|error| error.to_string())?;
+            Err("cut".into())
+        });
+        assert_eq!(cut, Err("cut".into()));
+        assert!(!models.has(Model::Natural));
+        let _ = models.download(Model::Natural, |_, file| {
+            assert_eq!(std::fs::read(file).expect("kept"), b"half");
+            Ok(())
+        });
+        // It wasn't the one expected in the end.
+        assert_eq!(std::fs::read_dir(models.folder()).expect("made").count(), 0);
     }
 
     #[test]

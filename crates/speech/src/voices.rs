@@ -9,6 +9,7 @@ pub mod known;
 pub mod local;
 pub mod natural;
 mod reading;
+mod trim;
 
 use crate::Language;
 use serde::{Deserialize, Serialize};

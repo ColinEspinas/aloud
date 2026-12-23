@@ -2,10 +2,14 @@
 # program, and the libraries of the speech engine it loads. The speech models
 # are not in it: the application downloads them when it is first opened.
 #
-#   scripts/package-windows.ps1 [-From target/release] [-To dist/Aloud]
+# The program that makes the voices of a graphics card goes with them when it
+# was built, with scripts/build-natural.cmd: without it they are not offered.
+#
+#   scripts/package-windows.ps1 [-From target/release] [-To dist/Aloud] [-Natural dist/natural]
 param(
     [string]$From = "target/release",
-    [string]$To = "dist/Aloud"
+    [string]$To = "dist/Aloud",
+    [string]$Natural = "dist/natural"
 )
 
 $ErrorActionPreference = "Stop"
@@ -22,6 +26,11 @@ if (Test-Path $To) { Remove-Item -Recurse -Force $To }
 New-Item -ItemType Directory -Force $To | Out-Null
 foreach ($file in $files) { Copy-Item (Join-Path $From $file) $To }
 foreach ($file in "LICENSE", "NOTICE") { Copy-Item $file $To }
+if (Test-Path (Join-Path $Natural "tts-server.exe")) {
+    Copy-Item -Recurse $Natural (Join-Path $To "natural")
+} else {
+    "without the voices of a graphics card: ${Natural} isn't built"
+}
 & (Join-Path $PSScriptRoot "name-windows-program.ps1") -Program (Join-Path $To "aloud.exe") -Name "Aloud" -Version $version
 
 $size = (Get-ChildItem -Recurse $To | Measure-Object -Property Length -Sum).Sum

@@ -61,6 +61,8 @@ const MELT: f32 = 0.32;
 /// moves by more than a small part of a pixel in between.
 const CALM: Duration = Duration::from_millis(33);
 const ASLEEP: Duration = Duration::from_millis(50);
+/// Not drawn for this long, it was at rest.
+const LEFT: Duration = Duration::from_millis(20);
 /// The largest radius it is drawn at, in pixels: past it, it is enlarged.
 const LARGEST: f32 = 200.;
 
@@ -141,6 +143,14 @@ impl Orb {
     /// Under reduced motion it neither wanders nor hops.
     pub fn keeps_still(&mut self, still: bool) {
         self.lives_each().for_each(|life| life.keeps_still(still));
+    }
+
+    /// Lives until `now` if it was left as it is for more than a frame: what
+    /// it is told next begins now, and not with its last picture.
+    pub fn wakes(&mut self, now: Instant) {
+        if self.now.is_some_and(|last| now.saturating_duration_since(last) > LEFT) {
+            self.lives(now);
+        }
     }
 
     /// Lives until `now`. Asked twice for the same instant, by two windows,
@@ -541,6 +551,50 @@ mod pictures {
                 let most = if mood == Mood::Sleeps { 30 } else { 130 };
                 assert!(frames / 40 < most, "{kind:?}, {mood:?}: {frames} frames");
             }
+        }
+    }
+
+    /// With the pointer still beside it, it rests as well. Its eyes are on
+    /// their way as soon as that one moves, and the first picture after a
+    /// rest is no further from the one before than those that follow.
+    #[test]
+    fn its_eyes_turn_at_once_after_a_rest() {
+        let all = Sheet { wide: 64, high: 64, x: 32., y: 32., radius: 17.5, small: 1., dark: true };
+        for kind in [Kind::Drop, Kind::Veil, Kind::Mochi, Kind::Nebula] {
+            let mut orb = Orb::new(kind);
+            orb.feels(Mood::Waits);
+            let mut now = Instant::now();
+            orb.lives(now);
+            let places = [(3., 4.), (-5., 2.), (0.5, -6.), (12., 0.)];
+            let (mut first, mut next, mut frames, mut long) = (0f32, 0f32, 0, 0.);
+            for turn in 0..24 {
+                // The pointer moves at the end of its rest.
+                now += CALM;
+                orb.wakes(now);
+                orb.looks_at(Some(places[turn % places.len()]));
+                assert_eq!(orb.rests(), Some(Duration::ZERO), "{kind:?} has seen it move");
+                let mut before = orb.drawn(&all, 1.);
+                for frame in 0..30 {
+                    now += FRAME;
+                    orb.lives(now);
+                    let after = orb.drawn(&all, 1.);
+                    let far = furthest(&before, &after);
+                    if frame == 0 { first = first.max(far) } else { next = next.max(far) }
+                    before = after;
+                }
+                // It is still for a while: so are they, but for a blink.
+                let still = now;
+                while now < still + Duration::from_secs(4) || orb.rests() < Some(CALM) {
+                    now += orb.rests().unwrap_or_default().max(FRAME);
+                    orb.lives(now);
+                    frames += 1;
+                    assert!(now < still + Duration::from_secs(30), "{kind:?} never rests");
+                }
+                long += (now - still).as_secs_f32();
+            }
+            let rate = frames as f32 / long;
+            println!("{kind:?}: {first} after a rest, {next} then; {rate} frames a second while still");
+            assert!(first <= next.max(0.15), "{kind:?}: {first}, and {next} then");
         }
     }
 

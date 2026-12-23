@@ -4,7 +4,7 @@
 //! languages, and one that speaks French as in France, from the recording of
 //! someone who does.
 
-use super::{Failure, Floor, Manner, Say, Spoken, as_said};
+use super::{Failure, Floor, Manner, Say, Spoken, as_said, trim::Trim};
 use crate::{
     Language,
     models::{Model, Models},
@@ -339,53 +339,6 @@ fn as_read(text: &str) -> String {
     read
 }
 
-/// Takes the silence off what is said as it is made: that before the first
-/// word, which would be waited through, and all but a little of that after
-/// the last.
-struct Trim {
-    rate: usize,
-    begun: bool,
-    /// What may be the silence of the end.
-    held: Vec<f32>,
-}
-
-impl Trim {
-    const QUIET: f32 = 0.01;
-
-    fn new(rate: i32) -> Self {
-        Self {
-            rate: rate.max(1) as usize,
-            begun: false,
-            held: Vec::new(),
-        }
-    }
-
-    /// What can be played of all that was made so far.
-    fn push(&mut self, samples: &[f32]) -> Vec<f32> {
-        self.held.extend_from_slice(samples);
-        let loud = |sample: &f32| sample.abs() > Self::QUIET;
-        let (Some(first), Some(last)) = (
-            self.held.iter().position(loud),
-            self.held.iter().rposition(loud),
-        ) else {
-            if !self.begun {
-                // The word may begin softly.
-                let kept = self.held.len().min(self.rate / 100);
-                self.held.drain(..self.held.len() - kept);
-            }
-            return Vec::new();
-        };
-        let mut end = (last + self.rate * 12 / 100).min(self.held.len());
-        if !self.begun {
-            self.begun = true;
-            let start = first.saturating_sub(self.rate / 100);
-            self.held.drain(..start);
-            end -= start;
-        }
-        self.held.drain(..end).collect()
-    }
-}
-
 /// Whether a voice for `language` is on this computer.
 pub fn speaks(models: &Models, language: Language) -> bool {
     models.has(Model::Voice) || language == Language::French && models.has(Model::French)
@@ -394,26 +347,6 @@ pub fn speaks(models: &Models, language: Language) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_silence_around_what_is_said_is_cut() {
-        let mut samples = vec![0.0; 1000];
-        samples.extend([0.5; 100]);
-        samples.extend([0.0; 1000]);
-        assert_eq!(Trim::new(1000).push(&samples).len(), 10 + 99 + 120);
-        assert!(Trim::new(1000).push(&[0.0; 50]).is_empty());
-    }
-
-    #[test]
-    fn a_pause_in_what_is_said_stays_as_it_comes() {
-        let mut trim = Trim::new(1000);
-        assert!(trim.push(&[0.0; 500]).is_empty());
-        assert_eq!(trim.push(&[0.5; 100]).len(), 110);
-        // Longer than what is left at the end: told with the next word.
-        assert!(trim.push(&[0.0; 300]).is_empty());
-        assert_eq!(trim.push(&[0.5; 100]).len(), 400);
-        assert!(trim.push(&[0.0; 1000]).is_empty());
-    }
 
     #[test]
     fn french_is_read_without_the_signs_the_model_never_saw() {

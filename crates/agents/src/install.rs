@@ -47,7 +47,7 @@ use std::{
     collections::BTreeMap,
     ffi::OsString,
     fs,
-    io::{self, Read as _, Write as _},
+    io::{self, Read as _, Seek as _, Write as _},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Arc, Mutex},
@@ -765,52 +765,154 @@ impl Fetch for Https {
         limit: u64,
         progress: &mut dyn FnMut(u64, Option<u64>),
     ) -> Result<(), String> {
-        const UNFINISHED: &str = "The download didn't finish. Check your connection.";
-        const TOO_LARGE: &str = "The download is larger than it can be.";
-        let agent = ureq::AgentBuilder::new()
-            .https_only(true)
-            .timeout_connect(Duration::from_secs(20))
-            .timeout_read(Duration::from_secs(60))
-            .build();
-        let response = agent.get(url).call().map_err(|error| {
-            log::warn!("agents: {url} couldn't be fetched: {error}");
-            match error {
-                ureq::Error::Status(status, _) => {
-                    format!("The download failed: the server answered {status}.")
-                }
-                ureq::Error::Transport(_) => UNFINISHED.to_string(),
+        // What another download left there is of no use.
+        let _ = fs::remove_file(file);
+        bring(&https(), url, file, limit, progress)
+    }
+}
+
+impl Https {
+    /// Like [`Fetch::fetch_into`], but goes on with what `file` holds of an
+    /// earlier download, for one that is long not to start over. What it is
+    /// worth is to be checked once it is whole.
+    pub fn go_on_into(
+        &self,
+        url: &str,
+        file: &Path,
+        limit: u64,
+        progress: &mut dyn FnMut(u64, Option<u64>),
+    ) -> Result<(), String> {
+        bring(&https(), url, file, limit, progress)
+    }
+}
+
+fn https() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .https_only(true)
+        .timeout_connect(Duration::from_secs(20))
+        .timeout_read(Duration::from_secs(60))
+        .build()
+}
+
+const UNFINISHED: &str = "The download didn't finish. Check your connection.";
+const TOO_LONG: &str = "The download is larger than it can be.";
+/// How many times in a row a download that was cut is asked for again without
+/// anything more coming.
+const ASKED_AGAIN: u32 = 4;
+
+/// Brings what is at `url` after what `file` holds of it. A connection that
+/// is cut is made again, from where it stopped.
+fn bring(
+    agent: &ureq::Agent,
+    url: &str,
+    file: &Path,
+    limit: u64,
+    progress: &mut dyn FnMut(u64, Option<u64>),
+) -> Result<(), String> {
+    let mut into = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(file)
+        .map_err(|error| unwritable(file, error))?;
+    let mut done = into
+        .seek(io::SeekFrom::End(0))
+        .map_err(|error| unwritable(file, error))?;
+    let mut asked = 0;
+    loop {
+        let before = done;
+        let mut more = More {
+            agent,
+            url,
+            file,
+            limit,
+        };
+        match more.bring(&mut into, &mut done, progress) {
+            Ok(()) => return into.flush().map_err(|error| unwritable(file, error)),
+            Err(Some(why)) => return Err(why),
+            Err(None) => {}
+        }
+        asked = if done > before { 1 } else { asked + 1 };
+        // Nothing ever came: it isn't reached at all.
+        if done == 0 || asked > ASKED_AGAIN {
+            return Err(UNFINISHED.into());
+        }
+        std::thread::sleep(Duration::from_secs(asked.into()));
+    }
+}
+
+/// What is left of a download.
+struct More<'a> {
+    agent: &'a ureq::Agent,
+    url: &'a str,
+    file: &'a Path,
+    limit: u64,
+}
+
+impl More<'_> {
+    /// Brings it to its end. An error without a reason is a connection that
+    /// was cut.
+    fn bring(
+        &mut self,
+        into: &mut fs::File,
+        done: &mut u64,
+        progress: &mut dyn FnMut(u64, Option<u64>),
+    ) -> Result<(), Option<String>> {
+        let (url, file, limit) = (self.url, self.file, self.limit);
+        let mut asked = self.agent.get(url);
+        if *done > 0 {
+            asked = asked.set("Range", &format!("bytes={done}-"));
+        }
+        let response = match asked.call() {
+            Ok(response) => response,
+            // Nothing is left to bring.
+            Err(ureq::Error::Status(416, _)) if *done > 0 => return Ok(()),
+            Err(error) => {
+                log::warn!("agents: {url} couldn't be fetched: {error}");
+                return Err(match error {
+                    ureq::Error::Status(status, _) => Some(format!(
+                        "The download failed: the server answered {status}."
+                    )),
+                    ureq::Error::Transport(_) => None,
+                });
             }
-        })?;
+        };
+        // It gives it all again.
+        if *done > 0 && response.status() != 206 {
+            into.set_len(0)
+                .and_then(|()| into.seek(io::SeekFrom::Start(0)))
+                .map_err(|error| unwritable(file, error))?;
+            *done = 0;
+        }
         let total: Option<u64> = response
             .header("Content-Length")
-            .and_then(|length| length.parse().ok());
+            .and_then(|length| length.parse().ok())
+            .map(|left: u64| *done + left);
         if total.is_some_and(|total| total > limit) {
-            return Err(TOO_LARGE.into());
+            return Err(Some(TOO_LONG.into()));
         }
         let mut from = response.into_reader();
-        let mut into = fs::File::create(file).map_err(|error| unwritable(file, error))?;
         let mut chunk = vec![0u8; 128 * 1024];
-        let mut done = 0u64;
         loop {
             let read = from.read(&mut chunk).map_err(|error| {
                 log::warn!("agents: {url} stopped: {error}");
-                UNFINISHED.to_string()
+                None
             })?;
             if read == 0 {
                 break;
             }
-            done += read as u64;
-            if done > limit {
-                return Err(TOO_LARGE.into());
+            *done += read as u64;
+            if *done > limit {
+                return Err(Some(TOO_LONG.into()));
             }
             into.write_all(&chunk[..read])
                 .map_err(|error| unwritable(file, error))?;
-            progress(done, total);
+            progress(*done, total);
         }
-        if total.is_some_and(|total| total != done) {
-            return Err(UNFINISHED.into());
+        if total.is_some_and(|total| total != *done) {
+            return Err(None);
         }
-        into.flush().map_err(|error| unwritable(file, error))
+        Ok(())
     }
 }
 

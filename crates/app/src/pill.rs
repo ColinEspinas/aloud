@@ -589,6 +589,7 @@ impl Pill {
         let pointer = home.pointer(now).or(pointer);
         let calls = self.past.calls(&seen(false), pointer, home.written);
 
+        ball.orb.wakes(now);
         ball.keeps_still(still);
         ball.bar_is_away(home.hidden);
         let screen = match calls {
@@ -713,15 +714,21 @@ impl Pill {
         let long = self.felt.is_some_and(|(_, since)| now - since > PATIENCE);
         let rests = matches!(mood, Mood::Away | Mood::Waits | Mood::Sleeps)
             || long && matches!(mood, Mood::Asks | Mood::Wrong);
-        self.lively = !rests || watched.is_some() || levels.0.max(levels.1) > 0.05;
+        // Its eyes are still on a pointer that doesn't move.
+        let looks = watched.is_some() && ball.orb.rests() == Some(Duration::ZERO);
+        // To see what it costs without.
+        #[cfg(feature = "pictures")]
+        let always = std::env::var("ALOUD_HELD").is_ok_and(|how| how.contains("always"));
+        #[cfg(feature = "pictures")]
+        let looks = looks || always && watched.is_some();
+        self.lively = !rests || looks || levels.0.max(levels.1) > 0.05;
         if ball.is_in_bar() || ball.moves() {
             cx.notify();
         }
         let calm = !self.lively && !ball.moves();
         let rest = ball.orb.rests().filter(|_| calm).map_or(LOOK, |rest| rest.max(LOOK));
-        // To see what it costs without.
         #[cfg(feature = "pictures")]
-        let rest = if std::env::var("ALOUD_HELD").is_ok_and(|how| how.contains("always")) { LOOK } else { rest };
+        let rest = if always { LOOK } else { rest };
         drop(ball);
         let moves = !matches!(self.way, Way::Rests);
         Wish {

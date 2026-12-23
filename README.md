@@ -15,7 +15,8 @@ answers out loud. *Aloud is a working name, and this is an early version.*
 - **It asks when it matters.** It does what you ask, and asks before it pays,
   deletes for good, or sends something you didn't ask it to send.
 - **Your voice for it.** Voices that run on your computer, in English and
-  French, or any voice of your ElevenLabs account. Or none: it can answer in
+  French, more natural ones if it has a graphics card with 6 GB of memory
+  (Windows), or any voice of your ElevenLabs account. Or none: it can answer in
   large words on the screen, and in notes beside what it speaks of.
 - **Your voice stays here.** Speech is understood on your computer. Your words
   go to your agent, with pictures of your screen while it works on it, and the
@@ -73,6 +74,7 @@ for everything again.
 | test everything | `cargo test --workspace` |
 | start it with neither microphone nor speakers | add `--silent` after `--profile <folder>` |
 | see more in the log, with what is said and done | set `ALOUD_LOG=debug` |
+| build what makes the voices of a graphics card, for the package | `scripts\build-natural.cmd` |
 | package it for Windows, into `dist/Aloud` | `scripts/package-windows.ps1` |
 | package it for macOS, into `dist/Aloud-macos-*.dmg` | `sh scripts/package-macos.sh` |
 

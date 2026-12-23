@@ -371,7 +371,9 @@ pub fn live(seconds: u64) {
             fndn::init(cx);
             crate::awake::stay(cx);
             #[cfg(target_os = "macos")]
-            if let Ok(how) = std::env::var("ALOUD_HELD") {
+            if let Ok(how) = std::env::var("ALOUD_HELD")
+                && seconds > 0
+            {
                 held::watch(how);
             }
             cx.set_quit_mode(QuitMode::Explicit);
@@ -432,7 +434,10 @@ pub fn live(seconds: u64) {
                         shown.view.status = Status::Listening;
                     };
                     told(&home, rests, cx);
-                    cx.background_executor().timer(Duration::from_secs(40)).await;
+                    for _ in 0..90 {
+                        log::debug!("rests: the pointer is at {:?}", crate::native::pointer());
+                        cx.background_executor().timer(Duration::from_secs(1)).await;
+                    }
                     return cx.update(|cx| cx.quit());
                 }
                 for (at, change) in steps.into_iter().enumerate() {

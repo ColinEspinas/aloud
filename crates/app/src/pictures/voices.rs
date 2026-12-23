@@ -237,7 +237,7 @@ pub fn tried(folder: PathBuf) {
             fndn::init(cx);
             cx.set_quit_mode(gpui::QuitMode::Explicit);
             let start = crate::home::Start {
-                folder,
+                folder: folder.clone(),
                 trying: true,
                 silent: true,
                 resumes: None,
@@ -250,7 +250,7 @@ pub fn tried(folder: PathBuf) {
                 }
             };
             cx.spawn(async move |cx| {
-                match chooses(&home, cx).await {
+                match chooses(&home, &folder, cx).await {
                     Ok(()) => log::info!("all of it works"),
                     Err(error) => log::error!("{error:#}"),
                 }
@@ -350,7 +350,7 @@ impl Hands {
     }
 }
 
-async fn chooses(home: &Entity<Home>, cx: &mut AsyncApp) -> anyhow::Result<()> {
+async fn chooses(home: &Entity<Home>, folder: &Path, cx: &mut AsyncApp) -> anyhow::Result<()> {
     // Where things are, as the pictures have them.
     const CHANGE: (f32, f32) = (570., 92.);
     const PLAY: f32 = 134.;
@@ -456,5 +456,25 @@ async fn chooses(home: &Entity<Home>, cx: &mut AsyncApp) -> anyhow::Result<()> {
     hands.point(NAME, line(1) + 4., cx).await?;
     hands.click(NAME, line(1), cx).await?;
     anyhow::ensure!(speaker(cx)[0] != "Emily", "the pointer chooses again");
+    hands.page.update(cx, |_, window, _| window.remove_window())?;
+    // What makes the voices of a graphics card is on no Mac.
+    let offered = cx.read_entity(home, |home, _| home.shown.natural_comes);
+    log::info!("the voices of a graphics card are offered: {offered}");
+    anyhow::ensure!(!(cfg!(target_os = "macos") && offered), "they can't speak here");
+    let hands = Hands::open(home, cx).await?;
+    hands.click(CHANGE.0, CHANGE.1, cx).await?;
+    write(&folder.join("chosen.png"), hands.page, cx).await?;
+    // And on the screen, as the user opens it: a Mac nobody is at.
+    #[cfg(target_os = "macos")]
+    {
+        cx.update(|cx| crate::preferences::open(home, cx));
+        cx.background_executor().timer(Duration::from_secs(2)).await;
+        let opened = cx.update(|cx| cx.windows().iter().find_map(|window| window.downcast::<Preferences>()));
+        let page = opened.ok_or_else(|| anyhow::anyhow!("the settings didn't open"))?;
+        let picker = page.update(cx, |page, _, _| page.picker.clone())?;
+        picker.update(cx, |picker, cx| picker.still(Some(Need::Computer), None, None, cx));
+        log::info!("on the screen");
+        cx.background_executor().timer(Duration::from_secs(5)).await;
+    }
     Ok(())
 }

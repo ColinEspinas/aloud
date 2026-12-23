@@ -19,6 +19,7 @@
 use crate::{
     acting,
     approval::{self, Verdict},
+    french,
     writing::{self, Writing, Written},
 };
 use agents::{Answer, Ask, Event, Question, Said};
@@ -946,6 +947,7 @@ impl Talk {
                     self.timing.first_word = self.asked_at.map(|at| now - at);
                 }
                 let end = self.end();
+                let mut begins = false;
                 match self.lines[..end].last_mut() {
                     Some(line) if line.by == By::Agent && line.going => line.text.push_str(&text),
                     // Between two tools, an agent may write only blanks.
@@ -953,10 +955,15 @@ impl Talk {
                     _ => {
                         self.line(By::Agent, text.trim_start(), true);
                         self.writing.parts();
+                        begins = true;
                     }
                 }
                 self.writing.adds(&text);
                 let pieces = self.pieces.push(&text);
+                if begins && pieces.is_empty() && self.reads {
+                    // Its first sentence is whole in a moment.
+                    return vec![Act::Warm];
+                }
                 pieces
                     .into_iter()
                     .flat_map(|piece| self.is_whole(piece))
@@ -1219,7 +1226,7 @@ impl Talk {
                 .language
                 .pick("ElevenLabs can't be reached.", "ElevenLabs est injoignable.")
                 .to_string(),
-            Failure::Other(why) => why.clone(),
+            Failure::Other(why) => french::told_in(self.language, why),
         };
         self.notice(if replaced {
             let who = self.language.pick(

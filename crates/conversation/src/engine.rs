@@ -15,7 +15,7 @@ use crate::{
 use agents::{
     AgentKind, Answer, Ask, ConfigOption, Event, Login, Message, Question, Said, Session, Setup,
     System,
-    install::{self, Fetch as _, Https},
+    install::{self, Https},
     sign_in,
 };
 use futures::StreamExt as _;
@@ -387,7 +387,7 @@ struct Running {
     listen: Arc<Mutex<Option<Sender<Listen>>>>,
     answering: Arc<AtomicBool>,
     local: Option<Sender<Say>>,
-    natural: Option<Sender<Say>>,
+    natural: Option<natural::Natural>,
     elevenlabs: Option<Sender<Say>>,
     /// What the user chose to add, that waits for what comes before.
     to_get: Vec<Model>,
@@ -739,8 +739,20 @@ impl Running {
                 .map_err(|error| log::warn!("voice: {error}"))
                 .ok();
         }
-        self.natural = None;
-        self.elevenlabs = match self.settings.who() {
+        let who = self.settings.who();
+        // It holds much of the card's memory: not while nothing is said.
+        let holds = who == Voice::Natural && !self.settings.writes;
+        self.natural = match self.natural.take() {
+            // It takes a moment to load.
+            Some(natural) if holds => Some(natural),
+            _ if holds && natural::speaks(&self.models) => {
+                natural::start(self.models.clone(), self.floor.clone(), spoken.clone())
+                    .map_err(|error| log::warn!("voice: {error}"))
+                    .ok()
+            }
+            _ => None,
+        };
+        self.elevenlabs = match who {
             Voice::ElevenLabs => elevenlabs::start(
                 elevenlabs::Place::default(),
                 self.key.clone(),
@@ -758,7 +770,8 @@ impl Running {
     }
 
     fn tell_manner(&self) {
-        for voice in [&self.local, &self.natural, &self.elevenlabs].into_iter().flatten() {
+        let natural = self.natural.as_ref().map(|natural| &natural.say);
+        for voice in [self.local.as_ref(), natural, self.elevenlabs.as_ref()].into_iter().flatten() {
             let _ = voice.send(Say::Manner(self.settings.manner.clone()));
         }
     }
@@ -769,7 +782,10 @@ impl Running {
             .failing
             .is_some_and(|until| until.is_none_or(|until| Instant::now() < until));
         let who = self.settings.who();
-        if self.voice(who).is_some() && !failing {
+        // Until it is loaded, another speaks.
+        let loading = who == Voice::Natural
+            && self.natural.as_ref().is_some_and(natural::Natural::is_loading);
+        if self.voice(who).is_some() && !failing && !loading {
             who
         } else {
             Voice::Computer
@@ -778,7 +794,7 @@ impl Running {
 
     fn voice(&self, voice: Voice) -> Option<&Sender<Say>> {
         match voice {
-            Voice::Natural => self.natural.as_ref(),
+            Voice::Natural => self.natural.as_ref().map(|natural| &natural.say),
             Voice::ElevenLabs => self.elevenlabs.as_ref(),
             Voice::Computer => self.local.as_ref(),
         }
@@ -1471,7 +1487,11 @@ impl Running {
         self.tell_hearing();
         // Even while something else comes: a voice just chosen is offered now.
         self.next.missing = self.missing();
-        if before.who() != self.settings.who() || self.local.is_none() {
+        let holds = |settings: &Settings| settings.who() == Voice::Natural && !settings.writes;
+        if before.who() != self.settings.who()
+            || holds(&before) != holds(&self.settings)
+            || self.local.is_none()
+        {
             self.start_voices();
         } else if before.manner != self.settings.manner {
             self.failing = None;
@@ -1667,7 +1687,7 @@ impl Running {
                     self.settings.writes = writes;
                     self.next.switched = (self.next.switched.0 + 1, writes);
                     self.next.missing = self.missing();
-                    if !writes && self.local.is_none() {
+                    if !writes && self.local.is_none() || self.settings.who() == Voice::Natural {
                         self.start_voices();
                     }
                     Ok(())
@@ -1785,7 +1805,7 @@ impl Running {
             for model in missing {
                 let mut shown = 0;
                 let fetch = |url: &str, file: &Path| {
-                    Https.fetch_into(url, file, model.size() + 1, &mut |done, _| {
+                    Https.go_on_into(url, file, model.size() + 1, &mut |done, _| {
                         let done = before + done;
                         // A step that can be seen.
                         if done >= shown + whole / 400 {

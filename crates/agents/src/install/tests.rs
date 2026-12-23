@@ -896,3 +896,60 @@ fn a_package_with_one_program_unnamed_runs_it_by_the_packages_name() {
     };
     assert_eq!(done.program.file_name().expect("a program"), bin);
 }
+
+/// Answers one request after the other: what each asked for from which byte.
+fn serve(answers: Vec<String>) -> (String, std::thread::JoinHandle<Vec<Option<String>>>) {
+    let door = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+    let url = format!("http://{}/model", door.local_addr().expect("an address"));
+    let served = std::thread::spawn(move || {
+        let mut asked = Vec::new();
+        for answer in answers {
+            let (mut stream, _) = door.accept().expect("someone");
+            let mut request = Vec::new();
+            let mut byte = [0];
+            while !request.ends_with(b"\r\n\r\n") && stream.read(&mut byte).expect("read") > 0 {
+                request.push(byte[0]);
+            }
+            let request = String::from_utf8_lossy(&request).to_lowercase();
+            let from = request.lines().find_map(|line| line.strip_prefix("range: "));
+            asked.push(from.map(str::to_string));
+            stream.write_all(answer.as_bytes()).expect("written");
+        }
+        asked
+    });
+    (url, served)
+}
+
+#[test]
+fn a_download_that_is_cut_goes_on_where_it_stopped() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let file = folder.path().join("model");
+    let (url, served) = serve(vec![
+        "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0123".into(),
+        "HTTP/1.1 206 Partial Content\r\nContent-Length: 6\r\n\r\n456789".into(),
+    ]);
+    let mut told = Vec::new();
+    let brought = bring(&ureq::agent(), &url, &file, 11, &mut |done, total| told.push((done, total)));
+    assert_eq!(brought, Ok(()));
+    assert_eq!(fs::read(&file).expect("there"), b"0123456789");
+    assert_eq!(told.last(), Some(&(10, Some(10))));
+    assert_eq!(served.join().expect("served"), [None, Some("bytes=4-".into())]);
+}
+
+#[test]
+fn a_download_goes_on_with_what_was_kept_unless_it_is_given_whole() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let file = folder.path().join("model");
+    fs::write(&file, b"0123").expect("written");
+    let (url, served) = serve(vec![
+        "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nnew".into(),
+        "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\n\r\n".into(),
+    ]);
+    assert_eq!(bring(&ureq::agent(), &url, &file, 11, &mut |_, _| {}), Ok(()));
+    assert_eq!(fs::read(&file).expect("there"), b"new");
+    // It was whole already.
+    assert_eq!(bring(&ureq::agent(), &url, &file, 11, &mut |_, _| {}), Ok(()));
+    assert_eq!(fs::read(&file).expect("there"), b"new");
+    let asked = served.join().expect("served");
+    assert_eq!(asked, [Some("bytes=4-".into()), Some("bytes=3-".into())]);
+}

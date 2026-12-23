@@ -24,6 +24,15 @@ ureq.workspace = true
 # Studio than many have, and the static C runtime: the DLL needs neither.
 [target.'cfg(windows)'.dependencies]
 sherpa-onnx = { workspace = true, features = ["shared"] }
+# To know the graphics card, and for what is started to end with the application.
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
 
 [target.'cfg(not(windows))'.dependencies]
 sherpa-onnx = { workspace = true, features = ["static"] }

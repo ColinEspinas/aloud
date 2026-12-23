@@ -5,7 +5,7 @@
 
 use speech::Language;
 
-const FRENCH: [(&str, &str); 35] = [
+const FRENCH: [(&str, &str); 36] = [
     ("{} couldn't answer.", "{} n'a pas pu répondre."),
     ("{} couldn't answer: {}", "{} n'a pas pu répondre : {}"),
     ("{} couldn't start: {}", "{} n'a pas pu démarrer : {}"),
@@ -77,6 +77,10 @@ const FRENCH: [(&str, &str); 35] = [
     (
         "The download isn't the one expected, so it wasn't kept.",
         "Le téléchargement n'est pas celui attendu : il n'a pas été gardé.",
+    ),
+    (
+        "The graphics card couldn't speak.",
+        "La carte graphique n'a pas pu parler.",
     ),
     ("{} stopped.", "{} s'est arrêté."),
     ("{} isn't set up yet.", "{} n'est pas encore prêt."),
@@ -160,6 +164,7 @@ mod tests {
             include_str!("../../agents/src/lib.rs"),
             include_str!("../../agents/src/registry.rs"),
             include_str!("../../speech/src/models.rs"),
+            include_str!("../../speech/src/voices/natural.rs"),
             include_str!("engine.rs"),
         ]
         .concat();
