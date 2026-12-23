@@ -31,6 +31,8 @@ pub struct Start {
     pub trying: bool,
     /// With neither microphone nor speakers.
     pub silent: bool,
+    /// The conversation to go on with, by the id the agent gave it.
+    pub resumes: Option<String>,
 }
 
 pub struct Home {
@@ -107,6 +109,7 @@ impl Home {
             Places {
                 models: start.folder.join("models"),
                 agents: start.folder.join("agents"),
+                resumes: start.resumes.clone(),
             },
             !start.silent,
             screen::this_computer(),

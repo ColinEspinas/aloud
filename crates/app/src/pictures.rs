@@ -396,7 +396,8 @@ pub fn live(seconds: u64) {
                 let step = Duration::from_secs(seconds) / steps.len() as u32;
                 // The bar takes its place first.
                 cx.background_executor().timer(Duration::from_secs(1)).await;
-                for change in steps {
+                for (at, change) in steps.into_iter().enumerate() {
+                    log::debug!("step {at}");
                     told(&home, change, cx);
                     cx.background_executor().timer(step).await;
                 }

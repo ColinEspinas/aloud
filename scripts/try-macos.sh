@@ -37,6 +37,8 @@ if cargo build --release -p aloud --features pictures,gpui_platform/test-support
     mkdir -p trial/looks
     ALOUD_LOG=debug target/release/aloud --live 20 > trial/looks.txt 2>&1 &
     looks=$!
+    # What it is doing, for when it stops on the way.
+    (sleep 6; sample "$looks" 1 -file trial/looks-sample-1.txt; sleep 5; sample "$looks" 1 -file trial/looks-sample-2.txt) > /dev/null 2>&1 &
     at=0
     while kill -0 "$looks" 2> /dev/null && [ "$at" -lt 60 ]; do
         at=$((at + 1))

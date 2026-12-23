@@ -123,6 +123,7 @@ fn main() -> ExitCode {
         folder,
         trying,
         silent: std::env::args().any(|argument| argument == "--silent"),
+        resumes: after("--resume").and_then(|session| session.into_os_string().into_string().ok()),
     };
     let application = gpui_platform::application().with_assets(fndn::Assets);
     #[cfg(target_os = "macos")]

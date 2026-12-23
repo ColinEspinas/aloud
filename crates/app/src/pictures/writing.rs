@@ -464,6 +464,7 @@ pub fn tried(folder: PathBuf, requests: Vec<String>) {
                 folder: folder.clone(),
                 trying: true,
                 silent: true,
+                resumes: None,
             };
             let settings = crate::home::settings(&start.folder);
             let home = match Home::open(&start, settings, cx) {

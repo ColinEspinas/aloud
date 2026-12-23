@@ -125,11 +125,14 @@ pub struct Shown {
     pub switched: (u64, bool),
 }
 
-/// Where the engine keeps what it downloads.
+/// Where the engine keeps what it downloads, and where it left off.
 #[derive(Clone, Debug)]
 pub struct Places {
     pub models: PathBuf,
     pub agents: PathBuf,
+    /// The conversation it begins with, by the id the agent gave it: a new
+    /// one when `None`.
+    pub resumes: Option<String>,
 }
 
 enum Input {
@@ -738,6 +741,7 @@ impl Running {
             instructions: instructions::for_agent(&self.settings, self.acting()),
             servers: Vec::new(),
             options,
+            resumes: self.places.resumes.take(),
         };
         self.told_writes = self.settings.writes;
         match Session::start(&System, kind, &program, &setup) {

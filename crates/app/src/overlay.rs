@@ -205,6 +205,7 @@ pub fn open(home: &Entity<Home>, cx: &mut App) {
                     // Before it shows, so that what it held isn't seen.
                     if sheet.shown != looked.shows {
                         sheet.shown = looked.shows;
+                        log::debug!("overlay: shown, {}", looked.shows);
                         sheet.native.show(looked.shows);
                     }
                     if sheet.passes == looked.held {
@@ -283,13 +284,16 @@ async fn sheet(
             })
         })
         .await?;
+    log::debug!("overlay: a window is made");
     let native = window
         .update(cx, |_, window, _| Native::of(window))?
         .ok_or_else(|| anyhow::anyhow!("the system has no window for it"))?;
     native.float();
+    log::debug!("overlay: it floats");
     native.passes(true);
     let place = cover(&screen);
     native.place(place);
+    log::debug!("overlay: it covers {place:?}, {:?}", native.area());
     // Its scale became that of its screen, and its size with it.
     if native.area() != Some(place) {
         native.place(place);

@@ -254,6 +254,9 @@ pub struct Setup {
     /// The session's options to set, in order, each with its value. They
     /// are set before the agent is given anything.
     pub options: Vec<(String, String)>,
+    /// The conversation to take up again, by the id the agent gave it. A new
+    /// one is started when it can't be.
+    pub resumes: Option<String>,
 }
 
 /// What the user is asked by the agent itself, through its protocol: the

@@ -30,7 +30,7 @@ fn main() {
     }
     let mut arguments = std::env::args().skip(1);
     let mut place = || arguments.next().expect("the folder of the models, then of the agents").into();
-    let places = Places { models: place(), agents: place() };
+    let places = Places { models: place(), agents: place(), resumes: None };
     let settings = Settings { folder: Some(std::env::temp_dir()), ..Default::default() };
     let (changed, changes) = std::sync::mpsc::channel();
     let engine = Engine::start(settings, String::new(), places, false, None, move || {

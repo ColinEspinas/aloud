@@ -46,6 +46,9 @@ const AUTH_REQUIRED: i64 = -32000;
 enum Asked {
     Initialize,
     NewSession,
+    /// The session taken up again, and what a new one is started with when
+    /// it can't be.
+    Resumes(String, Value),
     Prompt,
     /// What the user said during a turn.
     Steer(String),
@@ -76,6 +79,8 @@ pub struct Acp {
     requests: Vec<(u64, Asked)>,
     /// The session, once the agent made it.
     session: Option<String>,
+    /// The one to take up again.
+    resumes: Option<String>,
     /// The options still to be set before the agent is given a message.
     to_set: VecDeque<(String, String)>,
     /// The session is there, its options set.
@@ -112,6 +117,7 @@ impl Acp {
             next_id: 0,
             requests: Vec::new(),
             session: None,
+            resumes: setup.resumes.clone(),
             to_set: setup.options.iter().cloned().collect(),
             settled: false,
             waiting: Vec::new(),
@@ -247,6 +253,17 @@ impl Acp {
                         replies: Vec::new(),
                     };
                 }
+                Asked::Resumes(_, params) => {
+                    log::warn!(
+                        "agents: {} couldn't take up the conversation: {}",
+                        self.kind.name(),
+                        error.get("message").and_then(Value::as_str).unwrap_or("")
+                    );
+                    return Reading {
+                        events: Vec::new(),
+                        replies: vec![self.request(Asked::NewSession, "session/new", params)],
+                    };
+                }
                 Asked::Initialize => format!(
                     "{} couldn't start: {}",
                     self.kind.name(),
@@ -317,14 +334,30 @@ impl Acp {
                     });
                 }
                 let logins = logins_of(result.get("authMethods"));
+                let takes_up = result
+                    .pointer("/agentCapabilities/sessionCapabilities/resume")
+                    .is_some_and(|takes| !takes.is_null());
+                let asks = match self.resumes.take().filter(|_| takes_up) {
+                    Some(session) => {
+                        let new = params.clone();
+                        params["sessionId"] = json!(session);
+                        self.request(Asked::Resumes(session, new), "session/resume", params)
+                    }
+                    None => self.request(Asked::NewSession, "session/new", params),
+                };
                 Reading {
                     events: if logins.is_empty() {
                         Vec::new()
                     } else {
                         vec![Event::Logins(logins)]
                     },
-                    replies: vec![self.request(Asked::NewSession, "session/new", params)],
+                    replies: vec![asks],
                 }
+            }
+            Asked::Resumes(session, _) => {
+                log::info!("agents: {} took up the conversation", self.kind.name());
+                self.session = Some(session);
+                self.settle_with(session_options(result))
             }
             Asked::NewSession => {
                 let Some(session) = result.get("sessionId").and_then(Value::as_str) else {

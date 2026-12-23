@@ -435,6 +435,7 @@ fn tried(arguments: std::iter::Skip<std::env::Args>) {
     let places = Places {
         models: next().into(),
         agents: next().into(),
+        resumes: std::env::var("RESUMES").ok(),
     };
     let page = Arc::new(Page::open(&next(), &next()));
     let mut settings = Settings {

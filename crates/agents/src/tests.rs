@@ -99,6 +99,7 @@ fn setup(folder: &Path) -> Setup {
         instructions: "Your words are spoken aloud.".into(),
         servers: vec![json!({ "name": "screen", "command": "/apps/screen", "args": [], "env": [] })],
         options: Vec::new(),
+        resumes: None,
     }
 }
 
@@ -977,4 +978,41 @@ fn what_the_program_says_is_not_the_agent_s_words() {
     assert!(opened["params"]["clientCapabilities"]["session"]["notices"].is_object());
     let told = update(json!({ "sessionUpdate": "notice", "severity": "info", "title": "Connected" }));
     assert_eq!(acp.read(&told.to_string()).events, []);
+}
+
+#[test]
+fn a_conversation_is_taken_up_again() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let resumes = Setup { resumes: Some("s7".into()), ..setup(folder.path()) };
+    let able = json!({ "protocolVersion": 1, "agentCapabilities": {
+        "sessionCapabilities": { "resume": {}, "systemPrompt": {} }
+    } });
+    let mut acp = acp::Acp::new(AgentKind::ClaudeCode, &resumes);
+    acp.open();
+    let asked = acp.read(&answer(&json!(0), able.clone()).to_string()).replies;
+    let line: Value = serde_json::from_str(&asked[0]).expect("JSON");
+    assert_eq!(line["method"], "session/resume");
+    assert_eq!(line["params"]["sessionId"], "s7");
+    assert_eq!(line["params"]["systemPrompt"]["mode"], "append");
+    assert!(acp.read(&answer(&json!(1), json!({})).to_string()).events.contains(&Event::Ready));
+    let given: Value = serde_json::from_str(&acp.prompt("Go on".into())[0]).expect("JSON");
+    assert_eq!(given["params"]["sessionId"], "s7");
+
+    // Gone, a new one is started, as it would have been.
+    let mut acp = acp::Acp::new(AgentKind::ClaudeCode, &resumes);
+    acp.open();
+    acp.read(&answer(&json!(0), able).to_string());
+    let refused = json!({ "jsonrpc": "2.0", "id": 1, "error": { "code": -32002, "message": "gone" } });
+    let reading = acp.read(&refused.to_string());
+    assert_eq!(reading.events, []);
+    let line: Value = serde_json::from_str(&reading.replies[0]).expect("JSON");
+    assert_eq!(line["method"], "session/new");
+    assert_eq!(line["params"].get("sessionId"), None);
+    assert_eq!(line["params"]["systemPrompt"]["mode"], "append");
+
+    // One that can't take any up isn't asked to.
+    let mut acp = acp::Acp::new(AgentKind::ClaudeCode, &resumes);
+    acp.open();
+    let asked = acp.read(r#"{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1}}"#).replies;
+    assert!(asked[0].contains("session/new"));
 }
