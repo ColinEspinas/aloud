@@ -2,6 +2,8 @@
 //! be checked with no microphone, voice or agent.
 
 mod film;
+#[cfg(target_os = "macos")]
+mod held;
 mod writing;
 
 pub use writing::tried as written;
@@ -337,20 +339,6 @@ async fn write<V: Render>(
     Ok(())
 }
 
-/// Sleeps a little again and again, and tells when it is woken late: what
-/// the system does to the threads that only listen and talk.
-fn asleep() {
-    let long = std::time::Duration::from_millis(40);
-    loop {
-        let due = std::time::Instant::now() + long;
-        std::thread::sleep(long);
-        let late = due.elapsed();
-        if late > std::time::Duration::from_millis(250) {
-            log::info!("thread: held up for {} ms", late.as_millis());
-        }
-    }
-}
-
 /// The windows as the user has them, for a few seconds, with nothing that
 /// listens nor acts: the agent works, draws, answers beside things, then all
 /// of it leaves.
@@ -360,8 +348,9 @@ pub fn live(seconds: u64) {
         .run(move |cx| {
             fndn::init(cx);
             crate::awake::stay(cx);
-            if std::env::var("ALOUD_AWAKE").is_ok_and(|how| how.contains("thread")) {
-                std::thread::spawn(asleep);
+            #[cfg(target_os = "macos")]
+            if let Ok(how) = std::env::var("ALOUD_HELD") {
+                held::watch(how, cx);
             }
             cx.set_quit_mode(QuitMode::Explicit);
             let home = cx.new(|_| Home::still(Settings::default(), Shown::default()));

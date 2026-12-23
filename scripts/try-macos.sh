@@ -65,37 +65,29 @@ if cargo build --release -p aloud --features pictures,gpui_platform/test-support
         sleep 0.3
     done
     kill "$looks" 2> /dev/null
-    # And with nothing else asked of the computer. macOS keeps back the timers
-    # of what the user isn't in: with none of what is done about it, with each
-    # part of it, then with it all, started from here and as the user does.
+    # And with nothing else asked of the computer: where it is when the
+    # thread of the windows doesn't do what it is given, and what helps.
     looks_app="$root/trial-looks/Aloud looks.app"
     mkdir -p "$root/trial-looks"
     cp -R "$root/dist/Aloud.app" "$looks_app"
     cp target/release/aloud "$looks_app/Contents/MacOS/aloud"
     plutil -replace CFBundleIdentifier -string com.colinespinas.aloud.looks "$looks_app/Contents/Info.plist"
     codesign --force --sign - "$looks_app"
-    for how in here-none here-none-thread here-told here-told-pressing here-strict \
-        here-all-1 here-all-2 here-all-3 here-all-thread \
-        opened-none-1 opened-none-2 opened-all-1 opened-all-2 opened-all-3; do
+    for how in here-sample-1 here-sample-2 here-sample-3 here-wakes-1 here-wakes-2 \
+        here-gives-1 here-gives-2 here-empties-1 here-empties-2 \
+        opened-watches-1 opened-empties-1 opened-empties-2; do
         said="$root/trial/again-$how.txt"
+        with="${how#*-}"
         case "$how" in
-            *-all*) with="told pressing strict" ;;
-            *) with="${how#*-}" ;;
-        esac
-        case "$how" in *thread) with="$with thread" ;; esac
-        case "$how" in
-            here-*) ALOUD_AWAKE="$with" ALOUD_LOG=debug target/release/aloud --live 9 > "$said" 2>&1 & ;;
-            *) open -n --env ALOUD_AWAKE="$with" --env ALOUD_LOG=debug \
+            here-*) ALOUD_HELD="$with" ALOUD_LOG=debug target/release/aloud --live 9 > "$said" 2>&1 & ;;
+            *) open -n --env ALOUD_HELD="$with" --env ALOUD_LOG=debug \
                 --stdout "$said" --stderr "$said" "$looks_app" --args --live 9 ;;
         esac
-        sleep 6
-        looks="$(pgrep -f -- '--live 9' | head -1)"
-        sudo -n taskinfo "$looks" > "$root/trial/again-$how-task.txt" 2>&1
-        screencapture -x -t jpg "$root/trial/again-$how.jpg"
-        sleep 6
+        sleep 13
         looks="$(pgrep -f -- '--live 9' | head -1)"
         [ -n "$looks" ] && kill "$looks" && echo "it had to be stopped" >> "$said"
-        echo "$how: $(grep -c ' step ' "$said") steps of 8, held up:$(grep -o '[a-z]*: held up for [0-9]*' "$said" | sed 's/: held up for / /' | tr '\n' ',')"
+        echo "$how: $(grep -c ' step ' "$said") steps of 8"
+        grep -o 'queue: .*' "$said"
     done
     echo "photographed: $(grep -c ' step ' trial/looks.txt) steps, held up $(grep -c 'held up' trial/looks.txt) times"
 else
