@@ -3,7 +3,10 @@
 //! keys.
 
 use super::{Happens, Key, Press, Presses};
-use crate::macos::OURS;
+use crate::{
+    access::{self, Need},
+    macos::OURS,
+};
 use objc2_core_foundation::{
     CFMachPort, CFRetained, CFRunLoop, CFRunLoopSource, kCFRunLoopCommonModes,
     kCFRunLoopDefaultMode,
@@ -186,6 +189,10 @@ struct Tap {
 
 impl Tap {
     fn new(here: &CFRetained<CFRunLoop>, watched: &RefCell<Watched>) -> Option<Self> {
+        // macOS would ask the user by itself, before they know what for.
+        if !access::has(Need::Acting) {
+            return None;
+        }
         let wanted = [
             CGEventType::FlagsChanged,
             CGEventType::KeyDown,

@@ -108,7 +108,7 @@ impl Running {
 
     /// Whether it answers in writing.
     pub(super) fn writes(&self) -> bool {
-        self.settings.writes || self.is_among_others()
+        self.settings.writes || self.is_among_others() || self.is_by_hand()
     }
 
     /// The settings the agent is to answer by.
@@ -117,6 +117,11 @@ impl Running {
     }
 
     pub(super) fn mutes(&mut self, muted: bool) {
+        // They want to be heard after all: the system has to let them.
+        if !muted && self.is_by_hand() {
+            self.opens_ear(Instant::now());
+            return;
+        }
         self.next.muted = muted;
         self.talk.muted(muted);
         self.hear(Listen::Muted(self.is_deaf()));

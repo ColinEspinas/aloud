@@ -18,6 +18,7 @@ pub use places::{
 };
 
 use crate::{
+    access::Need,
     command::{self, Shell},
     machine::Element,
     reading,
@@ -49,6 +50,11 @@ pub enum Question {
     /// The window with this title brought to the front: the step isn't done
     /// behind the others.
     Front(String),
+    /// What the system asks the user too: the step can't be done before they
+    /// allow it. With the program in front.
+    Allow(Need, String),
+    /// They did, and it counts once the application has started again.
+    StartAgain,
 }
 
 /// The words of `text`, in lower case, without what can't be seen.

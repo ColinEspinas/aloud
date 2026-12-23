@@ -67,6 +67,7 @@ impl Running {
 
     /// Has `task` done in the window called `window`, by an agent of its own.
     fn begins_behind(&mut self, window: &str, name: String, task: String) -> Result<(), &'static str> {
+        self.may_use_windows()?;
         let frames = self.machine.as_ref().map(|machine| machine.frames()).unwrap_or_default();
         let window = machine::named(&frames, window)
             .ok_or("there is no such window: go by the titles given with the screen")?
@@ -133,8 +134,8 @@ impl Running {
             self.talk.acts(false);
         }
         match wrote {
-            // They see them.
-            Wrote::Whole => {}
+            // They see them, or were told why not.
+            Wrote::Whole | Wrote::Refused => {}
             Wrote::Nowhere => self.answers_with(
                 "Put your cursor where it goes, and say it again.",
                 "Mettez votre curseur au bon endroit, et redites-le.",
@@ -160,7 +161,7 @@ impl Running {
         }
     }
 
-    fn answers_with(&mut self, english: &str, french: &str) {
+    pub(super) fn answers_with(&mut self, english: &str, french: &str) {
         let text = self.words().pick(english, french);
         self.says_itself(text);
         self.tells(text.into(), None);

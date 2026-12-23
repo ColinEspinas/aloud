@@ -21,6 +21,7 @@ mod reading;
 pub(crate) use hands::OURS;
 
 use crate::{
+    access::{self, Lets, Need},
     machine::{
         Area, Button, Chord, Display, Done, Element, Frame, Hands, Handling, Machine, Modifier,
         Pixels, Point, Selected, Stacked,
@@ -93,6 +94,18 @@ fn on_main<T: Send + 'static>(
 }
 
 impl Machine for Computer {
+    fn lets(&self, need: Need) -> Lets {
+        access::lets(need)
+    }
+
+    fn will_let(&self, need: Need) -> bool {
+        access::will(need)
+    }
+
+    fn has_asked(&self, need: Need) {
+        access::bring(need);
+    }
+
     fn displays(&self) -> Vec<Display> {
         capture::displays()
     }

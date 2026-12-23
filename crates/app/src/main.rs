@@ -74,7 +74,7 @@ impl log::Log for Log {
 
 fn main() -> ExitCode {
     // Asked by the one that runs, which can't know it of itself.
-    if std::env::args().nth(1).is_some_and(|argument| argument == permissions::SEES) {
+    if std::env::args().nth(1).is_some_and(|argument| argument == screen::access::SEES) {
         return permissions::sees();
     }
     let level = match std::env::var("ALOUD_LOG").as_deref() {
@@ -191,11 +191,11 @@ fn main() -> ExitCode {
         home::apply_theme(&settings, cx);
         #[cfg(target_os = "macos")]
         menus::first(settings.manner.language, cx);
-        // Nothing is heard nor seen before the user allows it.
-        if screen::access::ASKED && !start.silent && permissions::wait(&start.folder) {
-            let (folder, language) = (start.folder.clone(), settings.manner.language);
+        // What is allowed where it is now would be lost by the next start.
+        if screen::access::ASKED && !start.silent && permissions::wait() {
+            let language = settings.manner.language;
             let begins = Box::new(move |cx: &mut App| begin(&start, settings, cx));
-            permissions::open(folder, language, Some(begins), cx);
+            permissions::open(language, Some(begins), cx);
             return;
         }
         begin(&start, settings, cx);

@@ -404,7 +404,7 @@ impl Pill {
         } else {
             language.pick("What do you want done?", "Que voulez-vous faire ?")
         };
-        self.composer.update(cx, |composer, cx| composer.set_placeholder(asks, cx));
+        self.composer.update(cx, |composer, cx| composer.set_placeholder(words::hint(asks), cx));
         let focus = self.composer.focus_handle(cx);
         if live && self.lost(window, cx) {
             window.focus(&focus, cx);

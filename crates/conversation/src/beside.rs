@@ -498,6 +498,9 @@ impl Work {
             }
             // Its places are those of its window: none is shown on the screen.
             Of::Pointer(..) | Of::Pressed | Of::Marks(_) | Of::Yielding(_) | Of::Stopped
+            // It only begins with what the user allowed, and has nothing more
+            // asked.
+            | Of::Awaits(_) | Of::Without(_) | Of::StartsAgain
             // Nobody writes in it but this one.
             | Of::Wrote(_)
             | Of::Teaches(_)

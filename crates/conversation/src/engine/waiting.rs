@@ -108,6 +108,9 @@ pub fn hour(at: SystemTime) -> String {
 impl Running {
     /// The user is told `say` once this has come.
     pub(super) fn tells_when(&mut self, awaited: Awaited, say: String) -> Result<(), &'static str> {
+        if matches!(awaited, Awaited::Window(..)) {
+            self.may_use_windows()?;
+        }
         let what: Waited = awaited.into();
         let say = if say.trim().is_empty() { waits::says(&what, self.words()) } else { say };
         self.waits_for(Kept { say, what })

@@ -2,11 +2,13 @@
 //! and numbers of what is in the window in front.
 
 use crate::{
+    access::{Allowed, Lets, Need},
     given::{self, News},
     machine::{Area, BEFORE, Display, Done, Element, Frame, Machine, Pixels, Point, Selected, Trouble},
     picture::{self, Jpeg, Sharpness, Sight},
     quiet::{self, Quiet},
     reading::{self, Reader},
+    risk,
     script::Target,
 };
 use std::{
@@ -28,6 +30,34 @@ const WINDOWS: usize = 12;
 const WOKEN: Duration = Duration::from_millis(120);
 /// An element that moved less than this is the same one.
 const NEAR: i32 = 48;
+
+/// How many letters of a window stand for its picture: about as much as one
+/// weighs.
+const WRITTEN: usize = 4000;
+
+/// What the agent is told while the user hasn't allowed all it needs, and once
+/// they said no.
+const NOTHING_YET: &str = "You see no more of it yet: the first step that needs it has the user asked, and is then done. When what they say could be about what is in front of them, as \u{201c}answer this\u{201d}, \u{201c}what is this\u{201d} or \u{201c}turn it on\u{201d} may be, write /look before anything else, rather than guess, do it elsewhere, ask what they mean or say that you can't see.";
+const NO_PICTURE_YET: &str = "There is no picture of it yet, only what it names and what is written in it. When that isn't enough, as for a photo, a drawing or how something looks, write /look: the user is asked to let you see it.";
+const ONLY_THE_PICTURE_YET: &str = "What is in it has no numbers yet: a step that presses, types or reads the window has the user asked for it, and is then done.";
+const NOT_THE_WINDOWS: &str = "The user doesn't let you read their windows, press or type in this conversation. Don't ask for it, nor write such steps: go by what you have and what they tell you, and say how to do it.";
+const NOR_THE_SCREEN_YET: &str = " If nothing else will do, /look asks them to let you see the screen.";
+const NOT_THE_SCREEN: &str = "The user doesn't let you see the screen in this conversation, only what it names and what is written in it. Don't ask for it: go by that and by what they tell you.";
+const NOTHING: &str = "The user doesn't let you see or use their screen in this conversation. Don't ask for it, nor write steps for it: go by what they tell you, and say how to do it.";
+
+/// What there is to say of what they allowed, if anything.
+fn allows(allowed: Allowed) -> Option<String> {
+    Some(match (allowed.acting, allowed.screen) {
+        (Lets::Yes, Lets::Yes) => return None,
+        (Lets::NotYet, Lets::NotYet | Lets::No) => NOTHING_YET.into(),
+        (Lets::Yes, Lets::NotYet) => NO_PICTURE_YET.into(),
+        (Lets::Yes, Lets::No) => NOT_THE_SCREEN.into(),
+        (Lets::NotYet, Lets::Yes) => ONLY_THE_PICTURE_YET.into(),
+        (Lets::No, Lets::Yes) => NOT_THE_WINDOWS.into(),
+        (Lets::No, Lets::NotYet) => format!("{NOT_THE_WINDOWS}{NOR_THE_SCREEN_YET}"),
+        (Lets::No, Lets::No) => NOTHING.into(),
+    })
+}
 
 /// An element, by the number the agent knows it by.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,9 +91,20 @@ pub struct View {
     pub quiet: Option<Quiet>,
     /// Why the window says nothing of what is in it.
     pub silent: Option<Trouble>,
+    /// What the user let be seen of it.
+    pub allowed: Allowed,
+    /// What is written in the window in front, for want of a picture, and
+    /// whether the agent was told it already.
+    pub words: Option<Arc<str>>,
+    pub words_known: bool,
 }
 
 impl View {
+    /// Whether nothing of what is there was seen: a place on it is a guess.
+    pub fn is_blind(&self) -> bool {
+        self.allowed.screen != Lets::Yes && self.elements.is_empty()
+    }
+
     /// Where on the desktop `target` is, and what it is.
     pub fn find(&self, target: Target) -> Done<(Area, Option<&Element>)> {
         match target {
@@ -179,8 +220,30 @@ impl View {
                 .collect();
             let _ = writeln!(told, "other windows: {}", others.join("; "));
         }
-        if self.elements.is_empty() {
-            told.push_str("This window doesn't name what is in it: go by the picture.\n");
+        match self.allowed {
+            _ if !self.elements.is_empty() => {}
+            Allowed { screen: Lets::Yes, .. } => {
+                told.push_str("This window doesn't name what is in it: go by the picture.\n");
+            }
+            Allowed { acting: Lets::Yes, .. } => told.push_str("This window doesn't name what is in it.\n"),
+            _ => {}
+        }
+        if let Some(allows) = allows(self.allowed) {
+            let _ = writeln!(told, "{allows}");
+        }
+        match &self.words {
+            Some(_) if self.words_known => told.push_str("What is written in it is as you were last told.\n"),
+            Some(words) => {
+                let more = words.chars().count().saturating_sub(WRITTEN);
+                // What is run in a terminal last is at its end.
+                let last = self.front.as_ref().is_some_and(|front| risk::is_terminal(&front.program));
+                let lines: Vec<String> = clipped(words, WRITTEN, last).lines().map(|line| harmless(line, WRITTEN)).collect();
+                let _ = writeln!(told, "<text>\n{}\n</text>", lines.join("\n"));
+                if more > 0 {
+                    let _ = writeln!(told, "and {more} more characters: /read gives them all.");
+                }
+            }
+            None => {}
         }
         if self.elements.iter().any(|one| one.element.role == reading::ROLE) {
             told.push_str("It says little of what is in it: the words were read in the picture, and may be of a button, a tab or a text.\n");
@@ -219,6 +282,15 @@ impl View {
             })
             .collect()
     }
+}
+
+/// The first `most` letters of `text`, or the `last`.
+fn clipped(text: &str, most: usize, last: bool) -> &str {
+    if last {
+        let from = most.checked_sub(1).and_then(|most| text.char_indices().nth_back(most));
+        return from.map_or(text, |(at, _)| &text[at..]);
+    }
+    text.char_indices().nth(most).map_or(text, |(at, _)| &text[..at])
 }
 
 fn named(frame: &Frame) -> String {
@@ -305,6 +377,9 @@ impl Looker {
         taken: Option<Pixels>,
     ) -> Done<View> {
         let start = Instant::now();
+        let allowed = Allowed { acting: machine.lets(Need::Acting), screen: machine.lets(Need::Screen) };
+        // Without a picture, what the windows say is seen all the same.
+        let wanted = Wanted { picture: wanted.picture && allowed.screen == Lets::Yes, ..wanted };
         let displays = machine.displays();
         let frames = machine.frames();
         let pointer = machine.pointer();
@@ -316,18 +391,21 @@ impl Looker {
         let sight = Sight::of(display.area, wanted.sharpness);
         // Both at once: each waits for another program.
         let shared = OnceLock::new();
-        let (elements, selected, picture, quiet) = std::thread::scope(|scope| {
+        let (elements, selected, words, picture, quiet) = std::thread::scope(|scope| {
             let reading = scope.spawn(|| {
                 let Some(front) = &front else {
-                    return (Vec::new(), None);
+                    return (Vec::new(), None, None);
                 };
                 let mut elements = machine.elements(front.id, display.area);
-                if elements.is_empty() {
+                if elements.is_empty() && allowed.acting == Lets::Yes {
                     // Some only begin to say it once they are asked.
                     std::thread::sleep(WOKEN);
                     elements = machine.elements(front.id, display.area);
                 }
-                (elements, machine.selected(front.id))
+                let words = (allowed.acting == Lets::Yes && allowed.screen != Lets::Yes)
+                    .then(|| written(machine, front.id))
+                    .flatten();
+                (elements, machine.selected(front.id), words)
             });
             // Of another screen, they are of no use.
             let taken = taken.filter(|pixels| {
@@ -354,7 +432,7 @@ impl Looker {
                     Err(why) => Err(why.clone()),
                 })
             });
-            let (mut elements, selected) = reading.join().unwrap_or_default();
+            let (mut elements, selected, words) = reading.join().unwrap_or_default();
             let (told, named) = (start.elapsed(), elements.len());
             if let Some(front) = &front {
                 let pixels = taken.as_ref().ok().and_then(Option::as_ref);
@@ -368,7 +446,7 @@ impl Looker {
                 start.elapsed() - told
             );
             let gone = || Some(Err(Trouble("The picture failed.".into())));
-            (elements, selected, made.join().unwrap_or_else(|_| gone()), quiet)
+            (elements, selected, words, made.join().unwrap_or_else(|_| gone()), quiet)
         });
         let read = start.elapsed();
         let left_out = elements.len().saturating_sub(MOST);
@@ -382,6 +460,9 @@ impl Looker {
                 .map_or(0, |picture| picture.bytes.len() / 1024)
         );
         Ok(View {
+            allowed,
+            words,
+            words_known: false,
             silent: machine.silent(),
             taken: Instant::now(),
             sight,
@@ -486,13 +567,20 @@ impl Looker {
     }
 }
 
+/// What is written in the window `id`, a line under the other.
+pub(crate) fn written(machine: &dyn Machine, id: isize) -> Option<Arc<str>> {
+    let text = machine.text(id);
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+    (!lines.is_empty()).then(|| lines.join("\n").into())
+}
+
 fn on(displays: &[Display], point: Point) -> Option<usize> {
     displays.iter().position(|display| display.area.has(point))
 }
 
 /// The elements worth giving, as many as can be: those without a name and
 /// that hold nothing come last.
-fn chosen(elements: Vec<Element>) -> Vec<Element> {
+pub(crate) fn chosen(elements: Vec<Element>) -> Vec<Element> {
     let mut chosen: Vec<Element> = Vec::with_capacity(elements.len().min(MOST));
     let named = |element: &Element| !element.name.is_empty() || element.role == "field";
     for wanted in [true, false] {

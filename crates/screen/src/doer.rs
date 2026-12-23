@@ -13,6 +13,7 @@
 //!   them or to write others.
 
 use crate::{
+    access::{Allowed, Lets, Need},
     change::{BLOCK, CARET, Change, Trace, Watching},
     dragging,
     follow::Drawings,
@@ -40,7 +41,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod allowing;
 mod teaching;
+
+pub use allowing::Without;
 
 fn lock<T>(what: &Mutex<T>) -> MutexGuard<'_, T> {
     what.lock().unwrap_or_else(PoisonError::into_inner)
@@ -61,6 +65,10 @@ pub enum Doing {
     Moving,
     Showing,
     Waiting,
+    /// The user is allowing this in the system.
+    Allowing(Need),
+    /// The system offers them to start the application again, for that.
+    Reopening,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -96,6 +104,13 @@ pub enum Happened {
     Finished(Box<Outcome>),
     /// The user pressed Escape twice.
     Stopped,
+    /// What is under way waits for them to allow this in the system, or for
+    /// nothing any more. The application may end meanwhile, and start again.
+    Awaits(Option<Need>),
+    /// They said no: this is what goes on without it.
+    Without(Without),
+    /// They want the application to start again.
+    StartsAgain,
 }
 
 /// What came of the user's own words.
@@ -104,6 +119,8 @@ pub enum Wrote {
     Whole,
     /// Their cursor isn't where something can be written.
     Nowhere,
+    /// They didn't let it be, and were told so.
+    Refused,
     /// Not all of it, or none.
     Not,
 }
@@ -194,6 +211,8 @@ enum Order {
     Given(Instant),
     /// It remembers none of what it was given.
     Forgotten,
+    /// Another conversation begins.
+    Anew,
 }
 
 #[derive(Default)]
@@ -271,6 +290,9 @@ impl Doer {
                     line: None,
                     watching: false,
                     yielding: false,
+                    refused: Vec::new(),
+                    agreed_to: Vec::new(),
+                    no: false,
                 }
                 .run(&given);
             })?;
@@ -395,6 +417,12 @@ impl Doer {
     pub fn forgotten(&self) {
         self.give(Order::Forgotten);
     }
+
+    /// Another conversation begins: what the user said no to in the one before
+    /// may be asked again.
+    pub fn anew(&self) {
+        self.give(Order::Anew);
+    }
 }
 
 /// Why a step isn't done.
@@ -491,6 +519,13 @@ struct Working {
     line: Option<isize>,
     watching: bool,
     yielding: bool,
+    /// What the user said no to in this conversation, of what the system asks
+    /// them, and what they said yes to for what they asked: they may be
+    /// allowing it still.
+    refused: Vec<Need>,
+    agreed_to: Vec<Need>,
+    /// They said no to some of it since they asked for something.
+    no: bool,
 }
 
 /// What the agent wrote on the line of a terminal, and Enter would run.
@@ -644,6 +679,8 @@ impl Working {
                     self.wrote = false;
                     self.batch = Batch::default();
                     self.left.clear();
+                    self.agreed_to.clear();
+                    self.no = false;
                     self.looker.choose(None);
                     self.drawings.clear();
                     self.watch(true);
@@ -653,6 +690,7 @@ impl Working {
                     self.agreed = None;
                     self.rounds = 0;
                     self.same = 0;
+                    self.no = false;
                     self.before.clear();
                     self.watch(true);
                 }
@@ -692,6 +730,11 @@ impl Working {
                 Order::Forgotten => {
                     self.looked = None;
                     self.given = Given::default();
+                }
+                Order::Anew => {
+                    self.refused.clear();
+                    self.agreed_to.clear();
+                    self.no = false;
                 }
             }
         }
@@ -834,6 +877,7 @@ impl Working {
     }
 
     fn step(&mut self, step: Step, round: u64) -> Result<(), Not> {
+        self.allows(&step, round)?;
         if step.acts() {
             if let Some(pressed) = self.pressed.take() {
                 self.wait(PRESSES.saturating_sub(pressed.elapsed()), round)?;
@@ -1016,6 +1060,9 @@ impl Working {
         let Some(view) = &self.view else {
             return failed("the screen wasn't seen yet: /look first");
         };
+        if view.is_blind() {
+            return failed("you haven't seen what is there: /look first");
+        }
         let (area, element) = view.find(target)?;
         if let Some(element) = element
             && !element.enabled
@@ -1262,6 +1309,9 @@ impl Working {
                 Question::Password => "before a password",
                 Question::Run(_) => "before running a file",
                 Question::Front(_) => "before bringing its window up",
+                Question::Allow(Need::Screen, _) => "to see the screen",
+                Question::Allow(..) => "to use the windows",
+                Question::StartAgain => "before starting again",
             }
         );
         // One given to something else.
@@ -1596,6 +1646,11 @@ impl Working {
 
     /// Writes the user's own `text` where their cursor is.
     fn writes(&mut self, text: &str, round: u64) -> Wrote {
+        match self.needs(Need::Acting, Without::Writing, round) {
+            Ok(()) => {}
+            Err(Not::Failed(_)) => return Wrote::Refused,
+            Err(_) => return Wrote::Not,
+        }
         self.machine.give_way();
         let desk = self.desk();
         let there = desk.front.as_ref().and_then(|front| self.machine.selected(front.id));
@@ -1945,6 +2000,8 @@ impl Working {
         let start = Instant::now();
         let kept = self.view.as_ref().filter(|view| {
             view.taken.elapsed() < FRESH
+                // More of it may be seen now.
+                && view.allowed == self.allowed()
                 && view.part.is_none()
                 // One that said nothing may only have begun to.
                 && !view.elements.is_empty()
@@ -2016,8 +2073,11 @@ impl Working {
             let sight = Sight::of(area, sharpness);
             view.picture = Some(Arc::new(picture::take(&*self.machine, &sight, Some(part))?));
         }
+        view.allowed = self.allowed();
         view.news = news;
-        view.known = self.given.lines(view.front.as_ref().map(|front| front.id));
+        let window = view.front.as_ref().map(|front| front.id);
+        view.known = self.given.lines(window);
+        view.words_known = self.given.has(window, view.words.as_ref());
         self.trace = trace.or_else(|| self.sampled(view.sight.area).map(|taken| taken.0));
         if let Look::Closer(from, to) = look
             && pictures
@@ -2059,7 +2119,13 @@ impl Working {
         } else {
             None
         };
-        let changed = settled.as_ref().is_none_or(|(changed, ..)| *changed);
+        let changed = match &settled {
+            Some((changed, ..)) => *changed,
+            None if batch.acted && self.goes_by_words() => {
+                self.settles_in_words(batch.opened, round).ok()?
+            }
+            None => true,
+        };
         let taken = settled.map(|(_, trace, pixels)| (trace, pixels));
         let mut told = String::new();
         if aside {
@@ -2086,7 +2152,14 @@ impl Working {
             self.given.unseen();
         }
         let view = match self.look(batch.look.unwrap_or_default(), taken) {
-            Ok(view) => view,
+            Ok(mut view) => {
+                // One that asks to see it isn't told that it knows.
+                view.words_known &= batch.look.is_none();
+                if read.is_some() {
+                    view.words = None;
+                }
+                view
+            }
             Err(why) => {
                 // It can't go on without seeing.
                 log::warn!("screen: {why}");

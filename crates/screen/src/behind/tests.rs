@@ -1,5 +1,6 @@
 use super::*;
 use crate::{
+    access::{Allowed, Lets, Need},
     doer::{Doer, Happened, Manners, Outcome, Pace},
     leave::Request,
     machine::NEEDS_FRONT,
@@ -27,6 +28,8 @@ struct Of {
     asleep: bool,
     /// What it doesn't take from behind, by how it is written down.
     refuses: Option<&'static str>,
+    /// What the user lets be done of the computer.
+    allowed: Allowed,
     book: Book,
 }
 
@@ -139,6 +142,10 @@ impl Whole {
 }
 
 impl Machine for Whole {
+    fn lets(&self, need: Need) -> Lets {
+        let allowed = lock(&self.0.0).allowed;
+        if need == Need::Screen { allowed.screen } else { allowed.acting }
+    }
     fn displays(&self) -> Vec<Display> {
         Vec::new()
     }
@@ -576,6 +583,15 @@ fn the_screen_is_kept_on_until_the_work_is_over() {
     lamp.stays(keep);
     drop(lamp);
     kept((1, 1));
+}
+
+#[test]
+fn nothing_more_is_asked_of_the_user_from_behind() {
+    let (window, behind, _) = a_window();
+    assert_eq!((behind.lets(Need::Acting), behind.lets(Need::Screen)), (Lets::Yes, Lets::Yes));
+    lock(&window.0).allowed.screen = Lets::NotYet;
+    // It goes by the words: the application would start again in its middle.
+    assert_eq!((behind.lets(Need::Acting), behind.lets(Need::Screen)), (Lets::Yes, Lets::No));
 }
 
 #[test]

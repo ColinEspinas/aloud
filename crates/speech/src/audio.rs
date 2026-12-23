@@ -76,6 +76,8 @@ fn named(device: &cpal::Device) -> Option<Device> {
 pub struct Chosen {
     pub microphone: Option<String>,
     pub speakers: Option<String>,
+    /// The microphone isn't to be opened: the user hasn't let it be.
+    pub deaf: bool,
 }
 
 /// What is waiting to be played, at the rate of the speakers.
@@ -102,21 +104,23 @@ struct Queue {
     apart: f32,
     /// All of the sound was given.
     whole: bool,
-    /// It stopped in the middle of a word, for want of more: for how many
-    /// samples what came since has waited.
-    late: Option<usize>,
+    /// It stopped in the middle of a word, for want of more, or begins: for
+    /// how many samples what came since has waited, and may at most.
+    late: Option<(usize, usize)>,
+    /// How long what begins may wait, in milliseconds, for enough to be there.
+    leads: usize,
 }
 
 impl Queue {
     /// Whether what waits is kept until there is more of it: a voice that
     /// was late would be again at once.
     fn holds(&mut self) -> bool {
-        let Some(waited) = &mut self.late else {
+        let Some((waited, most)) = &mut self.late else {
             return false;
         };
         *waited += usize::from(!self.samples.is_empty());
         let enough = self.rate as usize * AHEAD / 1000;
-        if self.whole || self.samples.len() >= enough || *waited >= enough {
+        if self.whole || self.samples.len() >= enough || *waited >= *most {
             self.late = None;
         }
         self.late.is_some()
@@ -157,7 +161,7 @@ impl Queue {
             self.sounding = !self.sounding;
             parts = true;
             if !self.sounding && !self.paused && !self.whole && self.lately > QUIET {
-                self.late = Some(0);
+                self.late = Some((0, self.rate as usize * AHEAD / 1000));
             }
         }
         let sample = sample.unwrap_or_default();
@@ -187,6 +191,7 @@ impl Default for Queue {
             apart: 0.0,
             whole: true,
             late: None,
+            leads: 0,
         }
     }
 }
@@ -260,6 +265,13 @@ impl Player {
         self.add(&bringing.bring(samples, rate, to), false);
     }
 
+    /// What begins from now on waits that long at most, for more of it to be
+    /// there: a voice that is made hardly faster than it is said would stop
+    /// in its first word when the computer is busy.
+    pub fn leads(&self, by: Duration) {
+        self.queue().leads = by.as_millis() as usize;
+    }
+
     /// All of the sound was given.
     pub fn finish(&self) {
         let rest = self.bringing().rest();
@@ -271,6 +283,9 @@ impl Player {
         queue.whole = whole;
         if queue.deaf || samples.is_empty() {
             return;
+        }
+        if queue.leads > 0 && !queue.sounding && queue.samples.is_empty() && queue.late.is_none() {
+            queue.late = Some((0, queue.rate as usize * queue.leads / 1000));
         }
         queue.samples.extend(samples);
         self.playing.store(!queue.paused, Ordering::Relaxed);
@@ -575,7 +590,7 @@ impl Open {
         if changed {
             self.clean();
         }
-        if self.microphone.is_none() || self.speakers.is_none() {
+        if self.microphone.is_none() && !chosen.deaf || self.speakers.is_none() {
             self.complete(chosen, around);
         }
     }
@@ -601,7 +616,7 @@ impl Open {
                 Err(why) => lacks.speakers = Some(why),
             }
         }
-        if self.microphone.is_none() {
+        if self.microphone.is_none() && !chosen.deaf {
             let there = by_id(host, &chosen.microphone);
             let right = there.is_some() || chosen.microphone.is_none();
             let opened = there
@@ -1470,6 +1485,48 @@ mod tests {
         heard.extend(played(&player, 4800));
         assert!(heard[14_400..].iter().any(|sample| sample.abs() > 0.4));
         assert!(steepest(&heard) < SMOOTH, "{}", steepest(&heard));
+    }
+
+    #[test]
+    fn a_voice_made_just_in_time_begins_once_there_is_some_of_it() {
+        let player = |leads: u64| {
+            let player = Player::default();
+            player.queue().rate = RATE;
+            player.leads(Duration::from_millis(leads));
+            player
+        };
+        let sound = note(RATE as usize);
+        let (part, while_made) = (RATE as usize * 80 / 1000, RATE as usize * 90 / 1000);
+        // Each part but the first takes a little longer than it lasts, then
+        // the voice is ahead again.
+        let hears = |player: &Player| {
+            let mut heard = Vec::new();
+            for (at, part) in sound.chunks(part).enumerate() {
+                player.play(part, RATE);
+                heard.extend(played(player, if at < 4 { while_made } else { 960 }));
+            }
+            player.finish();
+            heard.extend(played(player, RATE as usize * 2));
+            heard
+        };
+        let holes = |heard: &[f32]| {
+            let begins = heard.iter().position(|sample| sample.abs() > 0.01).expect("it is heard");
+            let lasts = RATE as usize - 960;
+            let hole = heard[begins..begins + lasts].windows(480).any(|some| some.iter().all(|sample| sample.abs() < 0.001));
+            (begins, hole)
+        };
+        assert!(holes(&hears(&player(0))).1, "it stops without");
+        let (begins, hole) = holes(&hears(&player(100)));
+        assert!(!hole, "it stops");
+        assert!(begins <= RATE as usize * 101 / 1000, "it begins after {begins} samples");
+        // What is there at once, or whole, doesn't wait.
+        let there = player(100);
+        there.play(&note(RATE as usize / 4), RATE);
+        assert!(played(&there, 480).iter().any(|sample| sample.abs() > 0.01));
+        let short = player(100);
+        short.play(&note(2000), RATE);
+        short.finish();
+        assert!(played(&short, 480).iter().any(|sample| sample.abs() > 0.01));
     }
 
     #[test]

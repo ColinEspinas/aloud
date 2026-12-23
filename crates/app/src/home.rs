@@ -4,6 +4,7 @@
 use crate::{
     ball::{Ball, Decides, Spot},
     choice::Choice,
+    native,
     secret::Secret,
     words,
 };
@@ -158,6 +159,9 @@ impl Home {
                     let read = home.update(cx, |home: &mut Self, cx| {
                         if let Some(engine) = &home.engine {
                             home.shown = engine.shown();
+                            if home.shown.starts_again {
+                                native::starts_again(cx);
+                            }
                             home.follow_what_was_said(cx);
                             home.follow_what_came(cx);
                             cx.notify();

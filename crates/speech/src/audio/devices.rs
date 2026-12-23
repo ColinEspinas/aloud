@@ -278,6 +278,7 @@ impl Drop for Closes {
 
 /// Aloud's side of the sound, on `computer`.
 struct Tried {
+    told: Sender<Told>,
     computer: Computer,
     player: Player,
     heard: Receiver<Clean>,
@@ -311,9 +312,11 @@ impl Tried {
         let chosen = Chosen {
             microphone: microphone.map(id),
             speakers: speakers.map(id),
+            deaf: false,
         };
         told.send(Told::Use(chosen)).expect("told");
         Self {
+            told,
             computer: computer.clone(),
             player,
             heard,
@@ -341,6 +344,19 @@ impl Tried {
         let heard = self.heard.try_iter().filter(silent).map(|clean| clean.words.len());
         heard.sum::<usize>() as f32 / HEARD_RATE as f32
     }
+}
+
+#[test]
+fn a_microphone_the_user_has_yet_to_allow_is_not_opened() {
+    let computer = Computer::with(&[("microphone", true), ("speakers", false)]);
+    let tried = Tried::on(&computer, None, None);
+    let _ = tried.told.send(Told::Use(Chosen { deaf: true, ..Chosen::default() }));
+    tried.uses(&["speakers"]);
+    // Nor is it looked for.
+    std::thread::sleep(EVERY * 4);
+    tried.uses(&["speakers"]);
+    let _ = tried.told.send(Told::Use(Chosen::default()));
+    tried.uses(&["microphone", "speakers"]);
 }
 
 #[test]

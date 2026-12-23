@@ -54,12 +54,23 @@ pub enum Weight {
     Grave,
 }
 
+/// Whether what is asked is to see the screen, which takes the application to
+/// start again.
+pub fn is_for_the_screen(ask: &Ask) -> bool {
+    let needs = ask.input.get(acting::NEEDS).and_then(Value::as_str);
+    matches!(needs, Some(acting::SCREEN | "restart"))
+}
+
 /// How much what is asked weighs.
 pub fn weighs(question: &Question, ask: &Ask) -> Weight {
     let given = |name: &str| ask.input.get(name).and_then(Value::as_str);
     // Asked by what goes on beside the conversation, a yes is easily one to
     // the conversation.
     if acting::is_sure(question) || acting::is_for_notes(question) || acting::is_beside(question).is_some() {
+        return Weight::Grave;
+    }
+    // The system asks them too: they are to know what for.
+    if given(acting::NEEDS).is_some() {
         return Weight::Grave;
     }
     if given(acting::FRONT).is_some() {

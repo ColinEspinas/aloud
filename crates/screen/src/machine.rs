@@ -3,7 +3,10 @@
 //! Every place is in the pixels of the whole desktop, as the system counts
 //! them: a screen on the left of the first one has negative ones.
 
-use crate::reading::Word;
+use crate::{
+    access::{Lets, Need},
+    reading::Word,
+};
 use std::fmt;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -324,6 +327,19 @@ pub struct Hands {
 
 /// A computer, as the agent uses it.
 pub trait Machine: Send + Sync {
+    /// What the user lets the application do, on the systems that ask them.
+    /// Without their yes, what takes it is empty, or refused.
+    fn lets(&self, _need: Need) -> Lets {
+        Lets::Yes
+    }
+    /// Whether they do from the next start of the application. It may take a
+    /// moment to tell.
+    fn will_let(&self, _need: Need) -> bool {
+        false
+    }
+    /// Has the system ask them.
+    fn has_asked(&self, _need: Need) {}
+
     /// The screens, the main one first.
     fn displays(&self) -> Vec<Display>;
     /// What is on the screen in `area`, without the application's own

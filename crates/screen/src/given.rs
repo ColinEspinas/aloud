@@ -180,6 +180,8 @@ pub struct Given {
     /// The window it was told the elements of, and how.
     window: Option<isize>,
     lines: Arc<Vec<(u32, String)>>,
+    /// What it was told is written in it.
+    words: Option<Arc<str>>,
 }
 
 impl Given {
@@ -214,12 +216,18 @@ impl Given {
             parts,
             window: view.front.as_ref().map(|front| front.id),
             lines: Arc::new(view.lines()),
+            words: view.words.clone(),
         }
     }
 
     /// It is given the whole picture next.
     pub fn unseen(&mut self) {
         self.print = None;
+    }
+
+    /// Whether it was told that `words` are what is written in `window`.
+    pub fn has(&self, window: Option<isize>, words: Option<&Arc<str>>) -> bool {
+        window.is_some() && window == self.window && words.is_some() && words == self.words.as_ref()
     }
 
     /// What it was told is in `window`.

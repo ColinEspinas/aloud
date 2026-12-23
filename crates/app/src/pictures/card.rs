@@ -194,6 +194,42 @@ impl Goes {
         ]
     }
 
+    /// What is asked before the system asks the same.
+    fn needs(&self) -> Vec<(&'static str, Shown)> {
+        let asks = |what: &str, words: &str, why: &str| {
+            let ask = json!({ "question": format!("{words} {why}"), "why": why, "needs": what });
+            Shown { under_way: Vec::new(), asks_for: None, peek: None, ..self.asks(ask) }
+        };
+        vec![
+            ("microphone", asks(
+                "microphone",
+                self.says("Can I listen to you?", "Je peux vous écouter ?"),
+                self.says("Your words are understood on this Mac.", "Vos paroles sont comprises sur ce Mac."),
+            )),
+            ("windows", asks(
+                "windows",
+                self.says("Can I use your windows?", "Je peux utiliser vos fenêtres ?"),
+                self.says(
+                    "To do this, I have to read Mail and type in it. You switch that on in macOS.",
+                    "Pour cela, je dois lire Mail et y écrire. Cela s'active dans macOS.",
+                ),
+            )),
+            ("screen", asks(
+                "screen",
+                self.says("Can I see your screen?", "Je peux voir votre écran ?"),
+                self.says(
+                    "This can't be read, only seen. macOS will reopen Aloud, then I go on.",
+                    "Cela ne se lit pas, il faut le voir. macOS va rouvrir Aloud, puis je reprends.",
+                ),
+            )),
+            ("restart", asks(
+                "restart",
+                self.says("Start again to see your screen?", "Redémarrer pour voir votre écran ?"),
+                self.says("macOS shows it to me only after that.", "macOS ne me le montre qu'après."),
+            )),
+        ]
+    }
+
     /// They come one after the other, each answered.
     fn questioned(&self) -> (Scene, Part) {
         let (mut steps, mut at) = (vec![step(0, self.calm())], RESTS + 500);
@@ -474,21 +510,35 @@ pub async fn videos(folder: &Path, cx: &mut AsyncApp) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub async fn all(folder: &Path, cx: &mut AsyncApp) -> anyhow::Result<()> {
-    for (name, language, mode, scale) in [
-        ("en-light-100", Language::English, Mode::Light, 1.),
-        ("en-dark-150", Language::English, Mode::Dark, 1.5),
-        ("fr-light-150", Language::French, Mode::Light, 1.5),
-        ("fr-dark-100", Language::French, Mode::Dark, 1.),
-    ] {
-        let mut questions = Vec::new();
-        for (name, shown, writing) in Goes(Tells(language)).questions() {
-            let step = Step { writing, ..step(0, shown) };
-            let mut scene = scene(name, vec![step], vec![1600]);
-            scene.scale = Some(scale);
-            questions.extend(film::play(&scene, language, mode, (300., 0., 440., 310.), cx).await?);
+const LOOKS: [(&str, Language, Mode, f32); 4] = [
+    ("en-light-100", Language::English, Mode::Light, 1.),
+    ("en-dark-150", Language::English, Mode::Dark, 1.5),
+    ("fr-light-150", Language::French, Mode::Light, 1.5),
+    ("fr-dark-100", Language::French, Mode::Dark, 1.),
+];
+
+/// All that is asked, side by side.
+pub async fn questions(folder: &Path, cx: &mut AsyncApp) -> anyhow::Result<()> {
+    for (name, language, mode, scale) in LOOKS {
+        let goes = Goes(Tells(language));
+        let needs = goes.needs().into_iter().map(|(name, shown)| (name, shown, None)).collect();
+        for (of, all, columns, high) in [("questions", goes.questions(), 3, 310.), ("needs", needs, 2, 150.)] {
+            let mut pictures = Vec::new();
+            for (name, shown, writing) in all {
+                let step = Step { writing, ..step(0, shown) };
+                let mut scene = scene(name, vec![step], vec![1600]);
+                scene.scale = Some(scale);
+                pictures.extend(film::play(&scene, language, mode, (300., 0., 440., high), cx).await?);
+            }
+            sheet(&pictures, columns, mode).save(folder.join(format!("{of}-{name}.png")))?;
         }
-        sheet(&questions, 3, mode).save(folder.join(format!("questions-{name}.png")))?;
+    }
+    Ok(())
+}
+
+pub async fn all(folder: &Path, cx: &mut AsyncApp) -> anyhow::Result<()> {
+    questions(folder, cx).await?;
+    for (name, language, mode, scale) in LOOKS {
         for place in [Place::Top, Place::Bottom] {
             let (mut cards, mut lines) = (Vec::new(), Vec::new());
             for (mut scene, high) in Goes(Tells(language)).states() {

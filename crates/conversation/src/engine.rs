@@ -23,6 +23,7 @@ use agents::{
 };
 use futures::StreamExt as _;
 use screen::{
+    access::Need,
     doer::{self, Doer, Doing},
     leave::Request,
     machine::{Area, Machine, Point},
@@ -211,13 +212,17 @@ pub struct Shown {
     /// It hears nothing that is for it until it is called by its name, or its
     /// key is held.
     pub dozes: bool,
+    /// The user writes to it, for want of a microphone it may listen to.
+    pub by_hand: bool,
+    /// The application is to start again, for what the user allowed to count.
+    pub starts_again: bool,
 }
 
 impl Shown {
     /// Whether others are there, or notes are taken: what it says is written,
-    /// not to be heard by them nor written down.
+    /// not to be heard by them nor written down. So it is for who writes to it.
     pub fn is_among_others(&self) -> bool {
-        self.in_call || self.notes.is_some()
+        self.in_call || self.notes.is_some() || self.by_hand
     }
 }
 
@@ -285,6 +290,11 @@ impl Engine {
         machine: Option<Arc<dyn Machine>>,
         changed: impl Fn() + Send + 'static,
     ) -> std::io::Result<Self> {
+        let mut places = places;
+        let waited = allowing::Waiting::take(&places.home, machine.as_deref(), SystemTime::now());
+        if let Some(waited) = &waited {
+            places.resumes = Some(waited.session.clone());
+        }
         agents::user_path::start_reading();
         agents::installed_in(places.agents.clone());
         let (told, receiver) = channel();
@@ -293,7 +303,7 @@ impl Engine {
         let audio = if sound {
             let (listen, told) = (listen.clone(), told.clone());
             Some(Arc::new(Audio::open(
-                chosen(&settings),
+                Chosen { deaf: !allowing::may_hear(machine.as_deref()), ..chosen(&settings) },
                 move |sound| {
                     if let Some(listen) = listen.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
                     {
@@ -333,6 +343,7 @@ impl Engine {
                     answering,
                     doer,
                     machine,
+                    waited,
                     ..Running::new(telling, places, settings)
                 };
                 running.run(&receiver);
@@ -361,6 +372,7 @@ fn chosen(settings: &Settings) -> Chosen {
     Chosen {
         microphone: settings.microphone.clone(),
         speakers: settings.speakers.clone(),
+        deaf: false,
     }
 }
 
@@ -425,6 +437,10 @@ const BEGAN: Duration = Duration::from_secs(2);
 /// The silence after which a yes is over: "yes, but not that one" goes on
 /// sooner.
 const AT_ONCE: Duration = Duration::from_millis(250);
+
+/// How long a natural voice waits at most before its first word: on a busy
+/// Mac, it was up to 30 ms late in it.
+const LEADS: Duration = Duration::from_millis(100);
 
 /// The turns of the sentences tried are far above the conversation's: the
 /// two are never taken for one another.
@@ -517,6 +533,14 @@ struct Running {
     /// What it does by itself.
     own: own::Own,
     noting: noting::Noting,
+    /// How it stands with the microphone.
+    ear: allowing::Ear,
+    /// What waited for the application to start again, and whether it is only
+    /// now gone on with.
+    waited: Option<allowing::Waiting>,
+    returns: bool,
+    /// The user said no to their windows being used.
+    refused_windows: bool,
     next: Shown,
 }
 
@@ -584,6 +608,10 @@ impl Running {
             question: None,
             waiting: VecDeque::new(),
             attending: attending::Attending::default(),
+            ear: allowing::Ear::default(),
+            waited: None,
+            returns: false,
+            refused_windows: false,
             next: Shown::default(),
         }
     }
@@ -593,6 +621,9 @@ impl Running {
         if self.settings.starts_muted {
             self.next.muted = true;
             self.talk.muted(true);
+        }
+        if self.audio.is_some() {
+            self.asks_to_hear(Instant::now());
         }
         self.next.missing = self.missing();
         self.see_there();
@@ -606,6 +637,9 @@ impl Running {
         self.start_voices();
         self.attends(Instant::now());
         self.takes_up_waits();
+        if let Some(waited) = self.waited.take() {
+            self.goes_on_with(waited, Instant::now());
+        }
         self.show();
         loop {
             // Looked at often only while something plays, for its end.
@@ -619,6 +653,7 @@ impl Running {
             };
             let longest = self.aside_waits().map_or(longest, |waits| waits.min(longest));
             let longest = self.noting.waits().map_or(longest, |waits| waits.min(longest));
+            let longest = self.ear_waits().map_or(longest, |waits| waits.min(longest));
             let wait = if plays {
                 Duration::from_millis(40)
             } else {
@@ -644,6 +679,7 @@ impl Running {
             self.notice_rest();
             self.goes_on_aside(Instant::now());
             self.goes_on_noting(Instant::now());
+            self.notices_ear(Instant::now());
             self.tidy();
             self.attends(Instant::now());
             self.rests(Instant::now());
@@ -804,6 +840,8 @@ impl Running {
         self.own.drops();
         self.splitter = Splitter::of(self.acting());
         self.next.doing = None;
+        self.returns = false;
+        self.waits_no_more();
         self.lesson = None;
         if let Some(doer) = &self.doer {
             doer.stop();
@@ -871,6 +909,10 @@ impl Running {
         if self.settings.writes {
             // Nothing is said: no voice is needed.
             missing.retain(|model| !matches!(model, Model::Voice | Model::French));
+        }
+        if self.is_by_hand() {
+            // Nor is anything heard.
+            missing.clear();
         }
         missing
     }
@@ -1416,7 +1458,10 @@ impl Running {
     fn written(&mut self, event: Event, now: Instant) -> Vec<Act> {
         let mut acts = Vec::new();
         let parts = match &event {
-            Event::Said(Said::Text { text, .. }) => self.splitter.push(text),
+            Event::Said(Said::Text { text, .. }) => {
+                self.returns = false;
+                self.splitter.push(text)
+            }
             Event::Said(Said::ToolCalled { .. } | Said::Ended { .. })
             | Event::Compacting(true) => self.splitter.finish(),
             _ => Vec::new(),
@@ -1502,7 +1547,8 @@ impl Running {
             // Ahead of what they are still saying: nothing is done for them yet.
             Of::Doing(Doing::Looking) if !self.talk.works() => Vec::new(),
             Of::Doing(doing) => {
-                self.next.doing = acting::caption(&doing, language);
+                self.next.doing = acting::caption(&doing, language)
+                    .or_else(|| self.returns.then(|| acting::returns(language).into()));
                 self.talk.acts(doing != Doing::Looking);
                 Vec::new()
             }
@@ -1602,6 +1648,24 @@ impl Running {
             Of::Stopped => {
                 self.stops_all();
                 self.talk.stop()
+            }
+            Of::Awaits(Some(Need::Screen)) => {
+                self.waits_for_the_screen();
+                Vec::new()
+            }
+            Of::Awaits(_) => {
+                self.waits_no_more();
+                Vec::new()
+            }
+            Of::Without(without) => {
+                self.goes_without(without);
+                Vec::new()
+            }
+            Of::StartsAgain => {
+                // From now: it may have been a while.
+                self.waits_for_the_screen();
+                self.next.starts_again = true;
+                Vec::new()
             }
         }
     }
@@ -1717,6 +1781,8 @@ impl Running {
             } => {
                 if self.wanted(*turn) && !samples.is_empty() {
                     if let Some(audio) = &self.audio {
+                        let natural = self.settings.who() == Voice::Natural;
+                        audio.player.leads(if natural { LEADS } else { Duration::ZERO });
                         audio.player.play(samples, *rate);
                     }
                     if self.given.0 != *turn {
@@ -1939,8 +2005,10 @@ impl Running {
     /// The conversation is another, its turns after those there were.
     fn renew(&mut self) {
         self.leaves(false);
+        self.refused_windows = false;
         if let Some(doer) = &self.doer {
             doer.clear();
+            doer.anew();
         }
         self.talk = self.talk.anew();
         self.session = None;
@@ -1961,6 +2029,11 @@ impl Running {
         self.act(acts);
     }
 
+    /// The devices to use, as the settings and the user's leave are now.
+    fn devices(&self) -> Chosen {
+        Chosen { deaf: self.ear != allowing::Ear::Open, ..chosen(&self.settings) }
+    }
+
     fn change(&mut self, settings: Settings) -> Vec<Act> {
         let before = std::mem::replace(&mut self.settings, settings);
         self.tell_reached();
@@ -1970,7 +2043,7 @@ impl Running {
         if chosen(&before) != chosen(&self.settings)
             && let Some(audio) = &self.audio
         {
-            audio.choose(chosen(&self.settings));
+            audio.choose(self.devices());
         }
         self.tell_hearing();
         // Even while something else comes: a voice just chosen is offered now.
@@ -2149,7 +2222,13 @@ impl Running {
                     self.asks_next(Instant::now());
                     Ok(())
                 }
+                Act::Answer(question, answer) if acting::is_to_hear(&question) => {
+                    self.may_be_heard(answer != Answer::Deny, Instant::now());
+                    self.asks_next(Instant::now());
+                    Ok(())
+                }
                 Act::Answer(question, answer) if acting::is_own(&question) => {
+                    self.is_allowed(answer != Answer::Deny);
                     if let Some(doer) = &self.doer {
                         doer.answer(answer != Answer::Deny);
                     }
@@ -2412,6 +2491,7 @@ pub fn elevenlabs_voices(
     elevenlabs::voices(&elevenlabs::Place::default(), key)
 }
 
+mod allowing;
 mod attending;
 mod aside;
 mod lesson;

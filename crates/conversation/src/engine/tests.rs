@@ -10,6 +10,7 @@ use screen::machine::{Area, Button, Chord, Display, Done, Element, Frame, Hands,
 use serde_json::{Value, json};
 use std::{cell::RefCell, io, rc::Rc, sync::atomic::AtomicUsize};
 
+mod allowing;
 mod attending;
 mod aside;
 mod lesson;

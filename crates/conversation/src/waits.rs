@@ -11,6 +11,7 @@ use jiff::{
     civil::{Date, Time, Weekday},
 };
 use screen::{
+    access::{Lets, Need},
     machine::{self, Machine},
     script::{Awaited, Sign},
     view::harmless,
@@ -299,7 +300,8 @@ impl Looks {
                 return Err("that isn't written there now: copy it as it is, or wait for it to be still");
             }
             Waited::Still { .. } => {
-                looks.alone = looks.window.and_then(only);
+                // Only its picture says so.
+                looks.alone = looks.window.and_then(only).filter(|alone| alone.lets(Need::Screen) == Lets::Yes);
                 if looks.alone.is_none() {
                     return Err("this window can't be seen while it is behind: go by what is written in it");
                 }

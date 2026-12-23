@@ -15,6 +15,7 @@
 //! [`NEEDS_FRONT`]: crate::machine::NEEDS_FRONT
 
 use crate::{
+    access::{Lets, Need},
     machine::{
         Area, Button, Chord, Display, Done, Element, Frame, Hands, Handling, Key, Machine, Modifier,
         Pixels, Point, Stacked, Trouble,
@@ -409,6 +410,15 @@ fn is_of_the_clipboard(chord: &Chord) -> bool {
 }
 
 impl Machine for Behind {
+    /// Nothing is asked from there: to see the screen, the application would
+    /// start again in the middle of it. It goes by the words of the window.
+    fn lets(&self, need: Need) -> Lets {
+        match self.computer.lets(need) {
+            Lets::NotYet => Lets::No,
+            told => told,
+        }
+    }
+
     fn displays(&self) -> Vec<Display> {
         let scale = self.window.scale();
         self.seen().map(|(_, area)| Display { area, scale }).into_iter().collect()

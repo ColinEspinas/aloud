@@ -96,6 +96,11 @@ pub fn one_key(key: &str, language: Language) -> &'static str {
     }
 }
 
+/// What an empty field says, a hair away from the caret that stands before it.
+pub fn hint(says: &str) -> String {
+    format!("\u{2009}{says}")
+}
+
 /// The keys that send what is written, and what stops the agent.
 pub fn enter(language: Language) -> &'static str {
     language.pick("Enter", "Entrée")

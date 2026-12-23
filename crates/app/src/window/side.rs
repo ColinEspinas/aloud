@@ -432,7 +432,7 @@ impl Side {
         let l = self.home.read(cx).language();
         let words = l.pick("Search, or ask", "Chercher, ou demander");
         self.field
-            .update(cx, |field, cx| field.set_placeholder(words, cx));
+            .update(cx, |field, cx| field.set_placeholder(crate::words::hint(words), cx));
         let colors = cx.theme().colors();
         let glass = Icon::new(IconName::MagnifyingGlass)
             .size(px(15.))

@@ -30,6 +30,8 @@ const UNREAD: Duration = Duration::from_millis(400);
 /// be brought to the front, or notes to be taken for the first time.
 const FRONT: &str = "front";
 const NOTES: &str = "notes";
+/// What it is for, which the words said out loud end with.
+const WHY: &str = "why";
 
 /// The picture of the window it is about, at the most.
 pub const PICTURE: (f32, f32) = (bar::ONE - bar::TO_WORDS - AFTER, 132.);
@@ -168,6 +170,11 @@ impl Approval {
             (Some(question), _) if ask.input.get(NOTES).is_some() => {
                 let (title, text) = first::says(question, agent, language);
                 (title, Some(text))
+            }
+            (Some(question), _) if given(WHY).is_some() => {
+                let why = given(WHY).unwrap_or_default();
+                let title = question.strip_suffix(why).unwrap_or(question);
+                (title.trim_end().to_string(), Some(why.to_string()))
             }
             (Some(question), _) => {
                 (question.to_string(), what.filter(|what| *what != question).map(String::from).or(name))
@@ -451,6 +458,10 @@ mod tests {
         let notes = of(ask(notes), Language::English);
         assert_eq!(notes.title, "Do the others know?");
         assert!(notes.text.is_some_and(|text| text.starts_with("All is written down. ")));
+        // And before the system asks for the same.
+        let needs = json!({ "needs": "screen", WHY: "macOS will reopen Aloud.", QUESTION: "Can I see your screen? macOS will reopen Aloud." });
+        let needs = of(ask(needs), Language::English);
+        assert_eq!((needs.title.as_str(), needs.text.as_deref()), ("Can I see your screen?", Some("macOS will reopen Aloud.")));
     }
 
     #[test]

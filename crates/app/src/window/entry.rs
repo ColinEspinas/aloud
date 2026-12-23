@@ -714,7 +714,7 @@ impl Before {
             "Posez une question, ou dites : « écrivez à Lina ce qu'elle a à faire »",
         );
         self.asks
-            .update(cx, |field, cx| field.set_placeholder(words, cx));
+            .update(cx, |field, cx| field.set_placeholder(crate::words::hint(words), cx));
         let send = Button::new("ask")
             .icon(IconName::ArrowUp)
             .variant(ButtonVariant::Primary)

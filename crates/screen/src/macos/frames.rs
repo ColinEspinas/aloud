@@ -32,6 +32,10 @@ const COMES: Duration = Duration::from_millis(700);
 /// How long the windows put away are known for: each application is asked
 /// for its own.
 const FRESH: Duration = Duration::from_secs(3);
+/// The same of the titles that their applications tell.
+const TITLED: Duration = Duration::from_millis(500);
+/// How long they are all asked for, the front first.
+const ASKS: Duration = Duration::from_millis(250);
 
 /// A window, as the system that draws them knows it.
 pub struct Seen {
@@ -107,13 +111,52 @@ fn every() -> Vec<Seen> {
     all
 }
 
+/// The same, with their titles: macOS only gives them to who may see the
+/// screen. Else their applications are asked, when they may be.
+fn titled() -> Vec<Seen> {
+    static KNOWN: Mutex<Vec<(u32, Instant, String)>> = Mutex::new(Vec::new());
+    let mut all = every();
+    if access::has(Need::Screen) || !access::has(Need::Acting) {
+        return all;
+    }
+    let mut known = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
+    known.retain(|one| all.iter().any(|seen| seen.id == one.0));
+    let until = Instant::now() + ASKS;
+    let mut asked: Vec<i32> = Vec::new();
+    for seen in all.iter().filter(|seen| seen.layer == 0) {
+        let is_fresh = known.iter().any(|one| one.0 == seen.id && one.1.elapsed() < TITLED);
+        if is_fresh || asked.contains(&seen.process) {
+            continue;
+        }
+        if Instant::now() > until {
+            break;
+        }
+        asked.push(seen.process);
+        let app = Node::app(seen.process);
+        app.patience(0.08);
+        for window in app.nodes("AXWindows") {
+            if let Some(id) = window.window() {
+                known.retain(|one| one.0 != id);
+                known.push((id, Instant::now(), window.words("AXTitle").trim().to_string()));
+            }
+        }
+    }
+    for seen in all.iter_mut().filter(|seen| seen.layer == 0) {
+        // One whose application says nothing goes by its name: what the user
+        // keeps private is known by it too.
+        let title = known.iter().find(|one| one.0 == seen.id).map(|one| one.2.clone());
+        seen.title = title.unwrap_or_else(|| seen.program.clone());
+    }
+    all
+}
+
 /// All that is on the desktop, from the front to the back.
 pub fn stack() -> Vec<Stacked> {
     let screens = super::capture::displays();
     let whole = |area: Area| {
         screens.iter().any(|screen| area.width >= screen.area.width && area.height >= screen.area.height)
     };
-    every()
+    titled()
         .into_iter()
         .map(|seen| Stacked {
             of: seen.id as isize,
@@ -213,7 +256,7 @@ pub fn process_of(id: isize) -> Option<i32> {
 pub fn all() -> Vec<Frame> {
     let front = front_app().filter(|(process, _)| !is_ours(*process));
     let front_id = front.as_ref().map(|(process, _)| *process);
-    let mut found: Vec<Seen> = every()
+    let mut found: Vec<Seen> = titled()
         .into_iter()
         .filter(|seen| {
             seen.layer == 0

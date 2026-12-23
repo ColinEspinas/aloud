@@ -3,7 +3,13 @@
 
 use crate::talk::{Follows, QUESTION};
 use agents::{Ask, Message, OptionKind, Question};
-use screen::{doer::Doing, machine::Done, risk, view::View};
+use screen::{
+    access::Need,
+    doer::{Doing, Without},
+    machine::Done,
+    risk,
+    view::View,
+};
 use serde_json::{Value, json};
 use speech::Language;
 
@@ -14,6 +20,8 @@ const BESIDE: &str = "beside";
 const SURE: &str = "setting";
 /// The same of the one before notes are taken, and what the window knows it by.
 const NOTES: &str = "notes";
+/// The same of the one before the microphone is opened.
+const HEARS: &str = "hears";
 
 /// Before what the user said, when it cut the agent in the middle of what it
 /// was doing.
@@ -106,7 +114,46 @@ pub fn caption(doing: &Doing, language: Language) -> Option<String> {
         Doing::Moving => language.pick("Moving", "Je déplace").into(),
         Doing::Showing => language.pick("Showing you", "Je vous montre").into(),
         Doing::Waiting => language.pick("Waiting", "J'attends").into(),
+        Doing::Allowing(Need::Microphone) => asks_too(language).into(),
+        Doing::Allowing(_) => switches_on(language).into(),
+        Doing::Reopening => language
+            .pick("Now press Quit & Reopen", "Acceptez de quitter et de rouvrir Aloud")
+            .into(),
     })
+}
+
+/// What is said while the settings of the system are open for the user.
+pub fn switches_on(language: Language) -> &'static str {
+    language.pick("Switch Aloud on in macOS", "Activez Aloud dans macOS")
+}
+
+/// What is said while the system asks the user.
+pub fn asks_too(language: Language) -> &'static str {
+    language.pick("macOS asks you too", "macOS vous le demande aussi")
+}
+
+/// What is said while it goes on with what waited for the application to start
+/// again.
+pub fn returns(language: Language) -> &'static str {
+    language.pick("Back. Looking at your screen", "Me revoilà. Je regarde votre écran")
+}
+
+/// What is said once the user said no, of what goes on without it: in English
+/// and in French.
+pub fn without(without: Without) -> (&'static str, &'static str) {
+    match without {
+        Without::Acting => {
+            ("All right. I'll tell you how to do it.", "D'accord. Je vous dis comment faire.")
+        }
+        Without::Seeing => {
+            ("All right. I'll go by what you tell me.", "D'accord. Je m'en tiens à ce que vous me dites.")
+        }
+        Without::Picture => (
+            "All right. I'll go by the words I can read.",
+            "D'accord. Je m'en tiens à ce que je peux lire.",
+        ),
+        Without::Writing => ("All right. I write nothing.", "D'accord. Je n'écris rien."),
+    }
 }
 
 /// The question to the user before a step.
@@ -125,6 +172,12 @@ pub fn asked(question: risk::Question, language: Language) -> (Question, Ask) {
             );
             // It is answered with "Later", or yes.
             return (own(), ask(json!({ QUESTION: words, FRONT: title })));
+        }
+        Of::Allow(need, program) => return (own(), needs(need, &program, language)),
+        Of::StartAgain => {
+            let words = language.pick("Start again to see your screen?", "Redémarrer pour voir votre écran ?");
+            let why = language.pick("macOS shows it to me only after that.", "macOS ne me le montre qu'après.");
+            return (own(), needing("restart", words, why));
         }
         Of::Said(words) => words,
         Of::Press(name, program) if program.is_empty() => language.pick(
@@ -173,6 +226,52 @@ pub fn asked(question: risk::Question, language: Language) -> (Question, Ask) {
         ask.input[WARNS] = json!(true);
     }
     (own(), ask)
+}
+
+/// What is asked before the system asks the user the same: what for, and what
+/// it takes of them.
+fn needs(need: Need, program: &str, language: Language) -> Ask {
+    match need {
+        Need::Microphone => needing(
+            "microphone",
+            language.pick("Can I listen to you?", "Je peux vous écouter ?"),
+            language.pick("Your words are understood on this Mac.", "Vos paroles sont comprises sur ce Mac."),
+        ),
+        Need::Screen => needing(
+            SCREEN,
+            language.pick("Can I see your screen?", "Je peux voir votre écran ?"),
+            language.pick(
+                "This can't be read, only seen. macOS will reopen Aloud, then I go on.",
+                "Cela ne se lit pas, il faut le voir. macOS va rouvrir Aloud, puis je reprends.",
+            ),
+        ),
+        Need::Acting => {
+            let there = if program.is_empty() { language.pick("that window", "cette fenêtre") } else { program };
+            let why = language.pick(
+                format!("To do this, I have to read {there} and type in it. You switch that on in macOS."),
+                format!("Pour cela, je dois lire {there} et y écrire. Cela s'active dans macOS."),
+            );
+            needing(
+                "windows",
+                language.pick("Can I use your windows?", "Je peux utiliser vos fenêtres ?"),
+                &why,
+            )
+        }
+    }
+}
+
+fn needing(what: &str, words: &str, why: &str) -> Ask {
+    ask(json!({ QUESTION: format!("{words} {why}"), WHY: why, NEEDS: what }))
+}
+
+/// The question before the microphone is opened for the first time.
+pub fn asked_to_hear(language: Language) -> (Question, Ask) {
+    (asks_as(json!(HEARS)), needs(Need::Microphone, "", language))
+}
+
+/// Whether `question` is that one.
+pub fn is_to_hear(question: &Question) -> bool {
+    question.id == HEARS
 }
 
 /// The same of what goes on beside the conversation, under this number: it
@@ -254,6 +353,13 @@ pub fn is_beside(question: &Question) -> Option<u64> {
 pub const FRONT: &str = "front";
 /// What is given with a question about what is gone, costs or is secret.
 pub const WARNS: &str = "warns";
+/// What is given with a question that the system asks too: what it is about,
+/// `microphone`, `windows`, `screen`, or `restart` once the screen is allowed;
+/// and why, which the words of the question end with.
+pub const NEEDS: &str = "needs";
+pub const WHY: &str = "why";
+/// The one that takes the application to start again.
+pub const SCREEN: &str = "screen";
 
 #[cfg(test)]
 mod tests {

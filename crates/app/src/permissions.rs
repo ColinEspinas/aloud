@@ -2,11 +2,12 @@
 //! macOS, for the microphone, the screen, and acting in the other
 //! applications.
 //!
-//! It comes before anything else: a microphone opened before it is allowed
-//! stays silent. What is allowed counts at once, but for the screen, which
-//! macOS only lets an application see from its next start: it is asked for
-//! last, and macOS itself then offers to start the application again. Whoever
-//! puts that off does it from here.
+//! It is opened from the settings: each of them is asked for when it is first
+//! needed, by the conversation. It only comes before anything else when the
+//! application isn't where what is allowed lasts. What is allowed counts at
+//! once, but for the screen, which macOS only lets an application see from its
+//! next start: macOS itself then offers to start the application again, and
+//! whoever puts that off does it from here.
 
 use crate::{native, preferences::row::SettingRow, words};
 use fndn::{
@@ -20,60 +21,21 @@ use gpui::{
 };
 use screen::access::{self, Need};
 use speech::Language;
-use std::{
-    fs,
-    path::{Path, PathBuf},
-    process::{Command, ExitCode},
-    time::Duration,
-};
+use std::{path::Path, process::ExitCode, time::Duration};
 
 const WIDTH: f32 = 560.;
 const HEIGHT: f32 = 460.;
 /// How often what is allowed is looked at: the user changes it in another
 /// application.
 const LOOK: Duration = Duration::from_millis(500);
-/// Where what the user does without is kept.
-const WITHOUT: &str = "without.txt";
 /// Where each is among what is asked for.
 const HEARS: usize = 0;
 const ACTS: usize = 1;
 const SEES_IT: usize = 2;
-/// How a run of the application asks another whether the screen can be seen:
-/// macOS doesn't change what it answers to one that runs.
-pub const SEES: &str = "--sees";
 
 /// Answers the run that asks it.
 pub fn sees() -> ExitCode {
     if access::has(Need::Screen) { ExitCode::SUCCESS } else { ExitCode::FAILURE }
-}
-
-/// Whether the screen will be seen from the next start.
-fn will_see() -> bool {
-    let answer = std::env::current_exe().and_then(|own| Command::new(own).arg(SEES).output());
-    answer.is_ok_and(|answer| answer.status.success())
-}
-
-fn name(need: Need) -> &'static str {
-    match need {
-        Need::Microphone => "microphone",
-        Need::Screen => "screen",
-        Need::Acting => "acting",
-    }
-}
-
-/// Whether the user is to be asked, with what is `missing` and what they
-/// chose to do `without` before. Nothing is heard without the microphone.
-fn asks(missing: &[Need], without: &str) -> bool {
-    missing
-        .iter()
-        .any(|need| *need == Need::Microphone || !without.lines().any(|line| line == name(*need)))
-}
-
-/// What the user does `without`, less what they have allowed since: were it
-/// taken back, by a new version or by them, they are to be asked again.
-fn still_without(without: &str, missing: &[Need]) -> String {
-    let still = |line: &&str| missing.iter().any(|need| name(*need) == *line);
-    without.lines().filter(still).map(|line| format!("{line}\n")).collect()
 }
 
 /// Whether macOS runs a copy of it from a place of its own, as it does when
@@ -84,18 +46,14 @@ fn astray(program: &Path) -> bool {
     program.contains("/AppTranslocation/") || program.starts_with("/Volumes/Aloud")
 }
 
-/// Whether the application has to wait for the user to allow something.
-pub fn wait(folder: &Path) -> bool {
+/// Whether the application has to wait for the user to put it where what they
+/// allow lasts.
+pub fn wait() -> bool {
     let missing: Vec<Need> = Need::ALL.into_iter().filter(|need| !access::has(*need)).collect();
-    let kept = fs::read_to_string(folder.join(WITHOUT)).unwrap_or_default();
-    let without = still_without(&kept, &missing);
-    if without != kept {
-        let _ = fs::write(folder.join(WITHOUT), &without);
-    }
     for need in &missing {
-        log::warn!("permissions: the user has yet to allow {need:?}");
+        log::info!("permissions: the user has yet to allow {need:?}");
     }
-    asks(&missing, &without)
+    !missing.is_empty() && std::env::current_exe().is_ok_and(|own| astray(&own))
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -117,7 +75,6 @@ impl Known {
 pub type Begins = Box<dyn FnOnce(&mut App)>;
 
 pub struct Permissions {
-    folder: PathBuf,
     language: Language,
     known: [Known; 3],
     /// The application runs already: this was opened from its settings.
@@ -132,7 +89,7 @@ pub struct Permissions {
 }
 
 /// Opens the window: before the application `begins`, or from its settings.
-pub fn open(folder: PathBuf, language: Language, begins: Option<Begins>, cx: &mut App) {
+pub fn open(language: Language, begins: Option<Begins>, cx: &mut App) {
     let running = begins.is_none();
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
@@ -155,7 +112,7 @@ pub fn open(folder: PathBuf, language: Language, begins: Option<Begins>, cx: &mu
                 true
             });
         }
-        cx.new(|cx| Permissions::new(folder, language, begins, window, cx))
+        cx.new(|cx| Permissions::new(language, begins, window, cx))
     });
     cx.spawn(async move |cx| match opening.await {
         Ok(_) => cx.update(|cx| cx.activate(true)),
@@ -171,7 +128,6 @@ pub fn open(folder: PathBuf, language: Language, begins: Option<Begins>, cx: &mu
 
 impl Permissions {
     fn new(
-        folder: PathBuf,
         language: Language,
         begins: Option<Begins>,
         window: &mut Window,
@@ -182,7 +138,7 @@ impl Permissions {
                 let Ok(ahead) = this.update_in(cx, Self::looks) else {
                     break;
                 };
-                if ahead && cx.background_executor().spawn(async { will_see() }).await {
+                if ahead && cx.background_executor().spawn(async { access::will(Need::Screen) }).await {
                     let _ = this.update(cx, |this, cx| {
                         this.known[SEES_IT].next = true;
                         log::info!("permissions: {:?}, true from the next start", Need::Screen);
@@ -194,16 +150,15 @@ impl Permissions {
         })
         .detach();
         let known = Need::ALL.map(|need| Known { allowed: access::has(need), ..Known::default() });
-        let mut this = Self::still(folder, language, begins.is_none(), known);
+        let mut this = Self::still(language, begins.is_none(), known);
         this.begins = begins;
         this
     }
 
     /// One that only shows what it is given.
-    pub fn still(folder: PathBuf, language: Language, running: bool, known: [Known; 3]) -> Self {
+    pub fn still(language: Language, running: bool, known: [Known; 3]) -> Self {
         let own = std::env::current_exe().ok();
         Self {
-            folder,
             language,
             known,
             running,
@@ -256,19 +211,6 @@ impl Permissions {
 
     /// Goes on with what is allowed now.
     fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // What was asked for and isn't allowed is done without too: the user
-        // had their say, and would come back here at each start.
-        let without: String = self
-            .known
-            .iter()
-            .zip(Need::ALL)
-            .filter(|(known, _)| !known.done())
-            .map(|(_, need)| format!("{}\n", name(need)))
-            .collect();
-        log::info!("permissions: done, without {:?}", without.lines().collect::<Vec<_>>());
-        if let Err(error) = fs::write(self.folder.join(WITHOUT), without) {
-            log::warn!("permissions: the choice couldn't be kept: {error}");
-        }
         let screen = self.known[SEES_IT];
         let waits = !self.saw && (screen.asked || screen.done());
         match self.begins.take() {
@@ -386,8 +328,8 @@ impl Permissions {
         let is = |at: usize| self.known[at].done() || self.known[at].asked;
         match (is(HEARS), is(SEES_IT), is(ACTS)) {
             (false, ..) => Some(l.pick(
-                "Aloud can't start without the microphone.",
-                "Aloud ne peut pas démarrer sans le microphone.",
+                "Without the microphone, you write to Aloud.",
+                "Sans le microphone, vous écrivez à Aloud.",
             )),
             (_, false, false) => Some(l.pick(
                 "Without the other two, Aloud talks with you but neither sees nor acts.",
@@ -408,7 +350,6 @@ impl Permissions {
     fn foot(&self, cx: &mut Context<Self>) -> AnyElement {
         let l = self.language;
         let colors = cx.theme().colors();
-        let hears = self.known[HEARS].allowed;
         let start = Button::new("start")
             .label(if self.running {
                 l.pick("Start Aloud again", "Redémarrer Aloud")
@@ -422,7 +363,7 @@ impl Permissions {
                 ButtonVariant::Outline
             })
             .size(ButtonSize::Md)
-            .disabled(!hears || self.astray)
+            .disabled(self.astray)
             .on_click(cx.listener(|this, _, window, cx| this.start(window, cx)));
         div()
             .flex()
@@ -500,24 +441,6 @@ mod tests {
     }
 
     #[test]
-    fn what_the_user_does_without_is_not_asked_again() {
-        assert!(!asks(&[], ""));
-        assert!(asks(&[Need::Screen], ""));
-        assert!(!asks(&[Need::Screen], "screen\n"));
-        assert!(asks(&[Need::Screen, Need::Acting], "screen\n"));
-        // It is of no use without hearing.
-        assert!(asks(&[Need::Microphone], "microphone\n"));
-    }
-
-    #[test]
-    fn what_was_allowed_since_is_asked_again_once_it_is_taken_back() {
-        let without = still_without("screen\nacting\n", &[Need::Acting]);
-        assert_eq!(without, "acting\n");
-        assert!(asks(&[Need::Screen], &without));
-        assert_eq!(still_without("", &[Need::Screen]), "");
-    }
-
-    #[test]
     fn the_screen_is_asked_for_last() {
         assert_eq!(Need::ALL[HEARS], Need::Microphone);
         assert_eq!(Need::ALL[ACTS], Need::Acting);
@@ -528,7 +451,7 @@ mod tests {
     #[test]
     fn what_is_to_be_done_stands_out_one_at_a_time() {
         let next = |known: [Known; 3]| {
-            Permissions::still(PathBuf::new(), Language::English, false, known).comes_next()
+            Permissions::still(Language::English, false, known).comes_next()
         };
         let allowed = Known { allowed: true, ..Known::default() };
         let later = Known { asked: true, next: true, ..Known::default() };

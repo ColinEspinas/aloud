@@ -47,6 +47,11 @@ pub fn refused(need: Need) -> bool {
     need == Need::Microphone && microphone() == 1
 }
 
+/// Whether they said no to macOS itself, which only tells it of the microphone.
+pub fn denied(need: Need) -> bool {
+    need == Need::Microphone && microphone() == 2
+}
+
 /// Forgets what was allowed to a former version. macOS knows one that isn't
 /// signed by a developer it knows by its very bytes: a new version is
 /// another to it, which it shows as allowed and doesn't let do anything.

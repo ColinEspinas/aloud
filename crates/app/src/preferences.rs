@@ -823,7 +823,7 @@ impl Preferences {
     fn acting(&self, cx: &mut Context<Self>) -> AnyElement {
         let home = self.home.read(cx);
         let l = home.language();
-        let (settings, folder, gone) = (home.settings.clone(), home.folder(), home.folder_gone);
+        let (settings, gone) = (home.settings.clone(), home.folder_gone);
         let acts = self.switch("acts", settings.acts, cx, |settings, on| settings.acts = on);
         let mut rows = vec![SettingRow::new(
             l.pick("See and act", "Voir et agir"),
@@ -889,7 +889,7 @@ impl Preferences {
                     "Le microphone, l'écran, et agir dans les autres applications.",
                 ),
                 small("permissions", l.pick("Look at them", "Les voir"))
-                    .on_click(move |_, _, cx| permissions::open(folder.clone(), l, None, cx)),
+                    .on_click(move |_, _, cx| permissions::open(l, None, cx)),
             ));
         }
         rows_of(Card::new(), rows)

@@ -175,7 +175,7 @@ async fn permissions(folder: &Path, cx: &mut AsyncApp) -> anyhow::Result<()> {
         let window = cx
             .update(move |cx| {
                 cx.open_window(options(560., 460.), move |_, cx| {
-                    cx.new(move |_| Permissions::still(PathBuf::new(), language, false, states))
+                    cx.new(move |_| Permissions::still(language, false, states))
                 })
             })
             .await?;
@@ -253,6 +253,9 @@ async fn all(folder: &Path, cx: &mut AsyncApp) -> anyhow::Result<()> {
     }
     if only("--film") {
         return film::all(folder, cx).await;
+    }
+    if only("--questions") {
+        return card::questions(folder, cx).await;
     }
     if only("--card") {
         return card::all(folder, cx).await;

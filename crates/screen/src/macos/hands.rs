@@ -5,6 +5,7 @@
 
 use super::{frames, is_ours, place, point};
 use crate::{
+    access::{self, Need},
     is_watched, key,
     machine::{Hands, Point},
 };
@@ -167,6 +168,10 @@ pub fn watch(watching: bool) {
 /// Has macOS tell of each press and each move, until another watch starts or
 /// this one ends.
 fn follow(this: u64) {
+    // macOS would ask the user by itself, before they know what for.
+    if !access::has(Need::Acting) {
+        return;
+    }
     let wanted = [
         CGEventType::MouseMoved,
         CGEventType::LeftMouseDragged,

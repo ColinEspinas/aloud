@@ -9,6 +9,7 @@
 //! screen or acts on it goes through it, and can't forget to ask.
 
 use crate::{
+    access::{Lets, Need},
     machine::{
         Area, Button, Chord, Display, Done, Element, Frame, Handling, Hands, Machine, Modifier, Page,
         Pixels, Point, Selected, Stacked, Trouble,
@@ -231,7 +232,7 @@ impl Discreet {
     }
 
     /// Says no to what is done at `at` when it is in one of them.
-    fn lets(&self, at: Point) -> Done {
+    fn lets_at(&self, at: Point) -> Done {
         if self.judged().seen().iter().any(|area| area.has(at)) { refused() } else { Ok(()) }
     }
 
@@ -326,6 +327,18 @@ fn paint(pixels: &mut Pixels, area: Area, hidden: &[Area]) {
 }
 
 impl Machine for Discreet {
+    fn lets(&self, need: Need) -> Lets {
+        self.machine.lets(need)
+    }
+
+    fn will_let(&self, need: Need) -> bool {
+        self.machine.will_let(need)
+    }
+
+    fn has_asked(&self, need: Need) {
+        self.machine.has_asked(need);
+    }
+
     fn displays(&self) -> Vec<Display> {
         self.machine.displays()
     }
@@ -391,7 +404,7 @@ impl Machine for Discreet {
     }
 
     fn element_at(&self, at: Point) -> Option<Element> {
-        self.lets(at).ok()?;
+        self.lets_at(at).ok()?;
         self.machine.element_at(at)
     }
 
@@ -409,23 +422,23 @@ impl Machine for Discreet {
     }
 
     fn press(&self, at: Point, button: Button, times: u8, held: &[Modifier]) -> Done {
-        self.lets(at)?;
+        self.lets_at(at)?;
         self.machine.press(at, button, times, held)
     }
 
     fn hover(&self, at: Point) -> Done {
-        self.lets(at)?;
+        self.lets_at(at)?;
         self.machine.hover(at)
     }
 
     fn drag(&self, from: Point, to: Point, goes: &dyn Fn() -> bool) -> Done {
-        self.lets(from)?;
-        self.lets(to)?;
+        self.lets_at(from)?;
+        self.lets_at(to)?;
         self.machine.drag(from, to, goes)
     }
 
     fn scroll(&self, at: Point, right: i32, down: i32, goes: &dyn Fn() -> bool) -> Done {
-        self.lets(at)?;
+        self.lets_at(at)?;
         self.machine.scroll(at, right, down, goes)
     }
 

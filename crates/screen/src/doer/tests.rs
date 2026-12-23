@@ -7,6 +7,8 @@ use crate::{
 };
 use std::sync::mpsc::Receiver;
 
+mod allowing;
+
 /// A computer that only writes down what is done to it.
 #[derive(Default)]
 struct Pretend {
@@ -37,6 +39,28 @@ struct Pretend {
     notches: AtomicU64,
     /// How often what is in its window was asked for.
     listings: AtomicU64,
+    /// What the user lets be done of it, and what they do once the system
+    /// asks them. Its settings are in front from then on.
+    allowed: Mutex<Allowed>,
+    allows: Mutex<Allows>,
+    asked: Mutex<Vec<Need>>,
+    settings: AtomicBool,
+}
+
+/// What the user does of what the system asks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Allows {
+    #[default]
+    AtOnce,
+    /// It counts from the next start.
+    Later,
+    Never,
+}
+
+impl Pretend {
+    fn is_let(&self, need: Need) -> bool {
+        self.lets(need) == Lets::Yes
+    }
 }
 
 /// Something that comes on the screen after a step.
@@ -62,6 +86,21 @@ fn lock<T>(what: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl Machine for Pretend {
+    fn lets(&self, need: Need) -> Lets {
+        let allowed = *lock(&self.allowed);
+        if need == Need::Screen { allowed.screen } else { allowed.acting }
+    }
+    fn will_let(&self, need: Need) -> bool {
+        need == Need::Screen && lock(&self.asked).contains(&need) && *lock(&self.allows) == Allows::Later
+    }
+    fn has_asked(&self, need: Need) {
+        lock(&self.asked).push(need);
+        self.settings.store(true, Ordering::SeqCst);
+        if *lock(&self.allows) == Allows::AtOnce {
+            let mut allowed = lock(&self.allowed);
+            *if need == Need::Screen { &mut allowed.screen } else { &mut allowed.acting } = Lets::Yes;
+        }
+    }
     fn displays(&self) -> Vec<Display> {
         let (width, height) = lock(&self.size).unwrap_or((800, 600));
         vec![Display {
@@ -70,6 +109,9 @@ impl Machine for Pretend {
         }]
     }
     fn pixels(&self, area: Area) -> Done<Pixels> {
+        if !self.is_let(Need::Screen) {
+            return Err(Trouble("the screen can't be seen".into()));
+        }
         let shade = if self.still.load(Ordering::SeqCst) {
             0
         } else {
@@ -106,13 +148,26 @@ impl Machine for Pretend {
         lock(&self.written).iter().map(|word| vec![word.clone()]).collect()
     }
     fn frames(&self) -> Vec<Frame> {
-        lock(&self.front).clone().into_iter().collect()
+        let front = lock(&self.front).clone();
+        let settings = front.clone().filter(|_| self.settings.load(Ordering::SeqCst)).map(|front| Frame {
+            id: 99,
+            title: "Accessibility".into(),
+            program: "System Settings".into(),
+            ..front
+        });
+        settings.into_iter().chain(front).collect()
     }
     fn elements(&self, _: isize, _: Area) -> Vec<Element> {
         self.listings.fetch_add(1, Ordering::SeqCst);
+        if !self.is_let(Need::Acting) {
+            return Vec::new();
+        }
         lock(&self.elements).clone()
     }
     fn text(&self, _: isize) -> String {
+        if !self.is_let(Need::Acting) {
+            return String::new();
+        }
         lock(&self.text).clone()
     }
     fn element_at(&self, at: Point) -> Option<Element> {
@@ -128,6 +183,7 @@ impl Machine for Pretend {
         lock(&self.selected).clone()
     }
     fn press(&self, at: Point, _: Button, times: u8, _: &[Modifier]) -> Done {
+        assert!(self.is_let(Need::Acting), "nothing is pressed before it is allowed");
         self.did(format!("press {},{} x{times}", at.x, at.y))
     }
     fn hover(&self, at: Point) -> Done {
@@ -156,6 +212,7 @@ impl Machine for Pretend {
         self.did(format!("scroll {notches} of {right},{down}"))
     }
     fn write(&self, text: &str) -> Done {
+        assert!(self.is_let(Need::Acting), "nothing is written before it is allowed");
         if self.slow.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(15));
         }
@@ -165,6 +222,9 @@ impl Machine for Pretend {
         self.did(format!("key {:?}", chord.key))
     }
     fn handle(&self, _: isize, handling: Handling) -> Done {
+        if handling == Handling::Front {
+            self.settings.store(false, Ordering::SeqCst);
+        }
         self.did(format!("{handling:?}"))
     }
     fn open(&self, what: &str) -> Done<String> {
@@ -197,7 +257,11 @@ const WAITED: Duration = Duration::from_secs(8);
 
 impl Tried {
     fn new(program: &str, elements: Vec<Element>) -> Self {
-        let machine = Arc::new(Pretend::default());
+        Self::with(program, elements, Allowed::default())
+    }
+
+    fn with(program: &str, elements: Vec<Element>, allowed: Allowed) -> Self {
+        let machine = Arc::new(Pretend { allowed: Mutex::new(allowed), ..Pretend::default() });
         *lock(&machine.front) = Some(Frame {
             id: 7,
             title: "A window".into(),

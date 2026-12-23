@@ -175,6 +175,11 @@ impl Own {
         (self.looks, self.found, self.rounds, self.together) = (false, None, 0, 0);
     }
 
+    /// This is to be told before the next message.
+    pub fn is_first(&mut self, told: &'static str) {
+        self.first = Some(told);
+    }
+
     /// The agent remembers nothing of what it was told.
     pub fn forgets(&mut self) {
         self.remembered.clear();

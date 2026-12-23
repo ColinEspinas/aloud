@@ -701,7 +701,9 @@ impl Talk {
         // instead is answered; the one before notes are taken waits for no
         // turn, and can be asked for again.
         let beside = self.question().and_then(acting::is_beside);
-        if beside.is_some() || self.question().is_some_and(acting::is_for_notes) {
+        // Who writes needs no microphone to be.
+        let waits = |question: &Question| acting::is_for_notes(question) || acting::is_to_hear(question);
+        if beside.is_some() || self.question().is_some_and(waits) {
             self.close_question();
         }
         if approval::stops(&text) {
