@@ -484,10 +484,8 @@ async fn chooses(home: &Entity<Home>, folder: &Path, cx: &mut AsyncApp) -> anyho
     hands.click(NAME, line(1), cx).await?;
     anyhow::ensure!(speaker(cx)[0] != "Emily", "the pointer chooses again");
     hands.page.update(cx, |_, window, _| window.remove_window())?;
-    // What makes the voices of a graphics card is on no Mac.
-    let offered = cx.read_entity(home, |home, _| home.shown.natural_comes);
-    log::info!("the voices of a graphics card are offered: {offered}");
-    anyhow::ensure!(!(cfg!(target_os = "macos") && offered), "they can't speak here");
+    let (offered, card) = cx.read_entity(home, |home, _| (home.shown.natural_comes, home.shown.card));
+    log::info!("the voices of a graphics card are offered: {offered}, and can speak here: {card}");
     let hands = Hands::open(home, cx).await?;
     hands.click(CHANGE.0, CHANGE.1, cx).await?;
     write(&folder.join("chosen.png"), hands.page, cx).await?;

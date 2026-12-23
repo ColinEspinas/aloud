@@ -25,6 +25,17 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$program" "$app/Contents/MacOS/aloud"
 cp "$root/LICENSE" "$root/NOTICE" "$app/Contents/Resources/"
+# What makes the voices of a graphics card goes with it when it was built, with
+# scripts/build-natural-macos.sh: without it they are not offered. Beside the
+# program, where only programs may be: its licenses are with the others.
+natural="$app/Contents/MacOS/natural/tts-server"
+if [ -x "$root/dist/natural/tts-server" ]; then
+    mkdir -p "$(dirname "$natural")"
+    cp "$root/dist/natural/tts-server" "$natural"
+    cp "$root/dist/natural/LICENSES.txt" "$app/Contents/Resources/LICENSES-natural.txt"
+else
+    echo "without the voices of a graphics card: dist/natural isn't built"
+fi
 # Its icon, in every size macOS shows it in.
 icons="$(mktemp -d)/Aloud.iconset"
 mkdir -p "$icons"
@@ -88,6 +99,10 @@ plutil -lint "$app/Contents/Info.plist"
 signs="${ALOUD_SIGN_AS:-}"
 if [ -z "$signs" ] && security find-identity -p codesigning | grep -q '"Aloud local"'; then
     signs="Aloud local"
+fi
+# From the inside out: the application is signed with what is in it.
+if [ -f "$natural" ]; then
+    codesign --force --sign "${signs:--}" --identifier com.colinespinas.aloud.natural "$natural"
 fi
 codesign --force --sign "${signs:--}" "$app"
 codesign --verify --strict "$app"

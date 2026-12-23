@@ -695,6 +695,24 @@ impl Picker {
                     "Gratuit. La voix est faite sur cet ordinateur.",
                 ),
             ),
+            // A Mac has no card apart: its memory is the one of all it does.
+            Need::Card if shown.card && cfg!(target_os = "macos") => (
+                l.pick("Your Mac can run it", "Votre Mac convient"),
+                l.pick(
+                    "Free, and the most natural. Uses 3\u{a0}GB of its memory.",
+                    "Gratuit, et le plus naturel. Utilise 3\u{a0}Go de sa mémoire.",
+                ),
+            ),
+            Need::Card if cfg!(target_os = "macos") => (
+                l.pick(
+                    "Needs an Apple chip and 16\u{a0}GB of memory",
+                    "Demande une puce Apple et 16\u{a0}Go de mémoire",
+                ),
+                l.pick(
+                    "This Mac can't run these voices. You can still hear them.",
+                    "Ce Mac ne peut pas les faire parler. Vous pouvez quand même les écouter.",
+                ),
+            ),
             Need::Card if shown.card => (
                 l.pick("Your graphics card can run it", "Votre carte graphique convient"),
                 l.pick(

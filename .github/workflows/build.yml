@@ -70,6 +70,16 @@ jobs:
         run: cargo build --release --workspace
       - name: Test
         run: cargo test --release --workspace --no-fail-fast
+      # Built once for each version of it: the package takes it from there.
+      - name: Find the program of the natural voices
+        id: natural
+        uses: actions/cache@v4
+        with:
+          path: dist/natural
+          key: natural-macos-${{ hashFiles('scripts/build-natural-macos.sh', 'scripts/build-natural.cmd') }}
+      - name: Build the program of the natural voices
+        if: steps.natural.outputs.cache-hit != 'true'
+        run: sh scripts/build-natural-macos.sh
       - name: Package
         run: sh scripts/package-macos.sh
       - uses: actions/upload-artifact@v4

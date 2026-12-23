@@ -473,7 +473,7 @@ struct Server {
     child: Child,
     at: SocketAddr,
     /// It ends with the application, however that one ends.
-    _tied: Option<Tied>,
+    tied: Option<Tied>,
 }
 
 impl Server {
@@ -514,7 +514,7 @@ impl Server {
         let mut server = Self {
             child,
             at,
-            _tied: tied,
+            tied,
         };
         let asked = Instant::now();
         while !server.is_ready() {
@@ -631,6 +631,8 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
+        // First: once this one has ended, its number may be another's.
+        drop(self.tied.take());
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -818,27 +820,59 @@ mod system {
 
 #[cfg(not(windows))]
 mod system {
-    use std::process::Child;
+    use std::process::{Child, Command, Stdio};
 
-    /// It is ended with the voice.
-    pub struct Tied;
+    /// Waits for what it reads from to be closed, and ends the program `$0`.
+    const ENDS_IT: &str = r#"read _; kill -9 "$0""#;
+
+    /// What ends a program when this one ends: it waits at the end of a pipe
+    /// that only this one holds, and that the system closes with it, even when
+    /// it failed.
+    pub struct Tied(pub(super) Child);
 
     impl Tied {
-        pub fn to_this(_: &Child) -> Option<Self> {
-            Some(Self)
+        pub fn to_this(child: &Child) -> Option<Self> {
+            Command::new("/bin/sh")
+                .args(["-c", ENDS_IT, &child.id().to_string()])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|error| log::warn!("voice: its program may outlive this one: {error}"))
+                .ok()
+                .map(Self)
         }
     }
 
+    impl Drop for Tied {
+        fn drop(&mut self) {
+            // Before its pipe is closed: it ends nothing.
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// The program is made for the Macs with a chip of Apple's: what makes
+    /// their pictures shares the memory of the computer, of which the voices
+    /// take 3 GB.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     pub fn has_card() -> bool {
-        // The program is only made for Windows so far.
+        const MEMORY: u64 = 16 << 30;
+        objc2_foundation::NSProcessInfo::processInfo().physicalMemory() >= MEMORY
+    }
+
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    pub fn has_card() -> bool {
+        // It is made for no other.
         false
     }
 }
 
 use system::Tied;
 
-/// Whether a graphics card of this computer has the memory to make them. It
-/// is told once they are started whether it is fast enough.
+/// Whether a graphics card of this computer has the memory to make them, or
+/// the computer itself where they share it. It is told once they are started
+/// whether it is fast enough.
 pub fn has_card() -> bool {
     system::has_card()
 }
@@ -880,7 +914,7 @@ mod tests {
             // It ends once there is nothing more to sort.
             let mut child = Command::new("sort").stdin(Stdio::piped()).stdout(Stdio::null()).spawn()?;
             *self.runs.lock().expect("held") = child.stdin.take();
-            Ok(Server { child, at, _tied: None })
+            Ok(Server { child, at, tied: None })
         }
 
         /// The voice of it, and what it tells.
@@ -969,6 +1003,35 @@ mod tests {
         assert_eq!(spoken.recv_timeout(SOON), Ok(Spoken::Works(false)));
         assert!(matches!(spoken.recv_timeout(SOON), Ok(Spoken::Sound { turn: 1, .. })));
         assert_eq!(spoken.recv_timeout(SOON), Ok(Spoken::Works(true)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_program_ends_with_what_started_it_and_not_before() {
+        let program = || Command::new("sleep").arg("60").spawn().expect("it starts");
+        let ends = |child: &mut Child| {
+            let asked = Instant::now();
+            while asked.elapsed() < Duration::from_secs(10) {
+                if child.try_wait().expect("known").is_some() {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            false
+        };
+        // The system closes what a program that failed held.
+        let mut child = program();
+        let mut tied = Tied::to_this(&child).expect("it is tied");
+        assert!(child.try_wait().expect("known").is_none(), "it runs");
+        drop(tied.0.stdin.take());
+        assert!(ends(&mut child), "it outlives what started it");
+        // Let go of, it ends nothing: that number may be another's.
+        let mut child = program();
+        drop(Tied::to_this(&child));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(child.try_wait().expect("known").is_none(), "it was ended");
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     #[test]

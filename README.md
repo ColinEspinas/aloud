@@ -83,8 +83,8 @@ In large words on the screen, and in notes beside what it speaks of.
 ### It has the voice you choose
 
 Voices that run on your computer, in English and French, more natural ones if it
-has a graphics card with 6 GB of memory (Windows), or any voice of your
-ElevenLabs account.
+has a graphics card with 6 GB of memory (Windows) or an Apple chip and 16 GB of
+memory (Mac), or any voice of your ElevenLabs account.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/readme/voices-dark.webp">
@@ -171,6 +171,7 @@ terminal, which macOS would ask you to allow in its place:
 
 ```sh
 sh scripts/local-identity.sh   # once: macOS then keeps what you allow from one build to the next
+sh scripts/build-natural-macos.sh   # once, with CMake: what makes the more natural voices
 cargo build --release && sh scripts/package-macos.sh
 open dist/Aloud.app
 ```
@@ -185,7 +186,7 @@ asks for everything again.
 | test everything | `cargo test --workspace` |
 | start it with neither microphone nor speakers | add `--silent` after `--profile <folder>` |
 | see more in the log, with what is said and done | set `ALOUD_LOG=debug` |
-| build what makes the voices of a graphics card, for the package | `scripts\build-natural.cmd` |
+| build what makes the voices of a graphics card, for the package | `scripts\build-natural.cmd`, `sh scripts/build-natural-macos.sh` on a Mac |
 | package it for Windows, into `dist/Aloud` | `scripts/package-windows.ps1` |
 | package it for macOS, into `dist/Aloud-macos-*.dmg` | `sh scripts/package-macos.sh` |
 
