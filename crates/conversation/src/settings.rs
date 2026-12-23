@@ -139,7 +139,13 @@ impl Default for Settings {
             manner: Manner::default(),
             reading: Reading::default(),
             writes: false,
-            writes_shortcut: "alt+shift+t".into(),
+            // Some macOS 15 refuse those held with Option and Shift alone.
+            writes_shortcut: if cfg!(target_os = "macos") {
+                "ctrl+alt+t"
+            } else {
+                "alt+shift+t"
+            }
+            .into(),
             style: String::new(),
             patience: 400,
             interruptible: true,

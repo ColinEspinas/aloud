@@ -44,7 +44,7 @@ pub fn has(need: Need) -> bool {
 }
 
 pub fn refused(need: Need) -> bool {
-    need == Need::Microphone && matches!(microphone(), 1 | 2)
+    need == Need::Microphone && microphone() == 1
 }
 
 /// Forgets what was allowed to a former version. macOS knows one that isn't
@@ -69,6 +69,11 @@ pub fn ask(need: Need) {
     static ACTING: AtomicBool = AtomicBool::new(false);
     match need {
         Need::Microphone => {
+            // It was no, or it was yes to a former version: only once that is
+            // forgotten does macOS ask again.
+            if microphone() == 2 {
+                forget("Microphone");
+            }
             let told = RcBlock::new(|_: Bool| {});
             // SAFETY: the block is kept by macOS until it was called.
             unsafe {

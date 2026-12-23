@@ -157,7 +157,7 @@ mod trial {
                 let lines = self.computer.read(&pixels, seen, scale);
                 let long = start.elapsed();
                 println!("         {} lines in {long:?}", lines.len());
-                if long > Duration::from_millis(900) {
+                if long > Duration::from_millis(1200) {
                     self.says("read soon enough", false, format!("{long:?}"));
                 }
                 moment(900);

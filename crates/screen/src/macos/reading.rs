@@ -17,9 +17,9 @@ use objc2_vision::{
 };
 use std::{
     sync::{
-        Arc,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
-        mpsc::channel,
+        mpsc::{Receiver, channel},
     },
     thread,
     time::{Duration, Instant},
@@ -32,13 +32,44 @@ const SURE: f32 = 0.35;
 /// How long the careful reading is waited for: the user waits for the answer
 /// all that time.
 const PATIENCE: Duration = Duration::from_millis(400);
+/// And the fast one, after it. The answer is given without either.
+const LAST: Duration = Duration::from_millis(500);
+/// How long this Mac is only read fast, once it was slow.
+const SLOW: Duration = Duration::from_secs(600);
 
-/// It took longer than that, and not only the first time, which has to be
-/// made ready: this Mac is read fast.
-static SLOW: AtomicBool = AtomicBool::new(false);
-static READY: AtomicBool = AtomicBool::new(false);
-/// One is still under way.
+/// How long the careful reading takes here.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Pace {
+    /// It wasn't read yet.
+    Unknown,
+    /// It was read once, and slowly: it had to be made ready.
+    Began,
+    Quick,
+    Slow(Instant),
+}
+
+static PACE: Mutex<Pace> = Mutex::new(Pace::Unknown);
+/// A careful reading is still under way.
 static BUSY: AtomicBool = AtomicBool::new(false);
+
+impl Pace {
+    fn now() -> Self {
+        *PACE.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// What it is once one took `long`.
+    fn took(self, long: Duration, now: Instant) -> Self {
+        match self {
+            _ if long <= PATIENCE => Self::Quick,
+            Self::Unknown => Self::Began,
+            _ => Self::Slow(now),
+        }
+    }
+
+    fn is_slow(self, now: Instant) -> bool {
+        matches!(self, Self::Slow(since) if now.saturating_duration_since(since) < SLOW)
+    }
+}
 
 pub fn read(area: Area) -> Vec<Vec<Word>> {
     let start = Instant::now();
@@ -46,38 +77,48 @@ pub fn read(area: Area) -> Vec<Vec<Word>> {
         return Vec::new();
     };
     let pixels = Arc::new(pixels);
-    let careful = carefully(&pixels, part);
-    let how = if careful.is_some() { "carefully" } else { "fast" };
-    let lines = careful.unwrap_or_else(|| lines(&pixels, part, VNRequestTextRecognitionLevel::Fast));
+    let pace = Pace::now();
+    let careful = (!pace.is_slow(start) && !BUSY.swap(true, Ordering::AcqRel)).then(|| {
+        begin(&pixels, part, VNRequestTextRecognitionLevel::Accurate, |long| {
+            let mut pace = PACE.lock().unwrap_or_else(PoisonError::into_inner);
+            *pace = pace.took(long, Instant::now());
+            log::debug!("screen: a careful reading took {long:?}: {pace:?}");
+            BUSY.store(false, Ordering::Release);
+        })
+    });
+    let fast = || begin(&pixels, part, VNRequestTextRecognitionLevel::Fast, |_| {});
+    // Both at once, until it is known to be quick.
+    let ahead = (pace != Pace::Quick).then(fast);
+    let read = careful.and_then(|careful| careful.recv_timeout(PATIENCE).ok());
+    let how = if read.is_some() { "carefully" } else { "fast" };
+    let lines = read.or_else(|| ahead.unwrap_or_else(fast).recv_timeout(LAST).ok());
+    let Some(lines) = lines else {
+        log::info!("screen: no time to read the picture, after {:?}", start.elapsed());
+        return Vec::new();
+    };
     log::debug!("screen: {} lines read {how} in the picture in {:?}", lines.len(), start.elapsed());
     lines
 }
 
-/// What the careful reading finds, unless it takes too long.
-fn carefully(pixels: &Arc<Pixels>, part: Area) -> Option<Vec<Vec<Word>>> {
-    if SLOW.load(Ordering::Relaxed) || BUSY.swap(true, Ordering::AcqRel) {
-        return None;
-    }
+/// Reads `pixels` on a thread of its own, which says how long it took.
+fn begin(
+    pixels: &Arc<Pixels>,
+    part: Area,
+    how: VNRequestTextRecognitionLevel,
+    took: impl FnOnce(Duration) + Send + 'static,
+) -> Receiver<Vec<Vec<Word>>> {
     let (told, found) = channel();
     let pixels = pixels.clone();
-    let started = thread::Builder::new().name("reading".into()).spawn(move || {
+    let work = move || {
         let start = Instant::now();
-        let lines = autoreleasepool(|_| {
-            lines(&pixels, part, VNRequestTextRecognitionLevel::Accurate)
-        });
-        let long = start.elapsed();
-        if READY.swap(true, Ordering::Relaxed) && long > PATIENCE {
-            log::info!("screen: read fast from now on, a careful reading took {long:?}");
-            SLOW.store(true, Ordering::Relaxed);
-        }
-        BUSY.store(false, Ordering::Release);
+        let lines = autoreleasepool(|_| lines(&pixels, part, how));
+        took(start.elapsed());
         let _ = told.send(lines);
-    });
-    if started.is_err() {
-        BUSY.store(false, Ordering::Release);
-        return None;
+    };
+    if let Err(error) = thread::Builder::new().name("reading".into()).spawn(work) {
+        log::warn!("screen: the picture can't be read: {error}");
     }
-    found.recv_timeout(PATIENCE).ok()
+    found
 }
 
 fn image(pixels: &Pixels) -> Option<CFRetained<CGImage>> {
@@ -151,4 +192,20 @@ fn lines(pixels: &Pixels, part: Area, how: VNRequestTextRecognitionLevel) -> Vec
             }])
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_slow_mac_is_read_fast_for_a_while() {
+        let (now, slow, quick) = (Instant::now(), PATIENCE * 3, PATIENCE / 3);
+        let first = Pace::Unknown.took(slow, now);
+        assert!(!first.is_slow(now), "the first one had to be made ready");
+        let then = first.took(slow, now);
+        assert!(then.is_slow(now) && !then.is_slow(now + SLOW));
+        assert_eq!(first.took(quick, now), Pace::Quick);
+        assert!(Pace::Quick.took(slow, now).is_slow(now));
+    }
 }

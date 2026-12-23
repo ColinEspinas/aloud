@@ -44,6 +44,14 @@ fn asks(missing: &[Need], without: &str) -> bool {
         .any(|need| *need == Need::Microphone || !without.lines().any(|line| line == name(*need)))
 }
 
+/// Whether macOS runs a copy of it from a place of its own, as it does when
+/// it is opened from its disk image or from the downloads: what is allowed
+/// there is lost by the next start.
+fn astray(program: &std::path::Path) -> bool {
+    let program = program.to_string_lossy();
+    program.contains("/AppTranslocation/") || program.starts_with("/Volumes/Aloud")
+}
+
 /// Whether the application has to wait for the user to allow something.
 pub fn wait(folder: &std::path::Path) -> bool {
     let missing: Vec<Need> = Need::ALL.into_iter().filter(|need| !access::has(*need)).collect();
@@ -67,6 +75,8 @@ pub struct Permissions {
     known: [Known; 3],
     /// The application runs already: this was opened from its settings.
     running: bool,
+    /// It isn't where it has to be for what is allowed to last.
+    astray: bool,
 }
 
 /// Opens the window.
@@ -139,6 +149,7 @@ impl Permissions {
             language,
             known,
             running,
+            astray: std::env::current_exe().is_ok_and(|program| astray(&program)),
         }
     }
 
@@ -239,6 +250,12 @@ impl Permissions {
     /// What it can't do yet, once it can start.
     fn lacks(&self) -> Option<&'static str> {
         let l = self.language;
+        if self.astray {
+            return Some(l.pick(
+                "First quit Aloud, drag it to Applications, and open it from there: else macOS forgets what you allow.",
+                "Quittez d'abord Aloud, glissez-le dans Applications et ouvrez-le de là : sinon macOS oublie ce que vous autorisez.",
+            ));
+        }
         let [hears, sees, acts] = self.known.map(|known| known.allowed || known.asked);
         match (hears, sees, acts) {
             (false, ..) => Some(l.pick(
@@ -273,7 +290,7 @@ impl Permissions {
             })
             .variant(ButtonVariant::Primary)
             .size(ButtonSize::Md)
-            .disabled(!hears)
+            .disabled(!hears || self.astray)
             .on_click(cx.listener(|this, _, _, cx| this.start(cx)));
         div()
             .flex()
@@ -341,6 +358,14 @@ impl Render for Permissions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn it_is_astray_until_it_is_among_the_applications() {
+        let is = |program: &str| astray(std::path::Path::new(program));
+        assert!(is("/private/var/folders/x/T/AppTranslocation/1F/d/Aloud.app/Contents/MacOS/aloud"));
+        assert!(is("/Volumes/Aloud/Aloud.app/Contents/MacOS/aloud"));
+        assert!(!is("/Applications/Aloud.app/Contents/MacOS/aloud"));
+    }
 
     #[test]
     fn what_the_user_does_without_is_not_asked_again() {

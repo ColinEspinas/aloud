@@ -22,7 +22,7 @@ use self::{
     show::{End, Past, Seen, Show},
 };
 use crate::{
-    awake::Frames,
+    awake::{Clock, Frames},
     ball::{Calls, Spot},
     home::Home,
     motion::{How, Value},
@@ -71,6 +71,8 @@ const CLOSE_LOOK: Duration = Duration::from_millis(12);
 const HELD_LOOK: Duration = Duration::from_millis(5);
 /// While it is put away.
 const AWAY_LOOK: Duration = Duration::from_millis(40);
+/// Later than this, it is told in the log.
+const LATE: Duration = Duration::from_millis(250);
 /// How far the pointer goes before the bar goes with it.
 const HELD: i32 = 5;
 /// How long the buttons stay once the pointer left.
@@ -133,7 +135,12 @@ pub fn open(home: Entity<Home>, cx: &mut App) {
         // two looks, GPUI is not at work.
         let mut passes = None;
         let mut shown = true;
+        let mut clock = Clock::new(cx.background_executor().clone());
         loop {
+            let late = clock.late();
+            if late > LATE {
+                log::info!("pill: held up for {} ms", late.as_millis());
+            }
             let Ok(wish) = pill.update(cx, |pill, cx| pill.look(native, cx)) else {
                 break;
             };
@@ -153,7 +160,7 @@ pub fn open(home: Entity<Home>, cx: &mut App) {
                     native.takes_keyboard(takes);
                 }
             }
-            cx.background_executor().timer(wish.wait).await;
+            clock.after(wish.wait).await;
         }
     })
     .detach();

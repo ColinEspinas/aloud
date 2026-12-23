@@ -337,6 +337,20 @@ async fn write<V: Render>(
     Ok(())
 }
 
+/// Sleeps a little again and again, and tells when it is woken late: what
+/// the system does to the threads that only listen and talk.
+fn asleep() {
+    let long = std::time::Duration::from_millis(40);
+    loop {
+        let due = std::time::Instant::now() + long;
+        std::thread::sleep(long);
+        let late = due.elapsed();
+        if late > std::time::Duration::from_millis(250) {
+            log::info!("thread: held up for {} ms", late.as_millis());
+        }
+    }
+}
+
 /// The windows as the user has them, for a few seconds, with nothing that
 /// listens nor acts: the agent works, draws, answers beside things, then all
 /// of it leaves.
@@ -345,9 +359,9 @@ pub fn live(seconds: u64) {
         .with_assets(fndn::Assets)
         .run(move |cx| {
             fndn::init(cx);
-            // To see what the system does to it otherwise.
-            if std::env::var_os("ALOUD_NAPS").is_none() {
-                crate::awake::stay(cx);
+            crate::awake::stay(cx);
+            if std::env::var("ALOUD_AWAKE").is_ok_and(|how| how.contains("thread")) {
+                std::thread::spawn(asleep);
             }
             cx.set_quit_mode(QuitMode::Explicit);
             let home = cx.new(|_| Home::still(Settings::default(), Shown::default()));
@@ -398,12 +412,13 @@ pub fn live(seconds: u64) {
                     },
                 ];
                 let step = Duration::from_secs(seconds) / steps.len() as u32;
+                let mut clock = crate::awake::Clock::new(cx.background_executor().clone());
                 // The bar takes its place first.
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 for (at, change) in steps.into_iter().enumerate() {
                     log::debug!("step {at}");
                     told(&home, change, cx);
-                    cx.background_executor().timer(step).await;
+                    clock.after(step).await;
                 }
                 cx.update(|cx| cx.quit());
             })

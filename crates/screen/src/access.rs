@@ -41,8 +41,8 @@ pub fn has(need: Need) -> bool {
     system::has(need)
 }
 
-/// Whether the system won't ask again: the user has to change it in its
-/// settings.
+/// Whether the system won't ask the user, whatever is done: someone else
+/// decides for this computer.
 pub fn refused(need: Need) -> bool {
     system::refused(need)
 }
