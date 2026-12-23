@@ -983,6 +983,9 @@ fn what_the_program_says_is_not_the_agent_s_words() {
     assert_eq!(acp.read(&told.to_string()).events, []);
 }
 
+/// What keeps a session out of the lists of Claude's own applications.
+const APART: &str = "/_meta/claudeCode/options/settings/remoteControlAtStartup";
+
 #[test]
 fn a_conversation_is_taken_up_again() {
     let folder = tempfile::tempdir().expect("a folder");
@@ -997,6 +1000,7 @@ fn a_conversation_is_taken_up_again() {
     assert_eq!(line["method"], "session/resume");
     assert_eq!(line["params"]["sessionId"], "s7");
     assert_eq!(line["params"]["systemPrompt"]["mode"], "append");
+    assert_eq!(line["params"].pointer(APART), Some(&json!(false)));
     assert!(acp.read(&answer(&json!(1), json!({})).to_string()).events.contains(&Event::Ready));
     let given: Value = serde_json::from_str(&acp.prompt("Go on".into())[0]).expect("JSON");
     assert_eq!(given["params"]["sessionId"], "s7");
@@ -1012,6 +1016,7 @@ fn a_conversation_is_taken_up_again() {
     assert_eq!(line["method"], "session/new");
     assert_eq!(line["params"].get("sessionId"), None);
     assert_eq!(line["params"]["systemPrompt"]["mode"], "append");
+    assert_eq!(line["params"].pointer(APART), Some(&json!(false)));
 
     // One that can't take any up isn't asked to.
     let mut acp = acp::Acp::new(AgentKind::ClaudeCode, &resumes);
@@ -1082,6 +1087,8 @@ fn a_long_conversation_goes_on_in_a_copy_made_shorter_meanwhile() {
     assert_eq!((method.as_str(), &asked["sessionId"]), ("session/fork", &json!("s1")));
     // It is told how to behave as the first one was.
     assert_eq!(asked["systemPrompt"]["content"][0]["text"], json!("Your words are spoken aloud."));
+    assert_eq!(asked.pointer(APART), Some(&json!(false)));
+    assert_eq!(asked["_meta"]["claudeCode"]["options"]["env"]["CLAUDE_CODE_TRANSCRIPT_LOCAL_GC"], "1");
     // One is enough.
     assert_eq!(acp.tidy(false), (false, vec![]));
 

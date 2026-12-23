@@ -393,6 +393,15 @@ impl Acp {
                     "cwd": self.folder,
                     "mcpServers": self.servers,
                 });
+                if self.kind == AgentKind::ClaudeCode {
+                    // A user may have every session of theirs followed from
+                    // Claude's own applications: these, and their copies,
+                    // would fill the list there. Forbidden rather than not
+                    // asked for, the agent would tell of it in its answers.
+                    params["_meta"] = json!({
+                        "claudeCode": { "options": { "settings": { "remoteControlAtStartup": false } } },
+                    });
+                }
                 // Added to the agent's own: replaced, it would forget how
                 // to use its tools.
                 if result
@@ -631,9 +640,8 @@ impl Acp {
         if self.kind == AgentKind::ClaudeCode {
             // The copy's own record begins at its summary: all that was said
             // before is in the first one's, which stays.
-            params["_meta"] = json!({
-                "claudeCode": { "options": { "env": { "CLAUDE_CODE_TRANSCRIPT_LOCAL_GC": "1" } } },
-            });
+            params["_meta"]["claudeCode"]["options"]["env"] =
+                json!({ "CLAUDE_CODE_TRANSCRIPT_LOCAL_GC": "1" });
         }
         self.spare = Some(Spare::new(&self.last));
         (false, vec![self.request(Asked::Copy, "session/fork", params)])
