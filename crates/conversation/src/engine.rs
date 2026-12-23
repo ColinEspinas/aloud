@@ -438,8 +438,8 @@ const BEGAN: Duration = Duration::from_secs(2);
 /// sooner.
 const AT_ONCE: Duration = Duration::from_millis(250);
 
-/// How long a natural voice waits at most before its first word: on a busy
-/// Mac, it was up to 30 ms late in it.
+/// How long a natural voice waits at most before its first word, on a computer
+/// that is busy: on a Mac, it was up to 90 ms late in it.
 const LEADS: Duration = Duration::from_millis(100);
 
 /// The turns of the sentences tried are far above the conversation's: the

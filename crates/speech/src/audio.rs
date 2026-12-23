@@ -107,8 +107,11 @@ struct Queue {
     /// It stopped in the middle of a word, for want of more, or begins: for
     /// how many samples what came since has waited, and may at most.
     late: Option<(usize, usize)>,
-    /// How long what begins may wait, in milliseconds, for enough to be there.
+    /// How long what begins may wait, in milliseconds, for enough to be there,
+    /// once it stopped in the middle of a word: when it last did.
     leads: usize,
+    stopped: bool,
+    slow: Option<Instant>,
 }
 
 impl Queue {
@@ -162,6 +165,7 @@ impl Queue {
             parts = true;
             if !self.sounding && !self.paused && !self.whole && self.lately > QUIET {
                 self.late = Some((0, self.rate as usize * AHEAD / 1000));
+                self.stopped = true;
             }
         }
         let sample = sample.unwrap_or_default();
@@ -192,10 +196,15 @@ impl Default for Queue {
             whole: true,
             late: None,
             leads: 0,
+            stopped: false,
+            slow: None,
         }
     }
 }
 
+/// How long the computer is taken to be busy, once a voice stopped in the
+/// middle of a word for it.
+const SLOW: Duration = Duration::from_secs(10 * 60);
 /// The samples a sound fades over: 10 ms.
 const FADE: usize = 480;
 /// A sound that stops louder than this stops in the middle of a word.
@@ -265,9 +274,9 @@ impl Player {
         self.add(&bringing.bring(samples, rate, to), false);
     }
 
-    /// What begins from now on waits that long at most, for more of it to be
-    /// there: a voice that is made hardly faster than it is said would stop
-    /// in its first word when the computer is busy.
+    /// What begins waits that long at most, for more of it to be there, for as
+    /// long as the computer is busy: a voice that is made hardly faster than it
+    /// is said then stops in its first word. It is known to be by one that did.
     pub fn leads(&self, by: Duration) {
         self.queue().leads = by.as_millis() as usize;
     }
@@ -284,7 +293,11 @@ impl Player {
         if queue.deaf || samples.is_empty() {
             return;
         }
-        if queue.leads > 0 && !queue.sounding && queue.samples.is_empty() && queue.late.is_none() {
+        if std::mem::take(&mut queue.stopped) {
+            queue.slow = Some(Instant::now());
+        }
+        let slow = queue.slow.is_some_and(|slow| slow.elapsed() < SLOW);
+        if slow && queue.leads > 0 && !queue.sounding && queue.samples.is_empty() && queue.late.is_none() {
             queue.late = Some((0, queue.rate as usize * queue.leads / 1000));
         }
         queue.samples.extend(samples);
@@ -1488,7 +1501,7 @@ mod tests {
     }
 
     #[test]
-    fn a_voice_made_just_in_time_begins_once_there_is_some_of_it() {
+    fn a_voice_that_stopped_begins_from_then_on_once_there_is_some_of_it() {
         let player = |leads: u64| {
             let player = Player::default();
             player.queue().rate = RATE;
@@ -1515,18 +1528,28 @@ mod tests {
             let hole = heard[begins..begins + lasts].windows(480).any(|some| some.iter().all(|sample| sample.abs() < 0.001));
             (begins, hole)
         };
-        assert!(holes(&hears(&player(0))).1, "it stops without");
-        let (begins, hole) = holes(&hears(&player(100)));
-        assert!(!hole, "it stops");
-        assert!(begins <= RATE as usize * 101 / 1000, "it begins after {begins} samples");
+        // Nothing is waited for until it stopped once.
+        let slow = player(100);
+        let (begins, hole) = holes(&hears(&slow));
+        assert!(hole && begins < 480, "it begins after {begins} samples");
+        let (begins, hole) = holes(&hears(&slow));
+        assert!(!hole, "it stops again");
+        assert!(begins > 480 && begins <= RATE as usize * 101 / 1000, "it begins after {begins} samples");
+        let never = player(0);
+        hears(&never);
+        assert!(holes(&hears(&never)).1, "it isn't to wait");
         // What is there at once, or whole, doesn't wait.
-        let there = player(100);
-        there.play(&note(RATE as usize / 4), RATE);
-        assert!(played(&there, 480).iter().any(|sample| sample.abs() > 0.01));
-        let short = player(100);
-        short.play(&note(2000), RATE);
-        short.finish();
-        assert!(played(&short, 480).iter().any(|sample| sample.abs() > 0.01));
+        slow.play(&note(RATE as usize / 4), RATE);
+        assert!(played(&slow, 480).iter().any(|sample| sample.abs() > 0.01));
+        slow.stop();
+        played(&slow, RATE as usize);
+        slow.play(&note(2000), RATE);
+        slow.finish();
+        assert!(played(&slow, 480).iter().any(|sample| sample.abs() > 0.01));
+        // Nor does anything, a while later.
+        played(&slow, RATE as usize);
+        slow.queue().slow = Instant::now().checked_sub(SLOW);
+        assert!(holes(&hears(&slow)).0 < 480);
     }
 
     #[test]

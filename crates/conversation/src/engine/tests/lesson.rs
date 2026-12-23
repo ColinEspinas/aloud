@@ -66,8 +66,8 @@ fn a_lesson_goes_at_the_pace_of_who_learns() {
     clicks(&form, "People");
     tried.lives(is_at("And Send"));
     clicks(&form, "Send");
-    tried.lives(|running| running.next.under_way.is_empty());
-    assert!(!tried.running.talk.works() && tried.running.next.marks.is_empty());
+    tried.lives(|running| running.next.under_way.is_empty() && running.next.marks.is_empty());
+    assert!(!tried.running.talk.works());
     // Each is said once, in its turn.
     let said: Vec<String> = tried.lines(By::Agent).iter().map(|said| said.trim().to_string()).collect();
     assert_eq!(said, ["Click Share", "Then People", "Not that one: close it first.", "And Send"]);
@@ -101,7 +101,7 @@ fn a_step_can_be_left_to_it_and_a_lesson_stopped() {
     tried.lives(is_at("Then Share"));
     assert_eq!(*form.pressed.lock().expect("not poisoned"), ["People"]);
     tried.running.take(Input::Command(Command::End(id)));
-    tried.lives(|running| running.next.under_way.is_empty() && !running.talk.works());
-    assert!(tried.running.next.marks.is_empty());
+    // What is drawn goes a moment after it.
+    tried.lives(|running| running.next.under_way.is_empty() && !running.talk.works() && running.next.marks.is_empty());
     assert_eq!(form.pressed.lock().expect("not poisoned").len(), 1);
 }
