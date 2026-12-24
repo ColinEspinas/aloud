@@ -20,6 +20,8 @@ pub struct Form {
     pub dark: AtomicBool,
     /// How often the user pressed something in it, and where.
     pub clicked: Mutex<(u64, Point)>,
+    /// Where the pointer rests.
+    pub rests: Mutex<Point>,
     /// What it looks like, before anything is done in it and after.
     pub pictures: Vec<Pixels>,
 }
@@ -41,6 +43,7 @@ impl Form {
             taken: AtomicBool::default(),
             dark: AtomicBool::default(),
             clicked: Mutex::default(),
+            rests: Mutex::new(Point { x: -1, y: -1 }),
             pictures: Vec::new(),
         }
     }
@@ -70,7 +73,7 @@ impl Machine for Form {
         Ok(Pixels { width, height, bytes: vec![(shade as u8).wrapping_mul(20); (width * height * 4) as usize] })
     }
     fn pointer(&self) -> Point {
-        Point { x: -1, y: -1 }
+        *self.rests.lock().expect("not poisoned")
     }
     fn frames(&self) -> Vec<Frame> {
         vec![Frame { id: 7, title: self.title.clone(), program: "form".into(), area: self.area(), minimised: false }]

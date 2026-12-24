@@ -17,6 +17,8 @@ use speech::Language;
 const ID: &str = "screen";
 /// The same of what goes on beside the conversation, with its number.
 const BESIDE: &str = "beside";
+/// The same of one that the agent sent, with the id of its request.
+const SENT: &str = "sent";
 const SURE: &str = "setting";
 /// The same of the one before notes are taken, and what the window knows it by.
 const NOTES: &str = "notes";
@@ -40,6 +42,17 @@ const AGAIN: &str = "Something went wrong on this computer and stopped you while
 /// After what the user said while the agent uses its tools.
 const MEANWHILE: &str = "They said this while you work, and nothing was stopped. If it calls for an answer, give it now, in a few words. Then go on with what you were doing, unless this changes or stops it.";
 
+/// What the agent is told once the user stopped it all.
+pub const STOPPED: &str = "Nobody said anything: the user stopped you. End what you left running for them, if something still is, and do nothing else. No word to the user.";
+
+/// What the agent is told once what it waited for `came`, for it to go on with
+/// its `task`, as it wrote it.
+pub fn woken(came: &str, task: &str) -> String {
+    format!(
+        "Nobody said anything: what you were waiting for has come. {came}\nYou wrote what to do then: \"{task}\". Do it now. Should it turn out not to have come, write another /when or /remind, and no word to the user."
+    )
+}
+
 /// What the user said while the agent uses its tools, which go on.
 pub fn meanwhile(said: &str) -> String {
     format!("<user>{said}</user>\n{MEANWHILE}")
@@ -60,18 +73,19 @@ pub fn before(follows: &Follows) -> String {
 }
 
 /// What the user said, with the screen they said it before, and what there is
-/// to say `before` it.
-pub fn message(said: &str, seen: Done<View>, before: &str) -> Message {
+/// to say `before` it. Or what nobody said, when the agent is `woken`.
+pub fn message(said: &str, seen: Done<View>, before: &str, woken: bool) -> Message {
+    let told = if woken { said.to_string() } else { format!("<user>{said}</user>") };
     match seen {
         Ok(view) => Message {
-            text: format!("{}\n{before}<user>{said}</user>", view.told().trim_end()),
+            text: format!("{}\n{before}{told}", view.told().trim_end()),
             picture: view.picture.map(|picture| picture.bytes.clone()),
             said: said.into(),
         },
         Err(why) => {
             log::warn!("screen: {why}");
             Message {
-                text: format!("The screen can't be seen: {why}.\n{before}<user>{said}</user>"),
+                text: format!("The screen can't be seen: {why}.\n{before}{told}"),
                 picture: None,
                 said: said.into(),
             }
@@ -366,6 +380,18 @@ pub fn is_beside(question: &Question) -> Option<u64> {
     question.id.get(BESIDE)?.as_u64()
 }
 
+/// `question`, asked by one that the agent sent: it waits whatever becomes of
+/// the turn.
+pub fn of_sent(question: Question) -> Question {
+    Question { id: json!({ SENT: question.id }), ..question }
+}
+
+/// The agent's own question, when it is one of these.
+pub fn is_of_sent(question: &Question) -> Option<Question> {
+    let id = question.id.get(SENT)?.clone();
+    Some(Question { id, options: question.options.clone() })
+}
+
 /// What is asked for a window to be brought to the front, by its title: the
 /// other answer is "later", not no.
 pub const FRONT: &str = "front";
@@ -403,12 +429,15 @@ mod tests {
     #[test]
     fn what_was_cut_is_told_before_the_user_s_words() {
         let unseen = || Err(screen::machine::Trouble("no screen".into()));
-        let told = message("No, to Marc.", unseen(), "").text;
+        let told = message("No, to Marc.", unseen(), "", false).text;
         assert_eq!(told, "The screen can't be seen: no screen.\n<user>No, to Marc.</user>");
-        let told = message("No, to Marc.", unseen(), MIDWAY).text;
+        let told = message("No, to Marc.", unseen(), MIDWAY, false).text;
         let (before, said) = told.split_once("<user>").expect("their words");
         assert!(before.ends_with(MIDWAY));
         assert_eq!(said, "No, to Marc.</user>");
+        // What nobody said isn't taken for theirs.
+        let told = message(&woken("The window is still.", "read it"), unseen(), "", true).text;
+        assert!(told.contains("\"read it\"") && !told.contains("<user>"), "{told}");
         let follows = |midway, waited| Follows { midway, waited, ..Follows::default() };
         assert_eq!(super::before(&follows(false, false)), "");
         assert_eq!(super::before(&follows(false, true)), WAITED);

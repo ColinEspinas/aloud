@@ -11,6 +11,7 @@
 
 pub mod acp;
 pub mod install;
+mod life;
 mod memory;
 pub mod process;
 mod proxy;
@@ -28,7 +29,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     sync::OnceLock,
-    time::SystemTime,
+    time::{Duration, Instant, SystemTime},
 };
 
 pub use process::{Heard, Launch, Process, Runner, System};
@@ -383,6 +384,9 @@ pub enum Event {
     Said(Said),
     /// The agent asks the user, through its protocol.
     Asked(Question, Ask),
+    /// One that the agent sent, which works by itself, asks the user. It waits
+    /// for the answer whatever becomes of the turn.
+    AskedBehind(Question, Ask),
     /// The choices the agent offers for the session, as they stand now.
     Options(Vec<ConfigOption>),
     /// The ways the agent says it is signed in to, in a terminal.
@@ -403,6 +407,9 @@ pub enum Event {
     Forgot,
     /// The title it gives to the conversation, by itself.
     Titled(String),
+    /// It goes on with nothing asked: a command that it left to go on is over.
+    /// What it says and does then comes next, and ends as any turn does.
+    ByItself,
 }
 
 /// A sign-in the agent offers, run in a terminal: its own program with
@@ -500,6 +507,28 @@ impl Session {
     /// [`Session::tidy`] is then to be called now and then, by the clock.
     pub fn awaits(&self) -> bool {
         self.protocol.awaits()
+    }
+
+    /// How long the agent has given no sign for, that owes one: what it is
+    /// asked may never be answered.
+    pub fn quiet(&self) -> Option<Duration> {
+        self.protocol.quiet(Instant::now())
+    }
+
+    /// Whether it left something to go on by itself: that ends with its
+    /// program.
+    pub fn is_busy_behind(&self) -> bool {
+        self.protocol.is_busy_behind()
+    }
+
+    /// The same, of what it left since it was last asked something.
+    pub fn left_behind(&self) -> bool {
+        self.protocol.left_behind()
+    }
+
+    /// Whether one that it sent still waits for the answer to `question`.
+    pub fn waits_for(&self, question: &Question) -> bool {
+        self.protocol.waits_for(question)
     }
 
     /// The conversation as it is, for another program of the agent's to take

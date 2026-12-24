@@ -1115,7 +1115,14 @@ fn one_that_only_writes_is_given_its_instructions_and_nothing_else() {
     // The one the user talks to keeps all it has.
     let usual = asked(AgentKind::ClaudeCode, false);
     let options = usual["_meta"]["claudeCode"]["options"].as_object().expect("options");
-    assert_eq!(options.keys().collect::<Vec<_>>(), ["settings"]);
+    assert!(options.len() == 2 && options.contains_key("settings"), "{options:?}");
+    // What the user says is read between two tools: none lasts.
+    let asides = json!({
+        "CLAUDE_CODE_AUTO_BACKGROUND_TIMEOUT_MS": "3000",
+        "CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS": "5000",
+        "CLAUDE_AUTO_BACKGROUND_TASKS": "1",
+    });
+    assert_eq!(options["env"], asides);
     // The others know nothing of it.
     assert_eq!(asked(AgentKind::Codex, true).get("_meta"), None);
 }
@@ -1178,7 +1185,7 @@ fn a_conversation_is_deleted_by_an_agent_that_can() {
     // A copy that comes to nothing leaves nothing.
     said_of(&mut acp, "s1", json!({ "sessionUpdate": "available_commands_update", "availableCommands": [{ "name": "compact", "description": "" }] }));
     remembers(&mut acp, "s1", 200_000);
-    let (id, ..) = only(&acp.tidy(false).1);
+    let (id, ..) = only(&calm(&mut acp).1);
     let (id, ..) = only(&acp.read(&answer(&id, json!({ "sessionId": "s2" })).to_string()).replies);
     assert_eq!(acp.sessions(), ["s1", "s2"]);
     let (_, method, asked) = only(&acp.read(&answer(&id, json!({ "stopReason": "end_turn" })).to_string()).replies);
@@ -1260,19 +1267,147 @@ fn only(lines: &[String]) -> (Value, String, Value) {
     (line["id"].clone(), line["method"].as_str().unwrap_or_default().into(), line["params"].clone())
 }
 
+/// What `acp` does of its long conversation, once nobody has said anything for a
+/// moment.
+fn calm(acp: &mut acp::Acp) -> (bool, Vec<String>) {
+    acp.tidy_at(false, SystemTime::now() + Duration::from_secs(31))
+}
+
+/// The end of a turn, as Claude tells how much it remembers then.
+fn told_over(acp: &mut acp::Acp, used: u64, of: &str) -> Reading {
+    said_of(
+        acp,
+        "s1",
+        json!({
+            "sessionUpdate": "usage_update", "used": used, "size": 1_000_000,
+            "cost": { "amount": used, "currency": "USD" }, "_meta": { "_claude/origin": { "kind": of } },
+        }),
+    )
+}
+
+/// A command that `acp` runs, and lets go on by itself.
+fn left_behind(acp: &mut acp::Acp) {
+    said_of(acp, "s1", json!({ "sessionUpdate": "tool_call", "toolCallId": "t1", "title": "cargo build", "kind": "execute", "status": "pending" }));
+    let came = json!({ "claudeCode": { "toolResponse": { "stdout": "", "backgroundTaskId": "b1" } } });
+    said_of(acp, "s1", json!({ "sessionUpdate": "tool_call_update", "toolCallId": "t1", "_meta": came }));
+    said_of(acp, "s1", json!({ "sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "completed", "rawOutput": "Moved to the background" }));
+}
+
+fn chunk(message: &str, text: &str) -> Value {
+    json!({ "sessionUpdate": "agent_message_chunk", "messageId": message, "content": { "type": "text", "text": text } })
+}
+
+#[test]
+fn what_it_says_once_a_command_it_left_is_over_is_a_turn_of_its_own() {
+    let mut acp = long_one();
+    remembers(&mut acp, "s1", 190_000);
+    let (first, ..) = only(&acp.prompt("Build it".into()));
+    left_behind(&mut acp);
+    writes(&mut acp, "s1", "It goes on, I'll tell you.");
+    told_over(&mut acp, 190_400, "human");
+    acp.read(&answer(&first, json!({ "stopReason": "end_turn" })).to_string());
+    // Its commands end with the session: no copy takes its place.
+    assert!(acp.is_busy_behind());
+    assert_eq!(calm(&mut acp), (false, vec![]));
+
+    let events = said_of(&mut acp, "s1", chunk("m2", "It is built")).events;
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0], Event::ByItself);
+    assert_eq!(said_of(&mut acp, "s1", chunk("m2", ".")).events.len(), 1);
+    assert_eq!(calm(&mut acp), (false, vec![]));
+    // Its last request begins, then all of it is over.
+    assert_eq!(remembers(&mut acp, "s1", 190_600).events, []);
+    let over = told_over(&mut acp, 190_600, "task-notification").events;
+    assert_eq!(over, [Event::Said(Said::Ended { failed: false, text: String::new(), cost_usd: None })]);
+    assert!(!acp.is_busy_behind());
+    assert_eq!(only(&calm(&mut acp).1).1, "session/fork");
+}
+
+#[test]
+fn what_is_asked_while_it_goes_on_by_itself_is_a_message_like_any_other() {
+    let mut acp = long_one();
+    asks(&mut acp, "Build it", 30_000);
+    // It uses a tool: it is told, and nothing is stopped.
+    let tool = json!({ "sessionUpdate": "tool_call", "toolCallId": "t2", "title": "Read", "kind": "read", "status": "pending" });
+    assert_eq!(said_of(&mut acp, "s1", tool).events[0], Event::ByItself);
+    let (asked, method, _) = only(&acp.steer("<user>What time is it?</user>".into(), "What time is it?".into()).expect("it is told"));
+    assert_eq!(method, "session/prompt");
+    // All that comes is of that message, until its own end.
+    assert_eq!(said_of(&mut acp, "s1", chunk("m2", "It's noon.")).events.len(), 1);
+    assert_eq!(told_over(&mut acp, 30_500, "task-notification").events, []);
+    assert_eq!(acp.read(&answer(&asked, json!({ "stopReason": "end_turn" })).to_string()).events.len(), 1);
+
+    // It only talks: it is cut off, and what it still says is let go of.
+    assert_eq!(said_of(&mut acp, "s1", chunk("m3", "It is built")).events[0], Event::ByItself);
+    acp.interrupt();
+    acp.prompt("Never mind".into());
+    assert_eq!(said_of(&mut acp, "s1", chunk("m3", " and all")), Reading::default());
+    assert_eq!(said_of(&mut acp, "s1", chunk("m4", "All right.")).events.len(), 1);
+}
+
+#[test]
+fn one_it_sent_works_and_the_agent_is_still_asked_nothing() {
+    let mut acp = long_one();
+    asks(&mut acp, "Look for it", 30_000);
+    let of = json!({ "claudeCode": { "toolName": "Read", "parentToolUseId": "t1" } });
+    let events = said_of(&mut acp, "s1", json!({ "sessionUpdate": "tool_call", "toolCallId": "t9", "title": "Read", "kind": "read", "status": "pending", "_meta": of })).events;
+    assert!(!events.contains(&Event::ByItself));
+}
+
+#[test]
+fn how_long_it_gives_no_sign_for_is_known_until_it_does() {
+    let soon = || Instant::now() + Duration::from_secs(20);
+    let is_long = |acp: &acp::Acp| acp.quiet(soon()).is_some_and(|quiet| quiet >= Duration::from_secs(19));
+    let mut acp = long_one();
+    asks(&mut acp, "Hello", 30_000);
+    assert_eq!(acp.quiet(soon()), None);
+    let (id, ..) = only(&acp.prompt("What time is it?".into()));
+    assert!(is_long(&acp));
+    // Told again as it was, it is of what was stopped before.
+    remembers(&mut acp, "s1", 30_000);
+    assert!(is_long(&acp));
+    remembers(&mut acp, "s1", 30_200);
+    assert_eq!(acp.quiet(soon()), None);
+    // A command takes what it takes, then it has to go on.
+    said_of(&mut acp, "s1", json!({ "sessionUpdate": "tool_call", "toolCallId": "t1", "title": "date", "kind": "execute", "status": "pending" }));
+    assert_eq!(acp.quiet(soon()), None);
+    said_of(&mut acp, "s1", json!({ "sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "completed" }));
+    assert!(is_long(&acp));
+    writes(&mut acp, "s1", "Noon.");
+    acp.read(&answer(&id, json!({ "stopReason": "end_turn" })).to_string());
+    assert_eq!(acp.quiet(soon()), None);
+
+    // Cut off before any sign, it owes one all the same: the next counts for
+    // both. Nobody waits in between.
+    let (id, ..) = only(&acp.prompt("And in Rome?".into()));
+    acp.interrupt();
+    acp.read(&answer(&id, json!({ "stopReason": "cancelled" })).to_string());
+    assert_eq!(acp.quiet(soon()), None);
+    acp.prompt("In Rome".into());
+    assert!(is_long(&acp));
+
+    // One that says nothing while it thinks isn't taken for gone.
+    let mut other = acp::Acp::new(AgentKind::Codex, &Setup::default());
+    other.open();
+    other.read(&answer(&json!(0), json!({ "protocolVersion": 1 })).to_string());
+    other.read(&answer(&json!(1), json!({ "sessionId": "s1" })).to_string());
+    other.prompt("Hello".into());
+    assert_eq!(other.quiet(soon()), None);
+}
+
 #[test]
 fn a_long_conversation_goes_on_in_a_copy_made_shorter_meanwhile() {
     let mut acp = long_one();
     remembers(&mut acp, "s1", 99_000);
-    assert_eq!(acp.tidy(false), (false, vec![]));
+    assert_eq!(calm(&mut acp), (false, vec![]));
     remembers(&mut acp, "s1", 181_000);
     // Not while the user is about to ask something, or the agent answers.
     assert_eq!(acp.tidy(true), (false, vec![]));
     let (first, ..) = only(&acp.prompt("Hello".into()));
-    assert_eq!(acp.tidy(false), (false, vec![]));
+    assert_eq!(calm(&mut acp), (false, vec![]));
     writes(&mut acp, "s1", "Hello. Shall I read your mail?");
     acp.read(&answer(&first, json!({ "stopReason": "end_turn" })).to_string());
-    let (over, lines) = acp.tidy(false);
+    let (over, lines) = calm(&mut acp);
     let (id, method, asked) = only(&lines);
     assert!(!over);
     assert_eq!((method.as_str(), &asked["sessionId"]), ("session/fork", &json!("s1")));
@@ -1281,7 +1416,7 @@ fn a_long_conversation_goes_on_in_a_copy_made_shorter_meanwhile() {
     assert_eq!(asked.pointer(APART), Some(&json!(false)));
     assert_eq!(asked["_meta"]["claudeCode"]["options"]["env"]["CLAUDE_CODE_TRANSCRIPT_LOCAL_GC"], "1");
     // One is enough.
-    assert_eq!(acp.tidy(false), (false, vec![]));
+    assert_eq!(calm(&mut acp), (false, vec![]));
 
     // It thinks as hard as the first one, which it doesn't when copied.
     let reading = acp.read(&answer(&id, json!({ "sessionId": "s2", "configOptions": [effort("xhigh")] })).to_string());
@@ -1313,7 +1448,7 @@ fn a_long_conversation_goes_on_in_a_copy_made_shorter_meanwhile() {
     said_of(&mut acp, "s2", compacts("completed"));
     assert_eq!(acp.read(&answer(&shortens, json!({ "stopReason": "end_turn" })).to_string()), Reading::default());
     // Ready, it waits for the answer to be whole.
-    assert_eq!(acp.tidy(false), (false, vec![]));
+    assert_eq!(calm(&mut acp), (false, vec![]));
     acp.read(&answer(&second, json!({ "stopReason": "end_turn" })).to_string());
 
     // It goes on there, even as the user begins to speak, and the first one
@@ -1335,7 +1470,7 @@ fn a_long_conversation_goes_on_in_a_copy_made_shorter_meanwhile() {
     acp.read(&answer(&third, json!({ "stopReason": "end_turn" })).to_string());
     let (_, _, asked) = only(&acp.prompt("Thanks".into()));
     assert_eq!(asked["prompt"].as_array().map(Vec::len), Some(1));
-    assert_eq!(acp.tidy(false), (false, vec![]));
+    assert_eq!(calm(&mut acp), (false, vec![]));
 }
 
 #[test]
@@ -1344,7 +1479,7 @@ fn a_copy_that_comes_to_nothing_changes_nothing() {
     for made in [false, true] {
         let mut acp = long_one();
         remembers(&mut acp, "s1", 200_000);
-        let (id, ..) = only(&acp.tidy(false).1);
+        let (id, ..) = only(&calm(&mut acp).1);
         let lines = if made {
             let copied = answer(&id, json!({ "sessionId": "s2", "configOptions": [effort("low")] }));
             let (id, ..) = only(&acp.read(&copied.to_string()).replies);
@@ -1356,17 +1491,17 @@ fn a_copy_that_comes_to_nothing_changes_nothing() {
         assert!(lines.events.is_empty());
         assert_eq!(lines.replies.len(), usize::from(made), "it is let go of");
         // Not again at once.
-        assert_eq!(acp.tidy(false), (false, vec![]));
+        assert_eq!(calm(&mut acp), (false, vec![]));
         let (_, _, asked) = only(&acp.prompt("Hello".into()));
         assert_eq!(asked["sessionId"], json!("s1"));
         acp.interrupt();
         remembers(&mut acp, "s1", 259_000);
-        assert_eq!(acp.tidy(false), (false, vec![]));
+        assert_eq!(calm(&mut acp), (false, vec![]));
     }
     // The first one is shortened after all.
     let mut acp = long_one();
     remembers(&mut acp, "s1", 200_000);
-    let (id, ..) = only(&acp.tidy(false).1);
+    let (id, ..) = only(&calm(&mut acp).1);
     let begins = said_of(&mut acp, "s1", json!({ "sessionUpdate": "compaction_update", "compactionId": "c", "status": "in_progress" }));
     assert_eq!(begins.events, [Event::Compacting(true)]);
     let reading = acp.read(&answer(&id, json!({ "sessionId": "s2" })).to_string());
@@ -1452,7 +1587,7 @@ fn an_agent_that_can_t_copy_is_let_be() {
     acp.read(&answer(&json!(0), json!({ "protocolVersion": 1 })).to_string());
     acp.read(&answer(&json!(1), json!({ "sessionId": "s1" })).to_string());
     remembers(&mut acp, "s1", 900_000);
-    assert_eq!(acp.tidy(false), (false, vec![]));
+    assert_eq!(calm(&mut acp), (false, vec![]));
 }
 
 #[test]
@@ -1493,4 +1628,87 @@ fn a_limit_that_is_reached_is_told_as_one() {
     assert_eq!(why(-32603, &format!("Internal error: {hit}")), format!("Claude reached your usage limit: {hit}"));
     assert_eq!(why(-32003, "Quota exceeded"), "Claude reached your usage limit.");
     assert_eq!(why(-32603, "Internal error: fetch failed"), "Claude couldn't answer: fetch failed");
+}
+
+/// One that `acp` sent, which is now `state`.
+fn sent_is(acp: &mut acp::Acp, of: &str, session: &str, state: Value) -> Vec<Event> {
+    let update = json!({ "sessionUpdate": "subagent_update", "sessionId": session, "title": "Write a story", "state": state });
+    said_of(acp, of, update).events
+}
+
+fn asks_for(acp: &mut acp::Acp, session: &str, id: u64) -> Reading {
+    let params = json!({
+        "sessionId": session,
+        "toolCall": { "toolCallId": format!("t{id}"), "title": "Write b.txt" },
+        "options": [{ "optionId": "y", "kind": "allow_once" }, { "optionId": "n", "kind": "reject_once" }],
+    });
+    acp.read(&json!({ "jsonrpc": "2.0", "id": id, "method": "session/request_permission", "params": params }).to_string())
+}
+
+#[test]
+fn one_it_sent_goes_on_after_the_turn_and_after_a_stop() {
+    let mut acp = long_one();
+    remembers(&mut acp, "s1", 30_000);
+    let (first, ..) = only(&acp.prompt("Have a story written".into()));
+    let events = sent_is(&mut acp, "s1", "a1", json!({ "state": "running" }));
+    assert!(matches!(&events[..], [Event::Said(Said::ToolCalled { id, name, .. })] if id == "a1" && name == "Write a story"));
+    assert_eq!(sent_is(&mut acp, "s1", "a1", json!({ "state": "requires_action" })), []);
+    // It says something else: it doesn't wait for it.
+    let events = said_of(&mut acp, "s1", chunk("m1", "I'll tell you.")).events;
+    assert!(matches!(&events[..], [Event::Said(Said::ToolAnswered { failed: false, .. }), Event::Said(Said::Text { .. })]));
+    told_over(&mut acp, 30_400, "human");
+    acp.read(&answer(&first, json!({ "stopReason": "end_turn" })).to_string());
+    assert!(acp.is_busy_behind() && acp.left_behind());
+
+    // What it asks outlives what the user stops meanwhile.
+    acp.prompt("What time is it?".into());
+    assert!(!acp.left_behind(), "it isn't of this one");
+    let asked = asks_for(&mut acp, "a1", 70);
+    let [Event::AskedBehind(question, ask)] = &asked.events[..] else { panic!("{asked:?}") };
+    assert_eq!(ask.tool, "Write b.txt");
+    assert!(acp.interrupt().iter().all(|line| !line.contains("outcome")));
+    assert!(acp.waits_for(question));
+    let late = asks_for(&mut acp, "a1", 71);
+    assert!(matches!(&late.events[..], [Event::AskedBehind(..)]), "{late:?}");
+    let answered = acp.answer(question, Answer::Allow);
+    assert!(answered.len() == 1 && answered[0].contains("\"y\""), "{answered:?}");
+    assert_eq!(acp.answer(question, Answer::Allow), Vec::<String>::new());
+
+    // Nobody waits for the other answer once it is done.
+    assert_eq!(sent_is(&mut acp, "s1", "a1", json!({ "state": "idle", "stopReason": "end_turn" })), []);
+    let [Event::AskedBehind(question, _)] = &late.events[..] else { panic!("{late:?}") };
+    assert!(!acp.waits_for(question) && !acp.is_busy_behind());
+    // One that nobody sent has nothing to ask.
+    assert_eq!(asks_for(&mut acp, "a1", 72).events, []);
+}
+
+#[test]
+fn one_it_waits_for_is_a_tool_like_any_other() {
+    let mut acp = long_one();
+    acp.prompt("Have a story written".into());
+    sent_is(&mut acp, "s1", "a1", json!({ "state": "running" }));
+    // It sent one as well.
+    assert_eq!(sent_is(&mut acp, "a1", "a2", json!({ "state": "running" })), []);
+    assert!(matches!(&asks_for(&mut acp, "a2", 70).events[..], [Event::AskedBehind(..)]));
+    let events = sent_is(&mut acp, "s1", "a1", json!({ "state": "idle", "stopReason": "error" }));
+    assert!(matches!(&events[..], [Event::Said(Said::ToolAnswered { failed: true, .. })]), "{events:?}");
+    assert!(acp.is_busy_behind());
+    sent_is(&mut acp, "a1", "a2", json!({ "state": "unknown" }));
+}
+
+#[test]
+fn two_messages_in_a_row_are_two_paragraphs() {
+    let mut acp = long_one();
+    let text = |events: Vec<Event>| match &events[..] {
+        [Event::Said(Said::Text { text, .. })] => text.clone(),
+        other => panic!("{other:?}"),
+    };
+    acp.prompt("Have a story written".into());
+    assert_eq!(text(said_of(&mut acp, "s1", chunk("m1", "It is being ")).events), "It is being ");
+    assert_eq!(text(said_of(&mut acp, "s1", chunk("m1", "written.")).events), "written.");
+    // They said something meanwhile.
+    assert_eq!(text(said_of(&mut acp, "s1", chunk("m2", "Ro")).events), "\n\nRo");
+    assert_eq!(text(said_of(&mut acp, "s1", chunk("m2", "me.")).events), "me.");
+    acp.prompt("And of Spain?".into());
+    assert_eq!(text(said_of(&mut acp, "s1", chunk("m3", "Madrid.")).events), "Madrid.");
 }

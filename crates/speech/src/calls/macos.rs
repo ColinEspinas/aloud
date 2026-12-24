@@ -85,6 +85,13 @@ fn does(program: AudioObjectID, what: AudioObjectPropertySelector) -> bool {
     unsafe { read(program, what, 0u32) == Some(1) }
 }
 
+/// Whether another program than this one plays something.
+pub(crate) fn others_play() -> bool {
+    let plays = |one: &AudioObjectID| does(*one, kAudioProcessPropertyIsRunningOutput);
+    let mut playing = programs().unwrap_or_default().into_iter().filter(plays);
+    playing.any(|one| process(one).is_some_and(|it| it != std::process::id()))
+}
+
 fn process(program: AudioObjectID) -> Option<u32> {
     // SAFETY: it is such a number.
     unsafe { read(program, kAudioProcessPropertyPID, 0i32) }.and_then(|it| u32::try_from(it).ok())

@@ -124,6 +124,23 @@ pub enum Sign {
     Still,
 }
 
+/// What is done once something has come.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Once {
+    /// The user is told this, or that it has come when it is empty.
+    Say(String),
+    /// The agent goes on with this.
+    Go(String),
+}
+
+impl Once {
+    pub fn text(&self) -> &str {
+        match self {
+            Self::Say(text) | Self::Go(text) => text,
+        }
+    }
+}
+
 /// What the agent asks of the application itself. It can with no screen too.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Own {
@@ -143,11 +160,10 @@ pub enum Own {
         name: String,
         task: String,
     },
-    /// Tells the user this once what it is about has come, or that it has
-    /// when there is nothing to tell.
-    When(Awaited, String),
-    /// Tells them this at that time, as it was written.
-    Remind(String, String),
+    /// Does this once what it is about has come.
+    When(Awaited, Once),
+    /// Does it at that time, as it was written.
+    Remind(String, Once),
     /// Ends one of these, by the name it has.
     End(String),
 }
@@ -523,6 +539,8 @@ fn step(verb: &str, rest: &str) -> Result<Step, &'static str> {
             Step::Teach(at, Lesson { text, far, name: words.text().filter(|name| !name.trim().is_empty()) })
         }
         "when" => {
+            let then = words.then();
+            let once = |say: String| then.clone().map_or(Once::Say(say), Once::Go);
             let of = words.peek().to_lowercase();
             if matches!(of.as_str(), "file" | "program") {
                 words.pass(words.peek());
@@ -533,7 +551,7 @@ fn step(verb: &str, rest: &str) -> Result<Step, &'static str> {
                 } else {
                     Awaited::Program(what)
                 };
-                return Ok(Step::Own(Own::When(what, say)));
+                return Ok(Step::Own(Own::When(what, once(say))));
             }
             let window = words.quoted().filter(|window| !window.trim().is_empty()).ok_or(AWAITED)?;
             let (sign, say) = match words.word().as_deref() {
@@ -545,14 +563,18 @@ fn step(verb: &str, rest: &str) -> Result<Step, &'static str> {
                 Some("still") => (Sign::Still, words.text().unwrap_or_default()),
                 _ => return Err(AWAITED),
             };
-            Step::Own(Own::When(Awaited::Window(window, sign), say))
+            Step::Own(Own::When(Awaited::Window(window, sign), once(say)))
         }
         "remind" => {
-            const NEEDS: &str = "it needs a time, then what to say between two quotes";
+            const NEEDS: &str = "it needs a time, and what to say between two quotes";
+            if let Some(then) = words.then() {
+                let when = words.left.trim().to_lowercase();
+                return if when.is_empty() { Err(NEEDS) } else { Ok(Step::Own(Own::Remind(when, Once::Go(then)))) };
+            }
             let when = words.left.find(['"', '“']).map(|at| words.left[..at].trim()).ok_or(NEEDS)?;
             words.pass(when);
             let say = words.text().filter(|say| !say.trim().is_empty() && !when.is_empty()).ok_or(NEEDS)?;
-            Step::Own(Own::Remind(when.to_lowercase(), say))
+            Step::Own(Own::Remind(when.to_lowercase(), Once::Say(say)))
         }
         "clear" => Step::Clear,
         "continue" => Step::Continue,
@@ -664,6 +686,23 @@ impl<'a> Words<'a> {
         })?;
         self.left = inside[at + quote.len()..].trim_start();
         Some(unescaped(&inside[..at]))
+    }
+
+    /// What comes after `then`, between two quotes: it is taken off the end.
+    fn then(&mut self) -> Option<String> {
+        const THEN: &str = "then";
+        let (at, _) = self.left.match_indices(THEN).find(|(at, _)| {
+            let (before, after) = (&self.left[..*at], &self.left[at + THEN.len()..]);
+            let quotes = before.match_indices(['"', '“', '”']).filter(|(at, _)| !before[..*at].ends_with('\\')).count();
+            // Not one that is in what comes before it.
+            quotes % 2 == 0
+                && before.ends_with(char::is_whitespace)
+                && after.starts_with(char::is_whitespace)
+                && after.trim_start().starts_with(['"', '“'])
+        })?;
+        let text = Self { left: self.left[at + THEN.len()..].trim_start() }.text().filter(|text| !text.trim().is_empty())?;
+        self.left = self.left[..at].trim_end();
+        Some(text)
     }
 
     /// Two texts, or the first alone.
@@ -782,8 +821,8 @@ impl Step {
             Self::Continue => "/continue".into(),
             Self::Own(Own::Behind { name, .. }) => format!("/behind \"{}\"", short(name)),
             Self::Own(Own::End(name)) => format!("/end \"{}\"", short(name)),
-            Self::Own(Own::When(_, say)) => format!("/when \"{}\"", short(say)),
-            Self::Own(Own::Remind(when, say)) => format!("/remind {when} \"{}\"", short(say)),
+            Self::Own(Own::When(_, once)) => format!("/when \"{}\"", short(once.text())),
+            Self::Own(Own::Remind(when, once)) => format!("/remind {when} \"{}\"", short(once.text())),
             Self::Notes => "/notes".into(),
             Self::Jot(_) => "/jot".into(),
             Self::Done => "/done".into(),
@@ -1000,27 +1039,47 @@ mod tests {
         let window = |sign| Awaited::Window("Export (2)".into(), sign);
         assert_eq!(
             one(r#"/when "Export (2)" has "100 %" "The export is over""#),
-            Step::Own(Own::When(window(Sign::Has("100 %".into())), "The export is over".into()))
+            Step::Own(Own::When(window(Sign::Has("100 %".into())), Once::Say("The export is over".into())))
         );
         assert_eq!(
             one(r#"/when "Export (2)" lacks "Exporting" "The export is over""#),
-            Step::Own(Own::When(window(Sign::Lacks("Exporting".into())), "The export is over".into()))
+            Step::Own(Own::When(window(Sign::Lacks("Exporting".into())), Once::Say("The export is over".into())))
         );
-        assert_eq!(one(r#"/when "Export (2)" closes "It is closed""#), Step::Own(Own::When(window(Sign::Closes), "It is closed".into())));
-        assert_eq!(one(r#"/when "Export (2)" still "It is over""#), Step::Own(Own::When(window(Sign::Still), "It is over".into())));
+        assert_eq!(one(r#"/when "Export (2)" closes "It is closed""#), Step::Own(Own::When(window(Sign::Closes), Once::Say("It is closed".into()))));
+        assert_eq!(one(r#"/when "Export (2)" still "It is over""#), Step::Own(Own::When(window(Sign::Still), Once::Say("It is over".into()))));
+        // It goes on by itself, whatever it waits for.
+        let goes = |task: &str| Once::Go(task.into());
+        assert_eq!(
+            one(r#"/when "Export (2)" has "100 %" then "send it to Léa""#),
+            Step::Own(Own::When(window(Sign::Has("100 %".into())), goes("send it to Léa")))
+        );
+        assert_eq!(
+            one(r#"/when "Export (2)" still then "read \"what then\" it says""#),
+            Step::Own(Own::When(window(Sign::Still), goes("read \"what then\" it says")))
+        );
+        assert_eq!(
+            one(r#"/when file "C:\films\new.mp4" then "play it""#),
+            Step::Own(Own::When(Awaited::File("C:\\films\\new.mp4".into()), goes("play it")))
+        );
+        assert_eq!(one(r#"/remind 30s then "see whether it answered""#), Step::Own(Own::Remind("30s".into(), goes("see whether it answered"))));
+        // It is a word like any other in what they are told.
+        assert_eq!(
+            one(r#"/remind 20m "Call Lina then Ada""#),
+            Step::Own(Own::Remind("20m".into(), Once::Say("Call Lina then Ada".into())))
+        );
         // What to say goes without saying.
-        assert_eq!(one(r#"/when "Export (2)" closes"#), Step::Own(Own::When(window(Sign::Closes), String::new())));
-        assert_eq!(one(r#"/when "Export (2)" has "100 %""#), Step::Own(Own::When(window(Sign::Has("100 %".into())), String::new())));
-        assert_eq!(one("/when program \"ffmpeg\""), Step::Own(Own::When(Awaited::Program("ffmpeg".into()), String::new())));
+        assert_eq!(one(r#"/when "Export (2)" closes"#), Step::Own(Own::When(window(Sign::Closes), Once::Say(String::new()))));
+        assert_eq!(one(r#"/when "Export (2)" has "100 %""#), Step::Own(Own::When(window(Sign::Has("100 %".into())), Once::Say(String::new()))));
+        assert_eq!(one("/when program \"ffmpeg\""), Step::Own(Own::When(Awaited::Program("ffmpeg".into()), Once::Say(String::new()))));
         assert_eq!(
             one(r#"/when file "C:\films\new.mp4" "The film is there""#),
-            Step::Own(Own::When(Awaited::File("C:\\films\\new.mp4".into()), "The film is there".into()))
+            Step::Own(Own::When(Awaited::File("C:\\films\\new.mp4".into()), Once::Say("The film is there".into())))
         );
         assert_eq!(
             one(r#"/when program "ffmpeg" "It is over""#),
-            Step::Own(Own::When(Awaited::Program("ffmpeg".into()), "It is over".into()))
+            Step::Own(Own::When(Awaited::Program("ffmpeg".into()), Once::Say("It is over".into())))
         );
-        assert_eq!(one(r#"/remind Tomorrow 9:00 "Call "Lina"""#), Step::Own(Own::Remind("tomorrow 9:00".into(), "Call \"Lina\"".into())));
+        assert_eq!(one(r#"/remind Tomorrow 9:00 "Call "Lina"""#), Step::Own(Own::Remind("tomorrow 9:00".into(), Once::Say("Call \"Lina\"".into()))));
         for wrong in ["/when \"Export\" \"It is over\"", "/when \"Export\" has", "/remind \"Call Lina\""] {
             assert!(matches!(one(wrong), Step::Wrong(..)), "{wrong}");
         }

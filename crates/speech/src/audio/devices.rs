@@ -283,6 +283,7 @@ struct Tried {
     player: Player,
     heard: Receiver<Clean>,
     happened: Receiver<Happened>,
+    wanted: Arc<AtomicBool>,
 }
 
 /// How often the devices are looked at here.
@@ -295,14 +296,16 @@ impl Tried {
         let (hears, heard) = channel();
         let (happens, happened) = channel();
         let player = Player::default();
+        let wanted = Arc::new(AtomicBool::default());
         std::thread::spawn({
-            let (computer, told, player) = (computer.clone(), told.clone(), player.clone());
+            let (computer, told, player, wanted) = (computer.clone(), told.clone(), player.clone(), wanted.clone());
             move || {
                 let around = Around {
                     host: &cpal::Host::from(CustomHost::from_host(computer)),
                     told: &told,
                     player: &player,
                     happened: &move |what| drop(happens.send(what)),
+                    wanted: &wanted,
                 };
                 let heard = move |clean| drop(hears.send(clean));
                 run(&around, EVERY, &receiver, &AtomicU32::default(), &heard);
@@ -321,6 +324,7 @@ impl Tried {
             player,
             heard,
             happened,
+            wanted,
         }
     }
 
@@ -357,6 +361,28 @@ fn a_microphone_the_user_has_yet_to_allow_is_not_opened() {
     tried.uses(&["speakers"]);
     let _ = tried.told.send(Told::Use(Chosen::default()));
     tried.uses(&["microphone", "speakers"]);
+}
+
+#[test]
+fn the_others_are_heard_only_while_the_user_is_listened_to() {
+    let computer = Computer::with(&[("microphone", true), ("speakers", false)]);
+    let tried = Tried::on(&computer, None, None);
+    let wanted = |so: bool| tried.until("", |tried| tried.wanted.load(Ordering::Relaxed) == so);
+    wanted(true);
+    // Muted.
+    tried.told.send(Told::Minds(false)).expect("told");
+    wanted(false);
+    // Whatever becomes of the devices meanwhile.
+    tried.told.send(Told::Use(Chosen::default())).expect("told");
+    tried.until("", |tried| tried.happened.try_iter().count() > 0);
+    std::thread::sleep(EVERY * 3);
+    assert!(!tried.wanted.load(Ordering::Relaxed));
+    tried.told.send(Told::Minds(true)).expect("told");
+    wanted(true);
+    // The user hasn't allowed the microphone yet: they are asked for nothing
+    // else.
+    tried.told.send(Told::Use(Chosen { deaf: true, ..Chosen::default() })).expect("told");
+    wanted(false);
 }
 
 #[test]

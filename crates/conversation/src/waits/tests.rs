@@ -34,12 +34,14 @@ fn a_time_is_the_next_that_is_so() {
 
 #[test]
 fn it_is_called_after_what_is_waited_for() {
-    let window = Waited::Closes { window: "Export".into() };
-    assert_eq!(name("The export is over.", &window, Language::English), "When the export is over");
-    assert_eq!(name("Lina has answered", &window, Language::English), "When Lina has answered");
-    assert_eq!(name("L'export est fini", &window, Language::French), "Quand l'export est fini");
-    let clock = Waited::Clock(SystemTime::UNIX_EPOCH);
-    assert_eq!(name("Call Lina.", &clock, Language::English), "Call Lina");
+    let window = |say: &str| Kept { say: say.into(), what: Waited::Closes { window: "Export".into() }, goes_on: false };
+    assert_eq!(name(&window("The export is over."), Language::English), "When the export is over");
+    assert_eq!(name(&window("Lina has answered"), Language::English), "When Lina has answered");
+    assert_eq!(name(&window("L'export est fini"), Language::French), "Quand l'export est fini");
+    let clock = Kept { say: "Call Lina.".into(), what: Waited::Clock(SystemTime::UNIX_EPOCH), goes_on: false };
+    assert_eq!(name(&clock, Language::English), "Call Lina");
+    // What the agent does then is what is under way.
+    assert_eq!(name(&Kept { goes_on: true, ..window("écrire à Léa.") }, Language::French), "Écrire à Léa");
 }
 
 #[test]
@@ -47,8 +49,8 @@ fn they_are_kept_until_there_is_none() {
     let folder = tempfile::tempdir().expect("a folder");
     let file = file(&folder.path().join("agents"));
     let kept = [
-        Kept { say: "Call Lina".into(), what: Waited::Clock(SystemTime::UNIX_EPOCH) },
-        Kept { say: "It is over".into(), what: Waited::Has { window: "Export".into(), text: "100 %".into() } },
+        Kept { say: "Call Lina".into(), what: Waited::Clock(SystemTime::UNIX_EPOCH), goes_on: false },
+        Kept { say: "It is over".into(), what: Waited::Has { window: "Export".into(), text: "100 %".into() }, goes_on: true },
     ];
     write(&file, &kept).expect("written");
     assert_eq!(read(&file), kept);
@@ -103,7 +105,8 @@ fn what_has_come_is_said_when_the_agent_wrote_nothing() {
     let window = || "The lake - Album".to_string();
     let said = |what: Waited| {
         let said = [Language::English, Language::French].map(|language| says(&what, language));
-        (said[0].clone(), said[1].clone(), name(&said[0], &what, Language::English))
+        let called = name(&Kept { say: said[0].clone(), what, goes_on: false }, Language::English);
+        (said[0].clone(), said[1].clone(), called)
     };
     let (english, french, called) = said(Waited::Closes { window: window() });
     assert_eq!((english.as_str(), french.as_str()), ("“The lake - Album” is closed.", "« The lake - Album » est fermé."));

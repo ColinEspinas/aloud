@@ -9,7 +9,8 @@
 //! has the user and others speak near the microphone, and says what is taken
 //! for the user's: with their voice known, and without. PACE is how many
 //! times faster than it is said it is heard: the times it measures are only
-//! right at 1.
+//! right at 1. KINDS has only some of it made: "user,others",
+//! and KNOWN only with their voice known.
 
 use serde_json::{Value, json};
 use sherpa_onnx::{SileroVadModelConfig, VadModelConfig, VoiceActivityDetector, Wave};
@@ -276,6 +277,8 @@ struct Made {
 /// `ends` are where someone stops speaking.
 fn hears(hearing: &mut Hearing, sound: &[f32], says: Option<&[f32]>, ends: &[usize], known: Option<&Print>) -> Made {
     let pace: f64 = std::env::var("PACE").ok().and_then(|pace| pace.parse().ok()).unwrap_or(1.0);
+    // Nothing is timed while it is learnt.
+    let pace = if ends.is_empty() { 4.0 * pace } else { pace };
     let mut cleaner = Cleaner::new(SECOND as u32, SECOND as u32).expect("a cleaner");
     let news = RefCell::new(Vec::new());
     let (mut made, mut started, mut shows) = (Made::default(), 0.0, false);
@@ -390,7 +393,8 @@ fn room(models: &Models, pieces: &[Piece], noise: &[f32], part: usize, parts: us
             let near = |one: &Piece| heard_in_a_room(&level(sentence(one), 0.0), 0.2, 5);
             let far = |one: &Piece, more: f32| level(heard_in_a_room(&sentence(one), 1.0, 9), more);
             let kinds = ["user", "others", "others -20", "one after the other", "user over it", "others over it"];
-            for kind in kinds {
+            let only = std::env::var("KINDS").unwrap_or_default();
+            for kind in kinds.into_iter().filter(|kind| only.is_empty() || only.split(',').any(|one| one == *kind)) {
                 let (mut sound, mut ends) = (vec![0.0; SECOND * 3 / 2], Vec::new());
                 let mut adds = |spoken: Vec<f32>, rest: f32| {
                     sound.extend(spoken);
@@ -425,7 +429,8 @@ fn room(models: &Models, pieces: &[Piece], noise: &[f32], part: usize, parts: us
                 let sound = under(&sound, noise, -22.0, n * 40_009);
                 let says: Vec<f32> = voice.iter().flat_map(|one| level(read(&one.file), 4.0)).collect();
                 let says = kind.ends_with("over it").then_some(&says[..]);
-                for knows in [false, true] {
+                let without = std::env::var_os("KNOWN").is_none();
+                for knows in [false, true].into_iter().filter(|knows| *knows || without) {
                     let yours = knows.then(|| Yours { print: print.clone(), stricter: 0.0 });
                     hearing.take(Listen::Yours(yours), false, &|_| ());
                     let before = worked();

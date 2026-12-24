@@ -58,7 +58,7 @@ fn a_reminder_is_told_at_its_time_and_is_kept_until_then() {
 fn a_reminder_missed_while_it_was_closed_is_told_when_it_starts() {
     let (mut tried, _) = with_window("", "");
     let file = waits::file(tried.folder.path());
-    let hour = |at: SystemTime| Kept { say: "Call Lina".into(), what: Waited::Clock(at) };
+    let hour = |at: SystemTime| Kept { say: "Call Lina".into(), what: Waited::Clock(at), goes_on: false };
     let later = SystemTime::now() + Duration::from_secs(3600);
     waits::write(&file, &[hour(SystemTime::UNIX_EPOCH), hour(later)]).expect("written");
     tried.running.takes_up_waits();
@@ -140,4 +140,46 @@ fn what_can_t_be_waited_for_is_told_to_the_agent_and_the_rest_ends_by_its_name()
         assert_eq!(does(&mut tried, &format!("/remind 1h \"{number}\"")), None);
     }
     assert!(does(&mut tried, "/remind 1h \"One more\"").is_some());
+}
+
+#[test]
+fn the_agent_goes_on_once_what_it_waits_for_has_come() {
+    let mut tried = Tried::new(|_, line| {
+        prompted(line, || {
+            let said = told(line);
+            let says = if said.contains("Tell Lina") {
+                "I'll tell her then.\n/when \"Export\" lacks \"Exporting\" then \"write to Lina\"\n/remind 1h then \"look again\"\n/done"
+            } else {
+                "It is over: I told her."
+            };
+            vec![writes(says), answer(line, json!({ "stopReason": "end_turn" }))]
+        })
+    });
+    let form = Arc::new(Form::new("Export", &[("field", "Exporting"), ("button", "Cancel")]));
+    let machine: Arc<dyn Machine> = form.clone();
+    tried.running.machine = Some(machine.clone());
+    let told = tried.running.told.clone();
+    let happened = move |happened| drop(told.send(Input::Screen(happened)));
+    tried.running.doer = Some(Doer::start(machine, happened).expect("it starts"));
+    tried.asks_for("Tell Lina when the export is over.");
+    assert_eq!(names(&tried).iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["Write to Lina", "Look again"]);
+    let before = tried.running.request.clone();
+    // They ask for something else meanwhile: it allows nothing here.
+    tried.asks_for("What time is it?");
+    assert_ne!(tried.running.request, before);
+
+    form.parts.lock().expect("not poisoned")[0].name = "Finished".into();
+    let count = tried.asked(1).len();
+    let written = tried.fake.written.clone();
+    tried.lives(move |running| written.borrow().len() > count && !running.talk.works());
+    let (program, given) = tried.given();
+    assert_eq!(program, 1);
+    assert!(given.contains("Nobody said anything") && given.contains("\"write to Lina\"") && !given.contains("<user>"), "{given}");
+    assert!(given.contains("\"Export\""), "it sees the screen: {given}");
+    assert_eq!(tried.running.request, before, "what they had asked for then");
+    assert_eq!(tried.lines(By::Agent).last().map(String::as_str), Some("It is over: I told her."));
+    // They are told by the agent, and said nothing.
+    assert!(tried.running.next.news.is_none());
+    assert_eq!(tried.lines(By::User).len(), 2);
+    assert_eq!(names(&tried).len(), 1);
 }

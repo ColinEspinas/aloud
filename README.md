@@ -173,11 +173,12 @@ apart from yours.
 ### On a Mac
 
 On its first start, it only asks for the microphone, to hear you: without it,
-you write instead. The rest is asked for the first time something you want
-takes it: accessibility, to read the window in front, press and type; screen
-recording, to see the screen. Once that last one is on, macOS offers to quit and
-reopen Aloud: accept, and it goes on with what you asked. A no holds for the
-conversation, and it does without.
+you write instead. The rest is asked for the first time something you want takes
+it: accessibility, to read the window in front, press and type; screen
+recording, to see the screen; the sound of the other apps, so that a video in
+your speakers isn't taken for you. Once screen recording is on, macOS offers to
+quit and reopen Aloud: accept, and it goes on with what you asked. A no holds
+for the conversation, and it does without.
 
 If you build it yourself, make it an application rather than starting it from a
 terminal, which macOS would ask you to allow in its place:

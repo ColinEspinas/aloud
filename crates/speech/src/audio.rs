@@ -432,6 +432,8 @@ enum Told {
     /// A device went away, or the system's own changed.
     Lost,
     Sound(Sound),
+    /// Whether what the microphone hears is minded.
+    Minds(bool),
 }
 
 enum Sound {
@@ -439,14 +441,19 @@ enum Sound {
     Heard(Vec<f32>),
     /// To the speakers, at theirs.
     Played(Vec<f32>),
-    /// From the other programs.
+    /// From the other programs, heard for who asked for them.
     Computer(computer::Sound),
+    /// The same, only for the microphone not to have it.
+    Around(computer::Sound),
 }
 
 /// The devices, open.
 pub struct Audio {
     told: Sender<Told>,
     level: Arc<AtomicU32>,
+    minds: AtomicBool,
+    /// What the other programs play while the user is listened to.
+    _others: Option<Computer>,
     pub player: Player,
 }
 
@@ -461,29 +468,46 @@ impl Audio {
         let (told, receiver) = channel();
         let player = Player::default();
         let level = Arc::new(AtomicU32::default());
+        let wanted = Arc::new(AtomicBool::default());
         let _ = told.send(Told::Use(chosen));
         std::thread::Builder::new().name("audio".into()).spawn({
-            let (told, player, level) = (told.clone(), player.clone(), level.clone());
+            let (told, player, level, wanted) = (told.clone(), player.clone(), level.clone(), wanted.clone());
             move || {
                 let around = Around {
                     host: &cpal::default_host(),
                     told: &told,
                     player: &player,
                     happened: &happened,
+                    wanted: &wanted,
                 };
                 run(&around, LOOKED_AT, &receiver, &level, &heard);
             }
         })?;
+        // Without them, a film in the speakers is taken for the user.
+        let others = Computer::while_they_play(wanted, {
+            let told = told.clone();
+            move |sound| drop(told.send(Told::Sound(Sound::Around(sound))))
+        });
         Ok(Self {
             told,
             level,
             player,
+            minds: AtomicBool::new(true),
+            _others: others.map_err(|error| log::warn!("audio: {error}")).ok(),
         })
     }
 
     /// Changes to the devices `chosen`.
     pub fn choose(&self, chosen: Chosen) {
         let _ = self.told.send(Told::Use(chosen));
+    }
+
+    /// Whether what the microphone hears is minded: the other programs aren't
+    /// heard while it isn't.
+    pub fn minds(&self, minds: bool) {
+        if self.minds.swap(minds, Ordering::Relaxed) != minds {
+            let _ = self.told.send(Told::Minds(minds));
+        }
     }
 
     /// Hears what the computer plays too, but for what [`Audio::player`] does:
@@ -566,6 +590,9 @@ struct Around<'a> {
     told: &'a Sender<Told>,
     player: &'a Player,
     happened: &'a dyn Fn(Happened),
+    /// Whether the other programs are to be heard, for the microphone not to
+    /// have them.
+    wanted: &'a AtomicBool,
 }
 
 fn by_id(host: &cpal::Host, id: &Option<String>) -> Option<cpal::Device> {
@@ -610,7 +637,7 @@ impl Open {
 
     /// Opens what isn't, of the devices `chosen`.
     fn complete(&mut self, chosen: &Chosen, around: &Around) {
-        let Around { host, told, player, happened } = *around;
+        let Around { host, told, player, happened, .. } = *around;
         let mut changed = false;
         let mut lacks = Happened::default();
         if self.speakers.is_none() {
@@ -674,7 +701,10 @@ fn run(
     let mut looked = Instant::now();
     // Whether what is said is being heard.
     let mut hears = false;
+    let mut minds = true;
     loop {
+        // Those who ask for the others have them taken out as well.
+        around.wanted.store(minds && open.microphone.is_some() && nearby.is_none(), Ordering::Relaxed);
         let now = open.microphone.as_ref().is_some_and(|it| !it.stopped());
         if std::mem::replace(&mut hears, now) && !now {
             level.store(0, Ordering::Relaxed);
@@ -696,16 +726,25 @@ fn run(
         let Some(next) = next else { continue };
         match next {
             Told::Nearby(to) => nearby = to,
+            Told::Minds(to) => minds = to,
             Told::Sound(Sound::Computer(sound)) => {
                 if let Some((_, heard)) = &nearby {
                     heard(others(open.cleaner.as_mut(), sound));
+                }
+            }
+            Told::Sound(Sound::Around(sound)) => {
+                if nearby.is_none()
+                    && let Some(cleaner) = &mut open.cleaner
+                {
+                    // What they say is for nobody.
+                    drop(cleaner.others(sound));
                 }
             }
             Told::Sound(sound) => {
                 let device = match &sound {
                     Sound::Heard(_) => &mut open.microphone,
                     Sound::Played(_) => &mut open.speakers,
-                    Sound::Computer(_) => &mut None,
+                    Sound::Computer(_) | Sound::Around(_) => &mut None,
                 };
                 if let Some(device) = device {
                     device.came = true;
@@ -725,7 +764,7 @@ fn run(
                             heard(clean);
                         }
                     }
-                    Sound::Computer(_) => {}
+                    Sound::Computer(_) | Sound::Around(_) => {}
                 }
             }
             Told::Use(_) | Told::Lost => {
@@ -743,6 +782,7 @@ fn run(
                     match next {
                         Told::Use(to) => later = Some(to),
                         Told::Nearby(to) => nearby = to,
+                        Told::Minds(to) => minds = to,
                         Told::Lost | Told::Sound(_) => {}
                     }
                 }

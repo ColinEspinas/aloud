@@ -26,6 +26,9 @@ const MORE: u64 = 60_000;
 /// away. Claude keeps what it read at hand for an hour, and then reads it all
 /// again before it answers, for many times the price.
 const AWAY: Duration = Duration::from_secs(50 * 60);
+/// How long it isn't asked anything for before a copy is made of a long
+/// conversation: not between two sentences.
+pub const CALM: Duration = Duration::from_secs(30);
 /// How much it remembers for a copy to be made while they are.
 const LONG_AWAY: u64 = 50_000;
 /// How much of that was said: its own instructions and tools, which come
@@ -52,6 +55,13 @@ pub fn is_long_away(used: u64, size: u64, first: u64) -> bool {
 /// Whether the user is away, `since` the agent was last asked something.
 pub fn is_away(since: Duration) -> bool {
     since >= AWAY
+}
+
+/// Whether a copy of a long conversation can be made, `since` the agent was
+/// last asked something. It isn't waited for a quiet moment without end: with
+/// a quarter more, it is made between two answers.
+pub fn is_calm(since: Duration, used: u64, size: u64) -> bool {
+    since >= CALM || used >= LONG.min(size / PART.1 * PART.0) / 4 * 5
 }
 
 /// When another copy is made after one that came to nothing, with `used`
@@ -194,6 +204,13 @@ mod tests {
         assert!(!is_long(179_999, 1_000_000) && is_long(180_000, 1_000_000));
         assert!(!is_long(119_999, 200_000) && is_long(120_000, 200_000));
         assert!(!is_long(59_999, 100_000) && is_long(60_000, 100_000));
+    }
+
+    #[test]
+    fn a_long_one_waits_for_a_quiet_moment_and_not_for_ever() {
+        let moment = Duration::from_secs(4);
+        assert!(!is_calm(moment, 190_000, 1_000_000) && is_calm(CALM, 190_000, 1_000_000));
+        assert!(is_calm(moment, 225_000, 1_000_000) && is_calm(moment, 150_000, 200_000));
     }
 
     #[test]

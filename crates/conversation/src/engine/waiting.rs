@@ -1,7 +1,7 @@
 //! What the user is to be told later, for the engine: it is begun, told and
 //! ended here, and taken up again when the application starts.
 
-use super::*;
+use super::{aside::Wake, *};
 use crate::{
     under_way::{Stands, Then, What},
     waits::{self, Found, Going, Kept, Looks, MOST, Waited},
@@ -9,10 +9,10 @@ use crate::{
 use jiff::{Timestamp, Zoned};
 use screen::{
     machine::{Handling, Machine},
-    script::Awaited,
+    script::{Awaited, Once},
     view::{Looker, View, Wanted},
 };
-use std::time::SystemTime;
+use speech::Language;
 
 /// How long the clock is trusted for: it may be set, and the computer may
 /// sleep.
@@ -44,6 +44,8 @@ struct Wait {
     asks: Option<Asks>,
     /// How many times an agent was.
     asked: usize,
+    /// What the user asked for when it was begun, for the agent to go on.
+    request: Request,
 }
 
 /// An agent asked whether it has come.
@@ -106,25 +108,30 @@ pub fn hour(at: SystemTime) -> String {
 }
 
 impl Running {
-    /// The user is told `say` once this has come.
-    pub(super) fn tells_when(&mut self, awaited: Awaited, say: String) -> Result<(), &'static str> {
+    /// Does `once` when this has come: the user is told, or the agent goes on.
+    pub(super) fn tells_when(&mut self, awaited: Awaited, once: Once) -> Result<(), &'static str> {
         if matches!(awaited, Awaited::Window(..)) {
             self.may_use_windows()?;
         }
         let what: Waited = awaited.into();
-        let say = if say.trim().is_empty() { waits::says(&what, self.words()) } else { say };
-        self.waits_for(Kept { say, what })
+        let kept = match once {
+            Once::Go(say) => Kept { say, what, goes_on: true },
+            Once::Say(say) if say.trim().is_empty() => Kept { say: waits::says(&what, self.words()), what, goes_on: false },
+            Once::Say(say) => Kept { say, what, goes_on: false },
+        };
+        self.waits_for(kept, self.request.clone())
     }
 
-    /// The user is told `say` at the time that `when` tells.
-    pub(super) fn reminds(&mut self, when: &str, say: String) -> Result<(), &'static str> {
+    /// The same at the time that `when` tells.
+    pub(super) fn reminds(&mut self, when: &str, once: Once) -> Result<(), &'static str> {
         let at = waits::time(when, &Zoned::now()).ok_or(
             "it isn't a time to come: 15:00, 20m, tomorrow 9:00, friday 9:00 or 2027-01-31 9:00",
         )?;
-        self.waits_for(Kept { say, what: Waited::Clock(at) })
+        let goes_on = matches!(once, Once::Go(_));
+        self.waits_for(Kept { say: once.text().into(), what: Waited::Clock(at), goes_on }, self.request.clone())
     }
 
-    fn waits_for(&mut self, kept: Kept) -> Result<(), &'static str> {
+    fn waits_for(&mut self, kept: Kept, request: Request) -> Result<(), &'static str> {
         if self.waiting_for.0.iter().filter(|wait| wait.goes()).count() >= MOST {
             return Err("ten things are waited for already, which is the most: one has to end first");
         }
@@ -142,9 +149,9 @@ impl Running {
                 "it couldn't be begun"
             })?);
         }
-        let name = waits::name(&kept.say, &kept.what, self.words());
+        let name = waits::name(&kept, self.words());
         let stands = Stands::Goes;
-        self.waiting_for.0.push(Wait { id, name, kept, stands, going, window, alone, asks: None, asked: 0 });
+        self.waiting_for.0.push(Wait { id, name, kept, stands, going, window, alone, asks: None, asked: 0, request });
         self.keeps_waits();
         Ok(())
     }
@@ -163,21 +170,28 @@ impl Running {
     pub(super) fn takes_up_waits(&mut self) {
         for kept in waits::read(&waits::file(&self.places.agents)) {
             let language = self.words();
+            let missed = || {
+                let name = waits::name(&kept, language);
+                language.pick(
+                    format!("Maybe missed while I was closed: {name}"),
+                    format!("Peut-être manqué pendant que j'étais fermé : {name}"),
+                )
+            };
             let late = match &kept.what {
+                // The agent was to go on with it then, not now.
+                Waited::Clock(at) if *at <= SystemTime::now() && kept.goes_on => Some(missed()),
                 Waited::Clock(at) if *at <= SystemTime::now() => {
                     let (at, say) = (hour(*at), &kept.say);
                     Some(language.pick(format!("Reminder for {at}: {say}"), format!("Rappel pour {at} : {say}")))
                 }
-                _ => match self.waits_for(kept.clone()) {
+                // What they had asked for isn't known any more: the agent asks
+                // them before it does what needs their yes.
+                _ => match self.waits_for(kept.clone(), Request::default()) {
                     Ok(()) => None,
                     Err(why) => {
                         log::info!("waits: one of before can't be gone on with: {why}");
                         // It isn't there any more, as when it has come.
-                        let name = waits::name(&kept.say, &kept.what, language);
-                        Some(language.pick(
-                            format!("Maybe missed while I was closed: {name}"),
-                            format!("Peut-être manqué pendant que j'étais fermé : {name}"),
-                        ))
+                        Some(missed())
                     }
                 },
             };
@@ -206,6 +220,16 @@ impl Running {
         let Some(wait) = self.waiting_for.0.iter_mut().find(|wait| wait.id == id && wait.goes()) else {
             return;
         };
+        if wait.kept.goes_on {
+            // It is for the agent to say what came of it.
+            let say = &wait.kept.say;
+            let came = if text.contains(say.as_str()) { waits::says(&wait.kept.what, Language::English) } else { text };
+            let wake = Wake { came, task: say.clone(), request: wait.request.clone() };
+            self.waiting_for.0.retain(|wait| wait.id != id);
+            self.keeps_waits();
+            self.wakes_later(wake);
+            return;
+        }
         wait.stands = Stands::Done;
         (wait.going, wait.asks, wait.alone) = (None, None, None);
         self.keeps_waits();
@@ -268,6 +292,11 @@ impl Running {
                     format!("La fenêtre « {window} » a été fermée : je ne peux plus savoir quand c'est fini."),
                 );
                 self.has_come(id, text, Then::Nothing);
+            }
+            // The agent that goes on sees for itself.
+            Happened::Found(Found::Perhaps) if wait.kept.goes_on => {
+                let say = wait.kept.say.clone();
+                self.has_come(id, say, Then::Nothing);
             }
             Happened::Found(Found::Perhaps) => {
                 if wait.asks.is_some() {

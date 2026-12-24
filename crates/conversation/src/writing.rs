@@ -66,7 +66,7 @@ impl Writing {
 
     /// What comes next is apart from what there is.
     pub fn parts(&mut self) {
-        if !self.text.is_empty() {
+        if !self.text.is_empty() && !self.text.ends_with("\n\n") {
             self.text.push_str("\n\n");
         }
     }

@@ -225,22 +225,33 @@ fn playing(devices: &IMMDeviceEnumerator) -> Result<Vec<u32>> {
     Ok(all)
 }
 
+/// The same, but for this one.
+fn others() -> Vec<u32> {
+    // SAFETY: plain calls of the system's interfaces.
+    let devices: Result<IMMDeviceEnumerator> = unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+    };
+    let own = std::process::id();
+    let mut playing = devices.and_then(|devices| playing(&devices)).unwrap_or_default();
+    playing.retain(|process| *process != own);
+    playing
+}
+
+/// Whether another program plays something.
+pub(crate) fn others_play() -> bool {
+    !others().is_empty()
+}
+
 /// A process that plays something and that this program started, itself or
 /// through another: what Windows leaves out with this program's own sound, as
 /// a browser it opened for the user.
 pub(crate) fn plays_and_is_ours() -> Option<u32> {
-    // SAFETY: plain calls of the system's interfaces.
-    let devices: IMMDeviceEnumerator = unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?
-    };
-    let own = std::process::id();
-    let mut playing = playing(&devices).ok()?;
-    playing.retain(|process| *process != own);
+    let playing = others();
     if playing.is_empty() {
         return None;
     }
-    let parents = parents();
+    let (own, parents) = (std::process::id(), parents());
     playing.into_iter().find(|process| descends(*process, own, &parents))
 }
 

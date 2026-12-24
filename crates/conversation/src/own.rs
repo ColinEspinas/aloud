@@ -37,7 +37,9 @@ So is what goes on while they do something else: only the line, no tool first. T
 /behind "the window's title" "Filling in the form" "all there is to know"   another agent does a task in that window, and theirs stays in front. It knows only what you write here, so give it every name and figure
 /when "the window's title" has "100 %" "The export is over"   tells them this once that is so. Or: lacks "Exporting", closes, still. Or, in place of a window, file "C:\film.mp4", program "ffmpeg"
 /remind 15:00 "Call Lina"   or 20m, 1h30m, tomorrow 9:00, friday 9:00, 2027-01-12 9:00
+/when "the window's title" still then "read its answer, and tell them"   with then, it is you who go on once it has come, shown the screen as it is. The same for all of these, and for /remind 1m then "look whether it answered"
 /end "Call Lina"   ends one of these, by its name
+Never make them wait while you wait for something yourself, as a page, a build or the answer of another session: they may speak at any moment, and you wouldn't hear them. No sleep, no looking again and again. Write a /when or a /remind with then, say in a few words that you'll see to it, and end there. Still is the sign of a page or a session that is done.
 Told "while I finish this mail, sign Ada Byron up for the club", with the club's form in another window, bring nothing to the front: they are writing. Write only:
 I'll do it behind.
 /behind "Club - Sign up" "Signing Ada up" "Sign Ada Byron up for the club with this form"
@@ -569,7 +571,7 @@ mod tests {
         // The line is what comes before its explanation.
         let lines: Vec<&str> =
             WORDS.lines().filter(|line| line.starts_with('/')).filter_map(|line| line.split("   ").next()).collect();
-        assert_eq!(lines.len(), 11, "{lines:?}");
+        assert_eq!(lines.len(), 12, "{lines:?}");
         for line in lines {
             let mut splitter = Splitter::of(false);
             let mut parts = splitter.push(line);

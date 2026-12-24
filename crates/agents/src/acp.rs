@@ -25,19 +25,23 @@
 //! end of each prompt with its stop reason. Anything else is let be, and a
 //! request that isn't served is answered that it isn't there: a newer agent
 //! may say more than this reads.
+//!
+//! Claude also goes on by itself, with no prompt, once a command that it left
+//! to go on is over. That ends with a `usage_update` that has a cost.
 
 use super::{
     AgentKind, Answer, Ask, ConfigOption, Event, Login, Message, OptionKind, Past, Question,
     Reading, Said, Setup,
+    life::{Behind, Quiet},
     memory::Notes,
     spare::{self, Since, Spare, Stage},
 };
 use base64::{Engine as _, prelude::BASE64_STANDARD};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
-    time::SystemTime,
+    time::{Duration, Instant, SystemTime},
 };
 
 /// The version of the protocol the chat speaks.
@@ -86,8 +90,16 @@ pub const SESSION_MODEL: &str = "session-model";
 /// it tells as one: to a client that doesn't say it takes compactions, and
 /// before the protocol had them.
 const COMPACT: &str = "compact";
+/// How it names what it goes on for by itself: one of its commands is over.
+const NOTIFIED: &str = "task-notification";
 /// The command that has an agent shorten what it remembers.
 const SHORTEN: &str = "compact";
+/// How long Claude waits for a command before it lets it go on by itself. The
+/// user takes about as long to say something: they are answered at once.
+const ASIDE: Duration = Duration::from_secs(3);
+/// The same for a tool of a server. Those of a browser often take a few
+/// seconds, and what comes next needs what they found.
+const SERVED_ASIDE: Duration = Duration::from_secs(5);
 /// Before how it is to behave, for one that takes up a conversation it was
 /// told otherwise in, or may have been: it keeps what it was started with.
 const TOLD_AGAIN: &str = "How you are to behave in this conversation, which replaces all you were told of it before:\n";
@@ -177,6 +189,24 @@ pub struct Acp {
     last: Since,
     /// What the copy it goes on in is to be told with the next message.
     since: Option<String>,
+    /// Since when it has given no sign, asked something.
+    quiet: Quiet,
+    /// The tools it uses now, by their call.
+    uses: HashSet<String>,
+    /// Its commands that go on by themselves.
+    behind: Behind,
+    /// It goes on by itself, with nothing asked: one of those is over.
+    itself: bool,
+    /// The message it writes, and the one it was cut off in while it went on by
+    /// itself: what still comes of that one is let go of.
+    message: String,
+    dropped: Option<String>,
+    /// What it says now begins another message, in the same turn.
+    apart: bool,
+    /// What the conversation cost, as it last said.
+    cost: Option<Value>,
+    /// When it was last given a message.
+    prompted: Option<SystemTime>,
 }
 
 impl Acp {
@@ -224,6 +254,15 @@ impl Acp {
             spare: None,
             last: Since::default(),
             since: None,
+            quiet: Quiet::default(),
+            uses: HashSet::new(),
+            behind: Behind::default(),
+            itself: false,
+            message: String::new(),
+            dropped: None,
+            apart: false,
+            cost: None,
+            prompted: None,
         }
     }
 
@@ -244,10 +283,15 @@ impl Acp {
         };
         self.turn += 1;
         self.stopping = false;
+        self.itself = false;
+        self.uses.clear();
+        self.message.clear();
+        self.quiet.owes(Instant::now());
         self.kinds.clear();
         self.names.clear();
         self.last = self.last.end();
         self.asked = Some(SystemTime::now());
+        self.prompted = self.asked;
         let said = if message.said.is_empty() { &message.text } else { &message.said };
         self.note(|since| since.asks(said));
         let mut prompt = Vec::new();
@@ -370,6 +414,10 @@ impl Acp {
             return Reading::default();
         };
         let (_, asked) = self.requests.remove(at);
+        // Cut off, it still owes the sign it didn't give.
+        if asked == Asked::Prompt && !self.stopping {
+            self.signs();
+        }
         if let Some(error) = line.get("error") {
             if asked == Asked::Prompt && Self::is_lost(error) {
                 log::warn!("agents: {} lost the conversation: {}", self.kind.name(), text_of(error.get("message")));
@@ -494,8 +542,20 @@ impl Acp {
                         apart["permissions"] = notes.rules();
                     }
                     params["_meta"] = json!({ "claudeCode": { "options": { "settings": apart } } });
+                    let options = &mut params["_meta"]["claudeCode"]["options"];
+                    if !self.bare {
+                        // What the user says is read between two tools: one
+                        // that lasts goes on by itself, and the agent is told
+                        // once it is over.
+                        options["env"] = json!({
+                            "CLAUDE_CODE_AUTO_BACKGROUND_TIMEOUT_MS": ASIDE.as_millis().to_string(),
+                            // The tools of the servers do so only with the
+                            // second of these.
+                            "CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS": SERVED_ASIDE.as_millis().to_string(),
+                            "CLAUDE_AUTO_BACKGROUND_TASKS": "1",
+                        });
+                    }
                     if self.bare {
-                        let options = &mut params["_meta"]["claudeCode"]["options"];
                         options["tools"] = json!([]);
                         options["skills"] = json!([]);
                         // Nor what the user wrote for it to read, nor their
@@ -789,22 +849,46 @@ impl Acp {
     }
 
     /// Whether a copy may be made as it is, of a conversation that is long, or
-    /// that will be once the user is `away`.
-    fn wants_spare(&self, away: bool) -> bool {
+    /// that will be once the user left it: `since` it was last asked something,
+    /// or whenever that is.
+    fn wants_spare(&self, since: Option<Duration>) -> bool {
         self.copies
             && self.shortens
             && self.spare.is_none()
             && self.used.is_some_and(|(used, size)| {
                 used >= self.after
-                    && (spare::is_long(used, size)
-                        || away && spare::is_long_away(used, size, self.first.unwrap_or_default()))
+                    && (spare::is_long(used, size) && since.is_none_or(|since| spare::is_calm(since, used, size))
+                        || spare::is_long_away(used, size, self.first.unwrap_or_default())
+                            && since.is_none_or(spare::is_away))
             })
     }
 
     /// Whether the conversation is to be made shorter once the user was away
     /// for a while: [`Acp::tidy`] is to be called now and then.
     pub fn awaits(&self) -> bool {
-        self.settled && self.wants_spare(true)
+        self.settled && self.wants_spare(None)
+    }
+
+    /// How long it has given no sign for, that owes one: it was asked
+    /// something, or its last tool is done. `None` for an agent that says
+    /// nothing while it thinks.
+    pub fn quiet(&self, now: Instant) -> Option<Duration> {
+        self.quiet.lasts(now).filter(|_| self.kind == AgentKind::ClaudeCode)
+    }
+
+    /// Whether it left something to go on by itself: that ends with it.
+    pub fn is_busy_behind(&self) -> bool {
+        self.behind.goes(SystemTime::now())
+    }
+
+    /// The same, of what it left since it was last asked something.
+    pub fn left_behind(&self) -> bool {
+        self.prompted.is_some_and(|from| self.behind.goes_since(from, SystemTime::now()))
+    }
+
+    /// Whether one that it sent still waits for the answer to `question`.
+    pub fn waits_for(&self, question: &Question) -> bool {
+        self.behind.waits_for(&question.id)
     }
 
     pub fn tidy(&mut self, busy: bool) -> (bool, Vec<String>) {
@@ -817,7 +901,9 @@ impl Acp {
     /// which knows what was said and none of the screens, and the lines to
     /// write.
     pub fn tidy_at(&mut self, busy: bool, now: SystemTime) -> (bool, Vec<String>) {
-        if !self.settled || self.under_way() {
+        // Its commands that go on are of this session: a copy knows nothing of
+        // them.
+        if !self.settled || self.under_way() || self.itself || self.behind.goes(now) {
             return (false, Vec::new());
         }
         if self.spare.as_ref().is_some_and(Spare::is_old) {
@@ -826,8 +912,9 @@ impl Acp {
         if self.spare.as_ref().is_some_and(|spare| spare.stage == Stage::Ready) {
             return (true, self.goes_over());
         }
-        let since = self.asked.and_then(|asked| now.duration_since(asked).ok()).unwrap_or_default();
-        let wanted = !busy && self.wants_spare(spare::is_away(since));
+        // Never asked anything, it is calm enough.
+        let since = self.asked.map_or(spare::CALM, |asked| now.duration_since(asked).unwrap_or_default());
+        let wanted = !busy && self.wants_spare(Some(since));
         let Some(session) = self.session.clone().filter(|_| wanted) else {
             return (false, Vec::new());
         };
@@ -841,8 +928,7 @@ impl Acp {
         if self.kind == AgentKind::ClaudeCode {
             // The copy's own record begins at its summary: all that was said
             // before is in the first one's, which stays.
-            params["_meta"]["claudeCode"]["options"]["env"] =
-                json!({ "CLAUDE_CODE_TRANSCRIPT_LOCAL_GC": "1" });
+            params["_meta"]["claudeCode"]["options"]["env"]["CLAUDE_CODE_TRANSCRIPT_LOCAL_GC"] = json!("1");
         }
         self.spare = Some(Spare::new(&self.last));
         (false, vec![self.request(Asked::Copy, "session/fork", params)])
@@ -885,6 +971,20 @@ impl Acp {
 
     /// Takes in what is said of the copy, or of a session let go of.
     fn aside(&mut self, session: &str, update: &Value) {
+        if self.behind.knows(session) {
+            match update.get("sessionUpdate").and_then(Value::as_str) {
+                // What it asks for next is told by its kind.
+                Some("tool_call" | "tool_call_update") => {
+                    self.keep_kind(&text_of(update.get("toolCallId")), update);
+                }
+                // It sends others too.
+                Some("subagent_update") => {
+                    self.sent(update);
+                }
+                _ => {}
+            }
+            return;
+        }
         let Some(spare) = self
             .spare
             .as_mut()
@@ -943,9 +1043,141 @@ impl Acp {
         vec![Event::Compacting(goes)]
     }
 
+    /// Takes in that the agent gives a sign.
+    fn signs(&mut self) {
+        if let Some(lasted) = self.quiet.sign(Instant::now()) {
+            log::info!("agents: {} gives its first sign after {lasted:.1?}", self.kind.name());
+        }
+    }
+
+    /// Takes in what `update` tells of the life of the agent: whether it
+    /// works, on what it was asked or by itself. `None` when it is of nothing any
+    /// more, and otherwise what it comes to before anything else.
+    fn lives(&mut self, update: &Value) -> Option<Vec<Event>> {
+        let mut events = Vec::new();
+        let kind = update.get("sessionUpdate").and_then(Value::as_str);
+        // What one it sent does isn't what it does itself.
+        let sent = update.pointer("/_meta/claudeCode/parentToolUseId").is_some_and(|of| !of.is_null());
+        if sent {
+            return Some(Vec::new());
+        }
+        let call = text_of(update.get("toolCallId"));
+        let mut begins = false;
+        match kind {
+            Some("agent_message_chunk") => {
+                let message = text_of(update.get("messageId"));
+                if !message.is_empty() && self.dropped.as_ref() == Some(&message) {
+                    return None;
+                }
+                let answers = self.under_way() || self.itself;
+                self.apart = answers && !message.is_empty() && !self.message.is_empty() && message != self.message;
+                self.message = message;
+                begins = !text_of(update.pointer("/content/text")).trim().is_empty();
+                self.signs();
+                events = self.goes_past_sent();
+            }
+            Some("tool_call" | "tool_call_update") if self.is_compaction(update) => self.signs(),
+            Some("tool_call") => {
+                begins = true;
+                self.signs();
+                events = self.goes_past_sent();
+                self.uses.insert(call);
+            }
+            Some("subagent_update") => {
+                let sent = text_of(update.get("sessionId"));
+                match self.sent(update) {
+                    Some(true) => {
+                        begins = true;
+                        self.signs();
+                        events = self.goes_past_sent();
+                        let title = text_of(update.get("title"));
+                        events.push(Event::Said(Said::ToolCalled { id: sent.clone(), name: title, input: json!({}) }));
+                        self.uses.insert(sent);
+                    }
+                    Some(false) if self.uses.remove(&sent) => {
+                        let why = update.pointer("/state/stopReason").and_then(Value::as_str);
+                        let failed = matches!(why, Some("error" | "cancelled"));
+                        events.push(Event::Said(Said::ToolAnswered { id: sent, failed, text: String::new() }));
+                        if self.uses.is_empty() && self.under_way() {
+                            self.quiet.owes(Instant::now());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Some("tool_call_update") => {
+                let came = update.pointer("/_meta/claudeCode/toolResponse");
+                let goes_on = came.is_some_and(|came| {
+                    came.get("backgroundTaskId").is_some_and(Value::is_string)
+                        || came.get("status").and_then(Value::as_str) == Some("async_launched")
+                });
+                if goes_on {
+                    self.behind.begins(SystemTime::now());
+                }
+                if tool_ended(&call, update).is_some() && self.uses.remove(&call) && self.uses.is_empty() && self.under_way() {
+                    self.quiet.owes(Instant::now());
+                }
+            }
+            Some("agent_thought_chunk" | "compaction_update" | "compaction_summary_chunk") => self.signs(),
+            Some("usage_update") => {
+                // Told again as it was, it is of a request that was stopped.
+                let used = update.get("used").and_then(Value::as_u64);
+                if used.is_some() && used != self.used.map(|(used, _)| used) {
+                    self.signs();
+                }
+                let cost = update.get("cost").filter(|cost| !cost.is_null());
+                let over = cost.is_some();
+                // One that cost nothing more says nothing: it comes before the
+                // one that does, and after what one it sent came back with.
+                let new = over && cost != self.cost.as_ref();
+                if new && update.pointer("/_meta/_claude~1origin/kind").and_then(Value::as_str) == Some(NOTIFIED) {
+                    self.behind.ends();
+                }
+                self.cost = cost.cloned().or(self.cost.take());
+                if over && !self.under_way() && std::mem::take(&mut self.itself) {
+                    return Some(vec![Event::Said(Said::Ended { failed: false, text: String::new(), cost_usd: None })]);
+                }
+            }
+            _ => {}
+        }
+        let itself = begins && self.kind == AgentKind::ClaudeCode && self.settled && !self.under_way() && !self.itself;
+        if itself {
+            log::info!("agents: {} goes on by itself", self.kind.name());
+            (self.itself, self.stopping) = (true, false);
+            self.turn += 1;
+        }
+        Some(itself.then_some(Event::ByItself).into_iter().chain(events).collect())
+    }
+
+    /// Takes in how one that it sent is: whether it begins, or is done.
+    fn sent(&mut self, update: &Value) -> Option<bool> {
+        let session = text_of(update.get("sessionId"));
+        match update.pointer("/state/state").and_then(Value::as_str)? {
+            "running" | "requires_action" => self.behind.sends(&session, SystemTime::now()).then_some(true),
+            _ => {
+                self.behind.returns(&session);
+                Some(false)
+            }
+        }
+    }
+
+    /// It goes on while those it sent still work: it doesn't wait for them, and
+    /// nothing else does.
+    fn goes_past_sent(&mut self) -> Vec<Event> {
+        let (sent, uses): (HashSet<_>, _) =
+            std::mem::take(&mut self.uses).into_iter().partition(|call| self.behind.knows(call));
+        self.uses = uses;
+        sent.into_iter()
+            .map(|id| Event::Said(Said::ToolAnswered { id, failed: false, text: String::new() }))
+            .collect()
+    }
+
     /// Takes in what a `session/update` says, and what it comes to.
     fn told_of(&mut self, update: &Value) -> Reading {
-        let events = self.update(update);
+        let Some(mut events) = self.lives(update) else {
+            return Reading::default();
+        };
+        events.extend(self.update(update));
         self.begun |= self.under_way() && events.iter().any(|event| matches!(event, Event::Said(_)));
         // It is being shortened where it is: the copy comes too late.
         let late = events.contains(&Event::Compacting(true));
@@ -990,6 +1222,8 @@ impl Acp {
                 if text.is_empty() {
                     return Vec::new();
                 }
+                // Two messages in a row are two paragraphs.
+                let text = if std::mem::take(&mut self.apart) { format!("\n\n{text}") } else { text };
                 vec![Said::Text {
                     message: format!("acp-{}", self.turn),
                     text,
@@ -1072,6 +1306,9 @@ impl Acp {
                 // its program has to say it tells apart from its own words, which
                 // are read out.
                 "session": { "compaction": {}, "notices": {} },
+                // A turn is over while those it sent still work, and stopping
+                // one doesn't stop them.
+                "subagents": {},
                 // The application runs a sign-in in a terminal of the system's,
                 // for the agents that say which.
                 "auth": { "terminal": true },
@@ -1096,6 +1333,10 @@ impl Acp {
     /// takes none, or has no turn under way.
     pub fn steer(&mut self, told: String, said: String) -> Option<Vec<String>> {
         let session = self.session.clone()?;
+        if self.itself && !self.under_way() {
+            // It was asked nothing: this is, and it reads it as soon.
+            return Some(vec![self.send_prompt(Message { text: told, said, picture: None })]);
+        }
         if !self.steers || !self.under_way() {
             return None;
         }
@@ -1123,7 +1364,13 @@ impl Acp {
             .drain(..)
             .map(|id| withdrawn(&id))
             .collect();
-        self.stopping = self.under_way();
+        self.stopping = self.under_way() || self.itself;
+        if std::mem::take(&mut self.itself) {
+            self.dropped = Some(std::mem::take(&mut self.message)).filter(|message| !message.is_empty());
+        }
+        if let Some(lasted) = self.quiet.cut(Instant::now()) {
+            log::info!("agents: {} is cut off before it gave a sign, after {lasted:.1?}", self.kind.name());
+        }
         lines.push(
             json!({ "jsonrpc": "2.0", "method": "session/cancel", "params": { "sessionId": session } })
                 .to_string(),
@@ -1149,6 +1396,8 @@ impl Acp {
         };
         let method = line.get("method").and_then(Value::as_str);
         let id = line.get("id").filter(|id| !id.is_null());
+        let of = line.pointer("/params/sessionId").and_then(Value::as_str);
+        let sent = of.filter(|of| self.behind.knows(of));
         match (method, id) {
             // An answer to one of the chat's requests.
             (None, Some(id)) => match id.as_u64() {
@@ -1157,7 +1406,6 @@ impl Acp {
             },
             (Some("session/update"), None) => {
                 let update = line.pointer("/params/update").unwrap_or(&Value::Null);
-                let of = line.pointer("/params/sessionId").and_then(Value::as_str);
                 match (of, &self.session) {
                     (Some(of), Some(session)) if of != session => {
                         self.aside(of, update);
@@ -1167,10 +1415,9 @@ impl Acp {
                 }
             }
             (Some("session/request_permission"), Some(id))
-                if self.stopping
-                    || line.pointer("/params/sessionId").and_then(Value::as_str).is_some_and(|of| {
-                        self.session.as_deref().is_some_and(|session| of != session)
-                    }) =>
+                if sent.is_none()
+                    && (self.stopping
+                        || of.is_some_and(|of| self.session.as_deref().is_some_and(|session| of != session))) =>
             {
                 // It crossed the user's stop. Or the copy asks, that has
                 // nothing to do but be shorter.
@@ -1226,11 +1473,14 @@ impl Acp {
                     },
                     input: call.get("rawInput").cloned().unwrap_or(Value::Null),
                 };
-                self.pending.push(id.clone());
-                Reading {
-                    events: vec![Event::Asked(question, ask)],
-                    replies: Vec::new(),
-                }
+                let event = if let Some(sent) = sent {
+                    self.behind.asks(sent, id.clone());
+                    Event::AskedBehind(question, ask)
+                } else {
+                    self.pending.push(id.clone());
+                    Event::Asked(question, ask)
+                };
+                Reading { events: vec![event], replies: Vec::new() }
             }
             // A request the chat doesn't serve: the file system and the
             // terminal it said it hasn't, and what a newer agent asks.
@@ -1279,11 +1529,12 @@ impl Acp {
 
     /// The lines that give the agent the user's answer to `question`.
     pub fn answer(&mut self, question: &Question, answer: Answer) -> Vec<String> {
-        // Asked of a turn that was stopped since: answered then.
-        let Some(at) = self.pending.iter().position(|id| *id == question.id) else {
+        if let Some(at) = self.pending.iter().position(|id| *id == question.id) {
+            self.pending.remove(at);
+        } else if !self.behind.answered(&question.id) {
+            // Asked of a turn that was stopped since: answered then.
             return Vec::new();
-        };
-        self.pending.remove(at);
+        }
         let wanted: &[OptionKind] = match answer {
             Answer::Allow => &[OptionKind::AllowOnce, OptionKind::AllowAlways],
             Answer::AlwaysAllow => &[OptionKind::AllowAlways, OptionKind::AllowOnce],

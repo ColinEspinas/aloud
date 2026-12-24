@@ -46,6 +46,9 @@ impl Running {
         if self.is_among_others() != self.attending.among_others {
             self.others_come_or_go();
         }
+        if let Some(audio) = &self.audio {
+            audio.minds(!self.next.muted);
+        }
         if self.attending.ends.take_if(|at| *at <= now).is_some() {
             self.noting.aside(false);
         }

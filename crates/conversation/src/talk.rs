@@ -60,6 +60,9 @@ pub enum Act {
     /// They said to stop, and it is what this one of those beside the
     /// conversation does that they mean; the only one, with no number.
     Ends(Option<u64>),
+    /// They stopped it all: what the agent left to go on by itself ends as
+    /// well. All of it, when it did nothing else.
+    EndsLeft(bool),
     /// They asked this of the application itself.
     Itself(itself::Asked),
     /// The user takes back what the application just told it did.
@@ -166,6 +169,10 @@ pub struct Follows {
     /// The agent's program stopped while it answered this, and it is asked
     /// again: what it had said.
     pub again: Option<String>,
+    /// Nobody said it: what the agent waited for has come.
+    pub woken: bool,
+    /// Nor is any of it for them: the agent only ends what it had left.
+    pub unseen: bool,
 }
 
 /// The conversation.
@@ -241,6 +248,9 @@ pub struct Talk {
     timing: Timing,
     /// What was last said of the voice, said once.
     trouble: Option<Failure>,
+    /// What is under way was asked by nobody, and comes at a time when it is
+    /// better not said out loud: it is written.
+    quietly: bool,
     pub reads: bool,
     pub approves_aloud: bool,
     pub language: Language,
@@ -296,6 +306,7 @@ impl Default for Talk {
             follows: Follows::default(),
             timing: Timing::default(),
             trouble: None,
+            quietly: false,
             reads: true,
             approves_aloud: true,
             language: Language::default(),
@@ -349,19 +360,20 @@ impl Talk {
     }
 
     pub fn status(&self) -> Status {
+        let working = self.working && !self.follows.unseen;
         if self.hearing {
             Status::Hearing
         } else if self.question.is_some() {
             Status::Asking
-        } else if self.working && self.yielding {
+        } else if working && self.yielding {
             Status::Yielding
         } else if self.speaking && self.sounded || self.writes_now() {
             Status::Speaking
-        } else if self.working && self.teaching {
+        } else if working && self.teaching {
             if self.muted { Status::Muted } else { Status::Listening }
-        } else if self.working && (self.tools > 0 || self.acting) {
+        } else if working && (self.tools > 0 || self.acting) {
             Status::Working
-        } else if self.working
+        } else if working
             || self.speaking
             || self.next.is_some()
             // It compacts by itself too, long after a turn.
@@ -722,7 +734,10 @@ impl Talk {
         let beside = self.question().and_then(acting::is_beside);
         // Who writes needs no microphone to be.
         let waits = |question: &Question| {
-            acting::is_for_notes(question) || acting::is_to_hear(question) || acting::is_to_learn(question)
+            acting::is_for_notes(question)
+                || acting::is_to_hear(question)
+                || acting::is_to_learn(question)
+                || acting::is_of_sent(question).is_some()
         };
         if beside.is_some() || self.question().is_some_and(waits) {
             self.close_question();
@@ -734,7 +749,7 @@ impl Talk {
             }
             // The agent knows them, and asks which.
             if !idle || self.behind == 0 {
-                return self.stop();
+                return self.stops_all();
             }
         }
         let at_work = self.listens() && self.compacting.is_none();
@@ -755,7 +770,9 @@ impl Talk {
         self.asked_at = Some(now);
         self.timing = Timing::default();
         // One that was stopped isn't gone on with.
-        let cut = if self.working {
+        let cut = if self.follows.unseen {
+            false
+        } else if self.working {
             !self.cancelled || self.next.is_some()
         } else {
             self.next.is_some() && self.follows.cut
@@ -767,6 +784,8 @@ impl Talk {
             midway: self.did,
             waited: self.follows.waited && self.next.is_some(),
             again: self.follows.again.take().filter(|_| self.next.is_some()),
+            woken: false,
+            unseen: false,
         };
         self.kept = false;
         self.then(text);
@@ -854,6 +873,7 @@ impl Talk {
 
     /// What was next is given to the agent.
     fn given(&mut self, now: Instant) {
+        self.quietly = false;
         self.writing.begins(!self.reads);
         self.offers = false;
         self.unsaid = None;
@@ -891,14 +911,60 @@ impl Talk {
             "One moment, I'm tidying up my memory. I'll answer you right after.",
             "Un instant, je range ma mémoire. Je vous réponds juste après.",
         );
-        if self.reads {
-            return self.say(excuse.into());
+        self.explains(excuse)
+    }
+
+    /// Tells the user `why` they wait for the answer, which comes after it.
+    pub fn explains(&mut self, why: &str) -> Vec<Act> {
+        if self.reads && !self.quietly {
+            return self.say(why.into());
         }
         self.writing.parts();
-        self.writing.adds(excuse);
+        self.writing.adds(why);
         self.writing.parts();
         self.writing.flushed();
         Vec::new()
+    }
+
+    /// Has the agent go on with `text`, which nobody said, while nothing is
+    /// said nor asked: what it waited for has come. Its answer is only written
+    /// when it isn't to be `aloud`.
+    pub fn wakes(&mut self, text: String, aloud: bool, now: Instant) -> Vec<Act> {
+        let mut acts = vec![self.hush()];
+        self.did = false;
+        self.asked_at = Some(now);
+        self.timing = Timing::default();
+        self.follows = Follows { woken: true, ..Follows::default() };
+        self.then(text);
+        acts.extend(self.give(now));
+        self.is_quiet_of(aloud);
+        acts
+    }
+
+    /// The agent goes on by itself, while nothing is said nor asked: what it
+    /// says and does next is a turn as any other.
+    pub fn begins_itself(&mut self, aloud: bool, now: Instant) -> Vec<Act> {
+        if self.working {
+            return Vec::new();
+        }
+        let acts = vec![self.hush()];
+        self.working = true;
+        self.cancelled = false;
+        self.did = false;
+        self.asked = None;
+        self.asked_at = None;
+        self.timing = Timing::default();
+        self.follows = Follows::default();
+        self.given(now);
+        self.is_quiet_of(aloud);
+        acts
+    }
+
+    fn is_quiet_of(&mut self, aloud: bool) {
+        self.quietly = !aloud;
+        if self.quietly && self.reads {
+            self.writing.begins(true);
+        }
     }
 
     /// Whether the user is speaking.
@@ -1025,6 +1091,30 @@ impl Talk {
             }
         }
         Some(Act::Cancel)
+    }
+
+    /// The user stops it all, what the agent left to go on as well.
+    pub fn stops_all(&mut self) -> Vec<Act> {
+        if self.working && self.follows.unseen {
+            // That is what it does.
+            return vec![self.hush()];
+        }
+        let (works, speaks) = (self.works(), self.speaking);
+        let mut acts = self.stop();
+        // When it only speaks, they want it to be quiet.
+        if works || !speaks {
+            acts.push(Act::EndsLeft(!works));
+        }
+        acts
+    }
+
+    /// The agent is given `text`, to end what it left. They stopped it all, and
+    /// see nothing of that.
+    pub fn ends_left(&mut self, text: String, now: Instant) -> Vec<Act> {
+        self.did = false;
+        self.follows = Follows { woken: true, unseen: true, ..Follows::default() };
+        self.then(text);
+        self.give(now)
     }
 
     /// Stops the voice and the agent.
@@ -1160,6 +1250,16 @@ impl Talk {
         self.says_beside(&sentence, aloud)
     }
 
+    /// Whether it is in the middle of something that is lost when it stops.
+    pub fn is_at_work(&self) -> bool {
+        self.working && (self.tools > 0 || self.at_steps || self.question.is_some())
+    }
+
+    /// Whether it was stopped, and isn't done yet.
+    pub fn is_stopping(&self) -> bool {
+        self.working && self.cancelled && self.next.is_none()
+    }
+
     /// Whether the agent has something to do.
     pub fn works(&self) -> bool {
         self.working || self.next.is_some()
@@ -1240,12 +1340,14 @@ impl Talk {
             | Event::Ready
             | Event::Lost
             | Event::Forgot
+            | Event::ByItself
+            | Event::AskedBehind(..)
             | Event::Titled(_) => return Vec::new(),
         };
         if let Said::Ended { failed, text, .. } = said {
             return self.agent_ended(failed, text, now);
         }
-        if self.cancelled || !self.working {
+        if self.cancelled || !self.working || self.follows.unseen {
             return Vec::new();
         }
         // It writes and uses its tools again: it is done compacting, whether
@@ -1279,7 +1381,7 @@ impl Talk {
                 }
                 self.writing.adds(&text);
                 let pieces = self.pieces.push(&text);
-                if begins && pieces.is_empty() && self.reads {
+                if begins && pieces.is_empty() && self.reads && !self.quietly {
                     // Its first sentence is whole in a moment.
                     return vec![Act::Warm];
                 }
@@ -1358,7 +1460,7 @@ impl Talk {
         self.teaching = false;
         let of_the_agent = |question| {
             let others = acting::is_for_notes(question) || acting::is_to_learn(question);
-            acting::is_beside(question).is_none() && !others
+            acting::is_beside(question).is_none() && acting::is_of_sent(question).is_none() && !others
         };
         if self.question().is_some_and(of_the_agent) {
             self.close_question();
@@ -1429,12 +1531,14 @@ impl Talk {
             return self.agent_ended(false, String::new(), now);
         }
         let Some(asked) = self.asked.take() else {
-            return self.give(now);
+            // What it did by itself is over with it.
+            return if self.working { self.agent_ended(false, String::new(), now) } else { self.give(now) };
         };
         self.follows = Follows {
             cut: true,
             midway: self.did,
             again: Some(self.answered_so_far()),
+            woken: self.follows.woken,
             ..Follows::default()
         };
         self.close_question();
@@ -1501,7 +1605,7 @@ impl Talk {
 
     /// Says `text`, that begins at `start` in what the agent wrote.
     fn say_from(&mut self, start: usize, text: String) -> Vec<Act> {
-        if !self.reads {
+        if !self.reads || self.quietly {
             return Vec::new();
         }
         self.speaking = true;

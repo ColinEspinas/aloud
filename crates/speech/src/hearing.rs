@@ -453,7 +453,7 @@ impl Hearing {
 
     /// Someone speaks, from `words` on: to it when that is `known`.
     fn begins(&mut self, words: Vec<f32>, known: bool, heard: &dyn Fn(Heard)) {
-        self.whose.begins(&words, known);
+        self.whose.begins(&words, known, self.over.is_none());
         self.says(words, known, heard);
     }
 
@@ -714,7 +714,9 @@ mod tests {
             tried.hearing.whose = Whose::with(|| {
                 Some(Box::new(|sound: &[f32]| {
                     let whose = |sample: &f32| voice(usize::from(*sample as usize >= THEIRS), 0.03);
-                    let all: Vec<Print> = sound.iter().step_by(WINDOW / 2).map(whose).collect();
+                    // A silence is nobody's.
+                    let said = sound.iter().step_by(WINDOW / 2).filter(|sample| **sample > 0.0);
+                    let all: Vec<Print> = said.map(whose).collect();
                     Print::of_all(&all)
                 }))
             });

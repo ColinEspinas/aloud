@@ -26,6 +26,10 @@ mod system {
 
     pub(super) struct System;
 
+    pub(crate) fn others_play() -> bool {
+        false
+    }
+
     impl System {
         pub fn new(_: Sender<News>) -> Option<Self> {
             None
@@ -37,6 +41,7 @@ mod system {
     }
 }
 
+pub(crate) use system::others_play;
 #[cfg(windows)]
 pub(crate) use system::plays_and_is_ours;
 #[cfg(target_os = "macos")]

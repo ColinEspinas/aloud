@@ -66,7 +66,7 @@ pub fn weighs(question: &Question, ask: &Ask) -> Weight {
     let given = |name: &str| ask.input.get(name).and_then(Value::as_str);
     // Asked by what goes on beside the conversation, a yes is easily one to
     // the conversation.
-    if acting::is_sure(question) || acting::is_for_notes(question) || acting::is_beside(question).is_some() {
+    if acting::is_sure(question) || acting::is_for_notes(question) || acting::is_beside(question).is_some() || acting::is_of_sent(question).is_some() {
         return Weight::Grave;
     }
     // A voice is only learnt once they know that they said yes to that.

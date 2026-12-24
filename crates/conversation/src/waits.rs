@@ -39,9 +39,12 @@ const SAME: usize = 4;
 /// What is kept of one from one start of the application to the next.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Kept {
-    /// What the user is told, in their language.
+    /// What the user is told, in their language. Or, when the agent `goes_on`
+    /// with it, what it then does, in its own words.
     pub say: String,
     pub what: Waited,
+    #[serde(default)]
+    pub goes_on: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -224,9 +227,17 @@ pub fn says(what: &Waited, language: Language) -> String {
 }
 
 /// What it is called in the list, from what is to be said once it has come:
-/// "When the export is over".
-pub fn name(say: &str, what: &Waited, language: Language) -> String {
-    let say = say.trim().trim_end_matches(['.', '!']);
+/// "When the export is over". Or from what is then done.
+pub fn name(kept: &Kept, language: Language) -> String {
+    let what = &kept.what;
+    let say = kept.say.trim().trim_end_matches(['.', '!']);
+    if kept.goes_on {
+        let mut letters = harmless(say, 80);
+        if let Some(first) = letters.chars().next() {
+            letters.replace_range(..first.len_utf8(), &first.to_uppercase().to_string());
+        }
+        return letters;
+    }
     if matches!(what, Waited::Clock(_)) {
         return say.into();
     }

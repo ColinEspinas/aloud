@@ -46,6 +46,18 @@ pub struct Aside {
     watches: bool,
     /// The one whose window they look at.
     peeks: Option<u64>,
+    /// What the agent waited for has come: it is to go on with it.
+    wakes: VecDeque<Wake>,
+}
+
+/// What an agent goes on with once it has come.
+pub(super) struct Wake {
+    /// What has, in words.
+    pub came: String,
+    /// What it then does, as it wrote it.
+    pub task: String,
+    /// What the user had asked for: that alone allows something.
+    pub request: Request,
 }
 
 impl Running {
@@ -309,6 +321,36 @@ impl Running {
         self.aside.news.push_back(news);
     }
 
+    /// Has the agent go on with `wake`, once nobody speaks.
+    pub(super) fn wakes_later(&mut self, wake: Wake) {
+        self.aside.wakes.push_back(wake);
+    }
+
+    /// The agent goes on with what it waited for.
+    fn wakes(&mut self, wake: Wake, now: Instant) {
+        if self.next.agent != Agent::Ready {
+            let text = self.words().pick(
+                format!("This has come, and I couldn't go on with it: {}", wake.task),
+                format!("C'est arrivé, et je n'ai pas pu continuer : {}", wake.task),
+            );
+            let id = self.another();
+            self.tells_later(News { id, text, then: Then::Nothing });
+            return;
+        }
+        self.consent.begins(&wake.request.said, false);
+        self.request = wake.request;
+        let acts = self.talk.wakes(acting::woken(&wake.came, &wake.task), self.may_say(), now);
+        self.act(acts);
+    }
+
+    /// Whether nobody has said anything for a moment, and nothing is waited for
+    /// from them.
+    pub(super) fn is_calm(&self, now: Instant) -> bool {
+        let quiet = self.aside.quiet.map(|since| now.saturating_duration_since(since));
+        self.talk.is_quiet()
+            && quiet.is_some_and(|quiet| quiet >= BETWEEN && (quiet >= ANSWERED || !self.talk.asked_last()))
+    }
+
     /// Says what the application itself answers to what they just asked.
     fn says_itself(&mut self, text: &str) {
         let acts = self.talk.tells(text, self.may_say());
@@ -317,13 +359,16 @@ impl Running {
 
     /// How long until something is to be looked at here.
     pub(super) fn aside_waits(&self) -> Option<Duration> {
-        let waits = self.beside.going() > 0 || !self.aside.news.is_empty();
+        let waits = self.beside.going() > 0
+            || !self.aside.news.is_empty()
+            || !self.aside.wakes.is_empty()
+            || self.is_holding();
         waits.then_some(LOOKED_AT).into_iter().chain(self.waiting_for.waits()).min()
     }
 
     /// Whether something may be said that they don't wait for. In a call,
     /// while notes are taken and while it is to be quiet, it is only written.
-    fn may_say(&self) -> bool {
+    pub(super) fn may_say(&self) -> bool {
         !self.next.in_call && !self.next.muted && !self.noting.takes()
     }
 
@@ -332,16 +377,24 @@ impl Running {
         self.watches_for_escape();
         self.looks_at_the_clock();
         self.talk.behind = self.beside.going();
+        self.ends_left(now);
         if !self.talk.is_quiet() {
             self.aside.quiet = None;
             return;
         }
-        let quiet = now.saturating_duration_since(*self.aside.quiet.get_or_insert(now));
-        if quiet < BETWEEN || self.talk.asked_last() && quiet < ANSWERED {
+        self.aside.quiet.get_or_insert(now);
+        if !self.is_calm(now) || self.lets_go_on(now) {
+            return;
+        }
+        if !self.talk.works()
+            && !self.is_left()
+            && let Some(wake) = self.aside.wakes.pop_front()
+        {
+            self.wakes(wake, now);
             return;
         }
         let aloud = self.may_say();
-        if let Some((question, ask, first)) = self.beside.asks() {
+        if let Some((question, ask, first)) = self.beside.asks().or_else(|| self.asked_by_sent()) {
             let acts = self.talk.asks_beside(question, ask, aloud && first, now);
             self.act(acts);
         } else if self.aside.told.is_none_or(|told| now.saturating_duration_since(told) > APART)
@@ -363,7 +416,7 @@ impl Running {
             machine.watch(true);
             if machine.stopped() {
                 self.stops_all();
-                let acts = self.talk.stop();
+                let acts = self.talk.stops_all();
                 self.act(acts);
             }
         } else if self.aside.watches && !self.watching {

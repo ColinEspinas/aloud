@@ -86,14 +86,14 @@ cat > "$app/Contents/Info.plist" <<EOF
     <key>NSMicrophoneUsageDescription</key>
     <string>To hear what you say to your agent. The sound is understood on this Mac.</string>
     <key>NSAudioCaptureUsageDescription</key>
-    <string>To write down what the others say, when you ask for notes. The sound is understood on this Mac, and isn't kept.</string>
+    <string>To leave out what your speakers play when you speak, and to write down what the others say when you ask for notes. The sound is understood on this Mac, and isn't kept.</string>
 </dict>
 </plist>
 EOF
 mkdir -p "$app/Contents/Resources/fr.lproj"
 cat > "$app/Contents/Resources/fr.lproj/InfoPlist.strings" <<EOF
 "NSMicrophoneUsageDescription" = "Pour entendre ce que vous dites à votre agent. Le son est compris sur ce Mac.";
-"NSAudioCaptureUsageDescription" = "Pour écrire ce que disent les autres, quand vous demandez des notes. Le son est compris sur ce Mac et n'est pas gardé.";
+"NSAudioCaptureUsageDescription" = "Pour ne pas prendre ce que jouent vos haut-parleurs pour vos paroles, et pour écrire ce que disent les autres quand vous demandez des notes. Le son est compris sur ce Mac et n'est pas gardé.";
 EOF
 plutil -lint "$app/Contents/Info.plist"
 signs="${ALOUD_SIGN_AS:-}"
