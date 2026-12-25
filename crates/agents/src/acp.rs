@@ -30,7 +30,7 @@
 //! to go on is over. That ends with a `usage_update` that has a cost.
 
 use super::{
-    AgentKind, Answer, Ask, ConfigOption, Event, Login, Message, OptionKind, Past, Question,
+    AgentKind, Answer, Ask, ConfigOption, Event, Gate, Login, Message, OptionKind, Past, Question,
     Reading, Said, Setup,
     life::{Behind, Quiet},
     memory::Notes,
@@ -112,6 +112,8 @@ pub struct Acp {
     servers: Vec<Value>,
     /// What Claude noted in the user's other sessions there.
     pub notes: Option<Notes>,
+    /// What has it ask before its tools, when it has to.
+    gate: Option<Gate>,
     /// How it is to behave, until it was told.
     instructions: Option<String>,
     /// That is all it is given.
@@ -217,6 +219,7 @@ impl Acp {
             folder: setup.folder.clone(),
             servers: setup.servers.clone(),
             notes: None,
+            gate: setup.gate.clone(),
             instructions: (!setup.instructions.is_empty()).then(|| setup.instructions.clone()),
             bare: setup.bare,
             behaves: setup.instructions.clone(),
@@ -540,6 +543,9 @@ impl Acp {
                     let mut apart = json!({ "remoteControlAtStartup": false, "autoMemoryEnabled": false });
                     if let Some(notes) = &self.notes {
                         apart["permissions"] = notes.rules();
+                    }
+                    if let Some(gate) = &self.gate {
+                        apart["hooks"] = gate.hooks();
                     }
                     params["_meta"] = json!({ "claudeCode": { "options": { "settings": apart } } });
                     let options = &mut params["_meta"]["claudeCode"]["options"];

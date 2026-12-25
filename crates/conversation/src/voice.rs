@@ -1,5 +1,6 @@
-//! The user's voice as it is known from one day to the next: what it is known
-//! by, a few hundred numbers, in a file of the application's folder.
+//! The user's voice, and those of the others it knows, from one day to the
+//! next: what each is known by, a few hundred numbers, in a file of the
+//! application's folder.
 //!
 //! The file is written with a key that isn't beside it: the system keeps that
 //! one, as it does passwords. Without it the file says nothing, and once both
@@ -9,6 +10,7 @@ use ring::{
     aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey},
     rand::{SecureRandom as _, SystemRandom},
 };
+use crate::people::People;
 use speech::prints::{NUMBERS, Print};
 use std::{
     fmt, fs, io,
@@ -138,18 +140,14 @@ impl Voice {
         self.stricter = (self.stricter + STRICTER).min(STRICTEST);
     }
 
-    /// How long it is, then what there is of it: the user's is the first in
-    /// the file, for others to have room after it.
     fn to_bytes(&self) -> Vec<u8> {
         let mut bytes = vec![u8::from(self.how == How::Reading), u8::from(self.known)];
         bytes.extend(self.stricter.to_le_bytes());
         self.prints.iter().for_each(|print| bytes.extend(print.to_bytes()));
-        [&(bytes.len() as u32).to_le_bytes()[..], &bytes].concat()
+        bytes
     }
 
     fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        let (long, bytes) = bytes.split_first_chunk::<4>()?;
-        let bytes = bytes.get(..u32::from_le_bytes(*long) as usize)?;
         let ([how, known, stricter @ ..], prints) = bytes.split_first_chunk::<6>()?;
         let prints: Option<Vec<Print>> = prints.chunks(4 * (NUMBERS + 1)).map(Print::from_bytes).collect();
         let voice = Self {
@@ -159,6 +157,34 @@ impl Voice {
             prints: prints?,
         };
         (!voice.known || voice.prints.len() == 1).then_some(voice)
+    }
+}
+
+/// All that is kept.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct All {
+    /// The user's.
+    pub yours: Option<Voice>,
+    pub people: People,
+}
+
+impl All {
+    fn is_empty(&self) -> bool {
+        self.yours.is_none() && self.people.iter().all(|one| one.name.is_none())
+    }
+
+    /// How long the user's is, then what there is of it, then the others: an
+    /// older version reads the first and leaves the rest.
+    fn to_bytes(&self) -> Vec<u8> {
+        let yours = self.yours.as_ref().map(Voice::to_bytes).unwrap_or_default();
+        [&(yours.len() as u32).to_le_bytes()[..], &yours, &self.people.to_bytes()].concat()
+    }
+
+    fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let (long, bytes) = bytes.split_first_chunk::<4>()?;
+        let (yours, others) = bytes.split_at_checked(u32::from_le_bytes(*long) as usize)?;
+        let yours = if yours.is_empty() { None } else { Some(Voice::from_bytes(yours)?) };
+        Some(Self { yours, people: People::from_bytes(others) })
     }
 }
 
@@ -206,25 +232,29 @@ impl Kept {
         self.keeps() && self.file.exists()
     }
 
-    /// The voice that is kept. The system may ask the user for its key.
-    pub fn read(&self) -> Option<Voice> {
+    /// What is kept. The system may ask the user for its key.
+    pub fn read(&self) -> Option<All> {
         let bytes = self.by.as_ref().and_then(|_| fs::read(&self.file).ok())?;
-        let voice = self.by.as_ref()?.reads().and_then(|secret| {
+        let all = self.by.as_ref()?.reads().and_then(|secret| {
             let (nonce, written) = bytes.strip_prefix(FIRST)?.split_first_chunk::<NONCE_LEN>()?;
             let mut written = written.to_vec();
             let nonce = Nonce::assume_unique_for_key(*nonce);
             let read = key(&secret)?.open_in_place(nonce, Aad::from(FIRST), &mut written).ok()?;
-            let voice = Voice::from_bytes(read);
+            let all = All::from_bytes(read);
             read.fill(0);
-            voice
+            all
         });
-        if voice.is_none() {
+        if all.is_none() {
             log::warn!("voice: what was kept can't be read, it is to be learnt again");
         }
-        voice
+        all
     }
 
-    pub fn write(&self, voice: &Voice) -> io::Result<()> {
+    /// Nothing is left of it when there is nothing to keep.
+    pub fn write(&self, all: &All) -> io::Result<()> {
+        if all.is_empty() {
+            return self.forget();
+        }
         let Some(by) = &self.by else { return Ok(()) };
         let random = SystemRandom::new();
         let secret = match by.reads().filter(|secret| key(secret).is_some()) {
@@ -241,7 +271,7 @@ impl Kept {
         };
         let mut nonce = [0; NONCE_LEN];
         random.fill(&mut nonce).map_err(|_| other("no secret could be made"))?;
-        let mut bytes = voice.to_bytes();
+        let mut bytes = all.to_bytes();
         key(&secret)
             .and_then(|key| {
                 key.seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), Aad::from(FIRST), &mut bytes).ok()
@@ -275,7 +305,15 @@ impl Kept {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use std::sync::Mutex;
+    use crate::people::May;
+    use std::{
+        sync::Mutex,
+        time::{Duration, UNIX_EPOCH},
+    };
+
+    fn alone(voice: Voice) -> All {
+        All { yours: Some(voice), people: People::default() }
+    }
 
     /// Keeps the secret for as long as a test lasts.
     #[derive(Debug, Default)]
@@ -306,6 +344,9 @@ pub(crate) mod tests {
         assert!(!kept.is_there() && kept.read().is_none());
         let mut voice = Voice::read(print(3, 15.0));
         voice.was_another();
+        let mut people = People::default();
+        people.adds(Some("Lina"), May::Ask, print(4, 5.0), UNIX_EPOCH + Duration::from_secs(1 << 30));
+        let voice = All { yours: Some(voice), people };
         kept.write(&voice).expect("done");
         assert_eq!(kept.read(), Some(voice.clone()));
         // Written again, nothing in it is the same.
@@ -331,14 +372,14 @@ pub(crate) mod tests {
         let folder = tempfile::tempdir().expect("a folder");
         let keeper = Arc::new(Keeper::default());
         let kept = Kept::new(folder.path(), Some(keeper.clone()));
-        kept.write(&Voice::read(print(3, 15.0))).expect("done");
+        kept.write(&alone(Voice::read(print(3, 15.0)))).expect("done");
         kept.forget().expect("done");
         assert_eq!(keeper.reads(), None);
         assert_eq!(fs::read_dir(folder.path()).expect("done").count(), 0);
         kept.forget().expect("done");
         // A copy for trying never wrote anything.
         let trying = Kept::new(folder.path(), None);
-        trying.write(&Voice::read(print(3, 15.0))).expect("done");
+        trying.write(&alone(Voice::read(print(3, 15.0)))).expect("done");
         assert_eq!(fs::read_dir(folder.path()).expect("done").count(), 0);
     }
 

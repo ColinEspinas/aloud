@@ -15,15 +15,19 @@
 //! meanwhile is kept, and is all that is answered then: what they asked
 //! before is old, and an answer to it would come late. But a task it had begun
 //! goes on, and is told what they said.
+//!
+//! Someone else may talk to it too, once the user lets them. What they say
+//! neither stops nor joins what the user asked: it waits for that to be done.
 
 use crate::{
     acting,
     approval::{self, Verdict},
     consent::{self, Weight},
     french,
+    guests::{self, Guest},
     itself,
     library::{self, Who},
-    notes::saying,
+    notes::{self, saying::{self, OfVoices}},
     writing::{self, Writing, Written},
 };
 use agents::{Answer, Ask, Event, Question, Said};
@@ -69,6 +73,8 @@ pub enum Act {
     Undo,
     /// They said to take notes of what is said, or to end them.
     Notes(bool),
+    /// They said who is there, or whose a voice is.
+    OfVoices(OfVoices),
 }
 
 /// Who a line of the conversation is by.
@@ -90,6 +96,8 @@ pub struct Line {
     pub going: bool,
     /// It failed, or was cut.
     pub failed: bool,
+    /// Someone else said it, and not the user: what they are called.
+    pub who: Option<String>,
     /// The tool's call.
     id: String,
     at: SystemTime,
@@ -104,6 +112,7 @@ impl Line {
             text: text.into(),
             going: false,
             failed: false,
+            who: None,
             id: String::new(),
             at: SystemTime::now(),
             kept: false,
@@ -260,8 +269,20 @@ pub struct Talk {
     pub undoes: bool,
     /// Notes are being taken.
     pub noting: bool,
+    /// They are asked who is with them.
+    pub asks_who: bool,
+    /// Those whose voices were heard for the notes, now or the last time.
+    pub there: Vec<notes::By>,
     /// Something was just heard and left alone, as not from the user.
     pub refused: bool,
+    /// The names of those whose voice it knows.
+    pub knows: Vec<String>,
+    /// It listens to someone whose name it doesn't know.
+    pub nameless: bool,
+    /// Who speaks, when it isn't the user.
+    by: Option<Guest>,
+    /// What someone else said while it was at something of the user's.
+    later: Option<String>,
 }
 
 impl Default for Talk {
@@ -313,7 +334,13 @@ impl Default for Talk {
             behind: 0,
             undoes: false,
             noting: false,
+            asks_who: false,
+            there: Vec::new(),
             refused: false,
+            knows: Vec::new(),
+            nameless: false,
+            by: None,
+            later: None,
         }
     }
 }
@@ -328,6 +355,11 @@ const NOTICED: Duration = Duration::from_millis(300);
 /// How long before a question a yes to what the agent said it would do is one
 /// to that question too.
 const EARLY: Duration = Duration::from_secs(2);
+
+/// Whether that is only who they may be.
+fn is_likely(by: &notes::By) -> bool {
+    matches!(by, notes::By::Maybe(_))
+}
 
 /// A yes that came before the question.
 #[derive(Clone, Copy, Debug)]
@@ -436,7 +468,11 @@ impl Talk {
         let is_said = |line: &Line| matches!(line.by, By::User | By::Agent) && !line.text.trim().is_empty();
         let said = |line: &Line| library::Said {
             at: line.at,
-            who: if line.by == By::User { Who::User } else { Who::Aloud },
+            who: match (line.by, &line.who) {
+                (By::User, Some(name)) => Who::Other(name.clone()),
+                (By::User, None) => Who::User,
+                _ => Who::Aloud,
+            },
             text: line.text.trim().into(),
         };
         let end = self.end();
@@ -460,6 +496,8 @@ impl Talk {
             ready: self.ready,
             muted: self.muted,
             writing: self.writing.anew(),
+            knows: self.knows.clone(),
+            nameless: self.nameless,
             ..Self::default()
         }
     }
@@ -508,8 +546,9 @@ impl Talk {
                 Vec::new()
             }
             // Nobody spoke to it: that is for who runs it.
-            Heard::Another { .. } | Heard::Voice(_) => Vec::new(),
+            Heard::Another { .. } | Heard::Voice(_) | Heard::By(_) => Vec::new(),
             Heard::Started => {
+                self.by = None;
                 self.line(By::User, "", true);
                 self.hearing = true;
                 self.unsaid = None;
@@ -568,6 +607,15 @@ impl Talk {
         }
     }
 
+    /// It is `guest` who speaks, until they are done.
+    pub fn is_by(&mut self, guest: Guest) {
+        let who = guest.shown(self.language);
+        if let Some(line) = self.user_line() {
+            line.who = Some(who);
+        }
+        self.by = Some(guest);
+    }
+
     /// Whether a word that it is all right may be said over what goes on: the
     /// agent is busy, or the voice still says what it wrote. To a question, it
     /// is an answer.
@@ -584,6 +632,10 @@ impl Talk {
             Asked::Voice(Voice::WasNotMe) => {
                 let said = self.lines.iter().any(|line| line.by == By::User);
                 said && self.question.is_none() && self.last_question().is_none()
+            }
+            // Of someone it doesn't know, that isn't about who talks to it.
+            Asked::Others(itself::Others::LetsOut(Some(name))) => {
+                self.nameless || self.knows.iter().any(|known| crate::name::sound_alike(known, name))
             }
             _ => true,
         }
@@ -658,13 +710,77 @@ impl Talk {
 
     /// Takes in a message the user typed.
     pub fn told(&mut self, text: String, now: Instant) -> Vec<Act> {
+        self.told_by(None, text, now)
+    }
+
+    /// The same of `by`, when it isn't the user's.
+    pub fn told_by(&mut self, by: Option<Guest>, text: String, now: Instant) -> Vec<Act> {
         self.overlapped = Default::default();
         self.began = Some(now);
-        self.take(text, now)
+        // Someone may be speaking meanwhile.
+        let speaks = std::mem::replace(&mut self.by, by);
+        let acts = self.take(text, now);
+        self.by = speaks;
+        acts
+    }
+
+    /// Whether what it is at was asked by someone else.
+    fn is_at_guests(&self) -> bool {
+        self.asked.as_deref().is_some_and(|asked| guests::last(asked).is_some())
+    }
+
+    /// Takes in a message of someone else's. It answers them, and what is the
+    /// user's stays theirs: what it is asked, what it is doing for them, and
+    /// what it does by itself.
+    fn take_from(&mut self, guest: &Guest, text: String, now: Instant) -> Vec<Act> {
+        let theirs = self.working && self.is_at_guests();
+        let busy = self.question.is_some() || self.working && !theirs || self.compacting.is_some();
+        let question = self.last_question();
+        // Who has a name keeps it, unless the user says otherwise.
+        let says = itself::name_in(&text).filter(|_| guest.name.is_none());
+        let guest = Guest { name: guest.name.clone().or(says.clone()), ..*guest };
+        self.line(By::User, text.clone(), false).who = Some(guest.shown(self.language));
+        let named: Vec<Act> = says.map(|name| Act::Itself(itself::Asked::Others(itself::Others::Is(name)))).into_iter().collect();
+        if !named.is_empty() && itself::asked_by_guest(&text).is_some() {
+            return named;
+        }
+        let (left, ended) = std::mem::take(&mut self.left);
+        if approval::stops(&text) {
+            // What it does for the user goes on, in silence.
+            return if theirs { self.stop() } else { vec![self.hush()] };
+        }
+        if self.goes_along() && question.is_none() && approval::goes_along(&text) {
+            return self.says_again(left, ended);
+        }
+        let said = guests::said_by(guest.name.as_deref(), &text);
+        if busy {
+            self.later = Some(match self.later.take() {
+                Some(before) => format!("{before}\n{said}"),
+                None => said,
+            });
+            return named.into_iter().chain(self.says_again(left, ended)).collect();
+        }
+        self.writing.put_away();
+        named.into_iter().chain(self.is_asked(said, question, now)).collect()
+    }
+
+    /// Whether someone else waits for it to be done with the user.
+    pub fn owes_guests(&self) -> bool {
+        self.later.is_some() && !self.working && !self.hearing && self.question.is_none() && self.compacting.is_none()
+    }
+
+    /// It is done: they have their turn.
+    pub fn turns_to_guests(&mut self, now: Instant) -> Vec<Act> {
+        if self.owes_guests() { self.give(now) } else { Vec::new() }
     }
 
     /// Takes in a message of the user's.
     fn take(&mut self, text: String, now: Instant) -> Vec<Act> {
+        let by = self.by.take();
+        if let Some(guest) = by.as_ref().filter(|guest| !guest.as_user) {
+            return self.take_from(guest, text, now);
+        }
+        let who = by.map(|guest| guest.shown(self.language));
         let agreed = self.agreed.take();
         // These are for the application itself.
         if self.undoes && self.question.is_none() && approval::undoes(&text, self.listens()) {
@@ -677,9 +793,25 @@ impl Talk {
             acts.extend(self.writes(writes));
             return acts;
         }
-        if let Some(asked) = itself::asked(&text).filter(|asked| self.is_for_itself(asked)) {
-            self.line(By::User, text, false);
+        let named = self.question().filter(|question| acting::is_to_let_in(question)).and_then(|_| itself::yes_it_is(&text));
+        let named = named.map(|name| itself::Asked::Others(itself::Others::LetsIn(name)));
+        // Who they are with, unless the agent asked who something is.
+        let is = self.nameless && self.question.is_none() && self.last_question().is_none();
+        let is = is.then(|| itself::they_are(&text)).flatten();
+        let named = named.or(is.map(|name| itself::Asked::Others(itself::Others::Is(name))));
+        if let Some(asked) = named.or_else(|| itself::asked(&text).filter(|asked| self.is_for_itself(asked))) {
+            self.line(By::User, text, false).who = who;
             return vec![Act::Itself(asked)];
+        }
+        if let Some(with) = saying::takes_with(&text) {
+            return vec![Act::Notes(true), Act::OfVoices(OfVoices::With(with))];
+        }
+        if let Some(of_voices) = self.of_voices(&text) {
+            self.line(By::User, text, false);
+            return vec![Act::OfVoices(of_voices)];
+        }
+        if !self.reads && self.question.is_none() && writing::asks_to_hear(&text) && self.last_answer().is_some() {
+            return self.says_last();
         }
         if let Some(takes) = saying::asks(&text).filter(|takes| *takes || self.noting) {
             return vec![Act::Notes(takes)];
@@ -690,7 +822,7 @@ impl Talk {
             return Vec::new();
         }
         let question = self.last_question();
-        self.line(By::User, text.clone(), false);
+        self.line(By::User, text.clone(), false).who = who;
         let another = self.question.as_ref().is_some_and(|(_, ask)| {
             approval::is_of_another(&text, &format!("{} {}", asking(ask, self.language), ask.name))
         });
@@ -729,14 +861,14 @@ impl Talk {
                 .or(agreed.filter(|_| approval::goes_along(&text)));
         }
         // Whoever asks beside the conversation asks again, once what they say
-        // instead is answered; the one before notes are taken waits for no
-        // turn, and can be asked for again.
+        // instead is answered; those of its own wait for no turn.
         let beside = self.question().and_then(acting::is_beside);
         // Who writes needs no microphone to be.
         let waits = |question: &Question| {
-            acting::is_for_notes(question)
-                || acting::is_to_hear(question)
+            acting::is_to_hear(question)
                 || acting::is_to_learn(question)
+                || acting::is_to_let_in(question)
+                || acting::is_of_names(question)
                 || acting::is_of_sent(question).is_some()
         };
         if beside.is_some() || self.question().is_some_and(waits) {
@@ -752,7 +884,6 @@ impl Talk {
                 return self.stops_all();
             }
         }
-        let at_work = self.listens() && self.compacting.is_none();
         // To "one moment", they may say "all right".
         if self.goes_along() && question.is_none() && self.question.is_none() && approval::goes_along(&text) {
             return Vec::new();
@@ -761,10 +892,16 @@ impl Talk {
         if self.compacting.is_some() {
             return self.keep(text, question);
         }
+        self.is_asked(text, question, now)
+    }
+
+    /// It is asked `text`, after `question` of its own when it asked one: that
+    /// comes before anything else.
+    fn is_asked(&mut self, text: String, question: Option<String>, now: Instant) -> Vec<Act> {
         // One of the agent's own questions ends with its turn: they said
         // something else than an answer.
         let asked = self.question.as_ref().is_some_and(|(question, _)| !acting::is_own(question));
-        if at_work && !asked && (self.tools > 0 || self.at_steps) {
+        if self.listens() && !asked && (self.tools > 0 || self.at_steps) {
             return self.meanwhile(text);
         }
         self.asked_at = Some(now);
@@ -794,6 +931,52 @@ impl Talk {
             acts.extend(self.cancel());
         }
         acts.extend(self.give(now));
+        acts
+    }
+
+    /// What `text` says of who speaks, when it is of someone who does: anything
+    /// else is for the agent.
+    fn of_voices(&self, text: &str) -> Option<OfVoices> {
+        let asked = self.question.is_some() || self.last_question().is_some();
+        let is_there = |by: &notes::By| self.there.contains(by);
+        let is_called = |name: &String| self.there.iter().any(|by| by.is_called(name));
+        let of = saying::of_voices(text).filter(|of| match of {
+            OfVoices::Is(number, _) | OfVoices::IsMe(number) => is_there(&notes::By::Voice(*number)),
+            OfVoices::Are(names) => {
+                !asked && names.iter().all(|name| self.there.iter().any(|by| is_likely(by) && by.is_called(name)))
+            }
+            // To the question of who was there, it is an answer.
+            OfVoices::IsNot(name) => {
+                let theirs = self.question().is_some_and(acting::is_of_names);
+                (theirs || !asked) && is_called(name)
+            }
+            OfVoices::With(_) | OfVoices::Instead(_) => false,
+        });
+        let of_one = self.question.as_ref().is_some_and(|(question, ask)| acting::is_of_names(question) && acting::asks_of_one(ask));
+        let of = of_one.then(|| saying::instead(text)).flatten().map(OfVoices::Instead).or(of);
+        let with = || saying::with(text, self.asks_who).filter(|_| self.asks_who || self.noting && !asked);
+        of.or_else(|| with().map(OfVoices::With))
+    }
+
+    /// The last answer, when nothing was said since but by the user.
+    fn last_answer(&self) -> Option<&str> {
+        let line = self.lines[..self.end()].iter().rev().find(|line| line.by == By::Agent)?;
+        (!line.going && !line.failed && !line.text.trim().is_empty()).then_some(line.text.as_str())
+    }
+
+    /// Says the last answer, though it answers in writing: that once.
+    fn says_last(&mut self) -> Vec<Act> {
+        let Some(answer) = self.last_answer().map(String::from) else { return Vec::new() };
+        let mut acts = vec![self.silence()];
+        let mut pieces = Pieces::default();
+        let mut all = pieces.push(&answer);
+        all.extend(pieces.finish());
+        let reads = std::mem::replace(&mut self.reads, true);
+        for piece in all {
+            acts.extend(self.say(piece));
+        }
+        self.reads = reads;
+        acts.extend(self.said_all());
         acts
     }
 
@@ -852,13 +1035,24 @@ impl Talk {
         if self.working || self.hearing || self.compacting.is_some() {
             return Vec::new();
         }
-        let Some(text) = self.next.take() else {
+        let Some(text) = self.next.take().or_else(|| self.takes_later(now)) else {
             return Vec::new();
         };
         self.working = true;
         self.given(now);
         self.asked = Some(text.clone());
         vec![Act::Prompt(text)]
+    }
+
+    /// What someone else asked while it was at something of the user's, once
+    /// nothing of theirs is left.
+    fn takes_later(&mut self, now: Instant) -> Option<String> {
+        let text = self.later.take()?;
+        self.did = false;
+        self.follows = Follows::default();
+        self.asked_at = Some(now);
+        self.timing = Timing::default();
+        Some(text)
     }
 
     /// What the user said leaves for the agent.
@@ -1119,6 +1313,7 @@ impl Talk {
 
     /// Stops the voice and the agent.
     pub fn stop(&mut self) -> Vec<Act> {
+        self.later = None;
         self.next = None;
         self.asked = None;
         self.steered = false;
@@ -1459,7 +1654,9 @@ impl Talk {
         self.yielding = false;
         self.teaching = false;
         let of_the_agent = |question| {
-            let others = acting::is_for_notes(question) || acting::is_to_learn(question);
+            let others = acting::is_to_learn(question)
+                || acting::is_to_let_in(question)
+                || acting::is_of_names(question);
             acting::is_beside(question).is_none() && acting::is_of_sent(question).is_none() && !others
         };
         if self.question().is_some_and(of_the_agent) {
@@ -1480,7 +1677,7 @@ impl Talk {
             acts.extend(self.say(aloud(&why)));
             self.notice(why);
         }
-        if self.next.is_some() {
+        if self.next.is_some() || self.later.is_some() && !self.hearing && self.question.is_none() {
             // What was kept comes after it, in one breath.
             acts.extend(self.give(now));
             return acts;
@@ -1763,16 +1960,24 @@ fn aloud(why: &str) -> String {
 
 /// What is said to ask for `ask`.
 fn asking(ask: &Ask, language: Language) -> String {
+    let given = |name: &str| ask.input.get(name).and_then(serde_json::Value::as_str);
+    let who = given(acting::FOR).map(|who| format!("{who}. ")).unwrap_or_default();
+    // One that is a sentence already.
+    if let Some(question) = given(QUESTION) {
+        return format!("{who}{}", speech::pieces::spoken(question));
+    }
+    let asks = asking_to(ask, language);
+    format!("{who}{asks}")
+}
+
+/// The same, of a tool of the agent's.
+fn asking_to(ask: &Ask, language: Language) -> String {
     let short = |text: &str| -> Option<String> {
         let text = speech::pieces::spoken(text);
         let text = text.trim_end_matches(['.', ' ']);
         (!text.is_empty() && text.chars().count() <= LONGEST_ASKED).then(|| text.to_string())
     };
     let given = |name: &str| ask.input.get(name).and_then(serde_json::Value::as_str);
-    // One that is a sentence already.
-    if let Some(question) = given(QUESTION) {
-        return speech::pieces::spoken(question);
-    }
     // A command means nothing read aloud: what it is for is said, and the
     // window shows it.
     if given("command").is_some() {

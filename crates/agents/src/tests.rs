@@ -109,6 +109,7 @@ fn setup(folder: &Path) -> Setup {
         resumes: None,
         bare: false,
         before: String::new(),
+        gate: None,
     }
 }
 
@@ -1123,8 +1124,24 @@ fn one_that_only_writes_is_given_its_instructions_and_nothing_else() {
         "CLAUDE_AUTO_BACKGROUND_TASKS": "1",
     });
     assert_eq!(options["env"], asides);
+    assert_eq!(options["settings"].get("hooks"), None);
     // The others know nothing of it.
     assert_eq!(asked(AgentKind::Codex, true).get("_meta"), None);
+}
+
+#[test]
+fn claude_s_program_is_told_where_to_ask() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let gate = Gate::open(|_| false).expect("it opens");
+    let asked = |kind| {
+        let mut acp = acp::Acp::new(kind, &Setup { gate: Some(gate.clone()), ..setup(folder.path()) });
+        acp.open();
+        let asked = acp.read(&answer(&json!(0), json!({ "protocolVersion": 1 })).to_string()).replies;
+        serde_json::from_str::<Value>(&asked[0]).expect("JSON")["params"].clone()
+    };
+    let claude = asked(AgentKind::ClaudeCode);
+    assert_eq!(claude.pointer("/_meta/claudeCode/options/settings/hooks"), Some(&gate.hooks()));
+    assert_eq!(asked(AgentKind::Codex).get("_meta"), None);
 }
 
 #[test]

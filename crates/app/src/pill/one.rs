@@ -13,7 +13,8 @@ use conversation::{
     Command,
     engine::Shown,
     library::{Entry, Of},
-    under_way::{Peek, Stands, UnderWay, What},
+    notes::By,
+    under_way::{Peek, Said, Stands, UnderWay, What},
 };
 use fndn::{
     ActiveTheme as _, Button, ButtonSize, ButtonVariant, Icon, IconName, focus, tabular_figures, tokens,
@@ -39,6 +40,9 @@ const INSET: f32 = 14.;
 const UNDER: f32 = 38.;
 /// How wide the picture of a window is, and how high at the most.
 pub const PICTURE: (f32, f32) = (150., 112.);
+/// The room for who said something: "You" and "Voice 3" fit, and a name that
+/// is longer has more, up to a point.
+const NAMED: (f32, f32) = (56., 92.);
 /// The room a line keeps for the button at its end.
 const AT_END: f32 = 28.;
 
@@ -123,7 +127,7 @@ pub enum Part {
     /// What work behind sees, and is at.
     Works { id: u64, now: String, peek: Option<Peek> },
     /// Something said while notes are taken.
-    Said { at: SystemTime, long: String, user: bool, text: String },
+    Said { at: SystemTime, long: String, by: By, named: f32, text: String },
     /// Why nothing more is written down.
     Trouble(String),
     /// What the user jotted down.
@@ -140,7 +144,8 @@ impl Part {
             Self::Title(title) => Key::Title(*title),
             Self::Line(line) => line.key.clone(),
             Self::Works { id, .. } => Key::Works(*id),
-            Self::Said { at, user, .. } => Key::Said(*at, *user),
+            // A name that comes changes who it is, and not the line.
+            Self::Said { at, by, .. } => Key::Said(*at, *by == By::You),
             Self::Trouble(_) => Key::Trouble,
             Self::Wrote(_) => Key::Wrote,
             Self::Foot { .. } => Key::Foot,
@@ -296,11 +301,13 @@ pub fn parts(shown: &Shown, opened: Option<u64>, clock: SystemTime, language: La
             parts.extend(trouble);
             continue;
         };
-        let from = notes.said.len().saturating_sub(SAID);
-        parts.extend(notes.said[from..].iter().map(|said| Part::Said {
+        let said = &notes.said[notes.said.len().saturating_sub(SAID)..];
+        let named = named(said, language);
+        parts.extend(said.iter().map(|said| Part::Said {
             at: said.at,
             long: when::counted(since, said.at),
-            user: said.user,
+            by: said.by.clone(),
+            named,
             text: said.text.clone(),
         }));
         parts.extend(trouble);
@@ -317,6 +324,12 @@ pub fn parts(shown: &Shown, opened: Option<u64>, clock: SystemTime, language: La
     }
     parts.push(Part::Foot { hides: !takes_notes(shown) });
     parts
+}
+
+/// The room that the longest name among those of `said` takes.
+fn named(said: &[Said], language: Language) -> f32 {
+    let longest = said.iter().map(|said| said.by.shown(language).chars().count()).max().unwrap_or(0);
+    (longest as f32 * 8.).clamp(NAMED.0, NAMED.1)
 }
 
 /// The same with what is asked, when something is while the user writes: it
@@ -354,7 +367,7 @@ impl Pill {
             Part::Title(title) => self.section(*title, live, cx),
             Part::Line(line) => self.line(line, live, window, cx),
             Part::Works { id, now, peek } => self.works(*id, now, peek.as_ref(), live, cx),
-            Part::Said { long, user, text, .. } => self.said(long, *user, text, cx),
+            Part::Said { long, by, named, text, .. } => self.said(long, by, *named, text, cx),
             Part::Trouble(why) => div()
                 .px(px(16.))
                 .pb(px(10.))
@@ -648,10 +661,15 @@ impl Pill {
     }
 
     /// Something that was said: when, by whom, and what.
-    fn said(&self, long: &str, user: bool, text: &str, cx: &Context<Self>) -> AnyElement {
+    fn said(&self, long: &str, by: &By, named: f32, text: &str, cx: &Context<Self>) -> AnyElement {
         let colors = cx.theme().colors();
         let language = self.home.read(cx).language();
-        let who = if user { language.pick("You", "Vous") } else { language.pick("Others", "Autres") };
+        // Nobody said yet that it is them: it is fainter.
+        let (color, weight) = match by {
+            By::You => (colors.accent_ink, FontWeight::MEDIUM),
+            By::Maybe(_) => (colors.ink_3, FontWeight::NORMAL),
+            _ => (colors.ink_2, FontWeight::MEDIUM),
+        };
         div()
             .flex()
             .pl(px(16.))
@@ -669,10 +687,12 @@ impl Pill {
             .child(
                 div()
                     .flex_none()
-                    .w(px(48.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(if user { colors.accent_ink } else { colors.ink_2 })
-                    .child(who),
+                    .w(px(named))
+                    .pr(px(tokens::SPACE_1))
+                    .truncate()
+                    .font_weight(weight)
+                    .text_color(color)
+                    .child(by.shown(language)),
             )
             .child(div().flex_1().min_w_0().line_clamp(3).child(text.to_string()))
             .into_any_element()
@@ -712,11 +732,13 @@ impl Pill {
         let language = home.language();
         let (muted, writes) = (home.shown.muted, home.settings.writes);
         let key = home.one_key();
-        // While notes are taken the user is heard, even when it isn't for it.
+        // While notes are taken the user is heard, even when it isn't for it:
+        // in a call, it isn't unless they want it to be.
         let notes = takes_notes(&home.shown);
+        let usual = notes && home.shown.in_call;
         let icon = if muted && !notes { IconName::MicrophoneSlash } else { IconName::Microphone };
         let microphone = legible::quiet(Self::button("microphone", icon), theme)
-            .open(muted != notes)
+            .open(muted != usual)
             .tooltip(
                 match (notes, muted) {
                     (true, true) => language.pick("Talk to it too", "Lui parler aussi"),
@@ -928,13 +950,14 @@ mod tests {
     #[test]
     fn what_is_said_goes_by_with_what_the_user_wrote_under_it() {
         let since = SystemTime::UNIX_EPOCH;
-        let said = |at: u64| Said { at: since + Duration::from_secs(at), user: at.is_multiple_of(2), text: "Yes.".into() };
+        let who = |at: u64| if at.is_multiple_of(2) { By::You } else { By::Voice(3) };
+        let said = |at: u64| Said { at: since + Duration::from_secs(at), by: who(at), text: "Yes.".into() };
         let mut shown = Shown { under_way: vec![one(1, What::Notes { since })], ..Shown::default() };
         assert_eq!(keys(&shown, Some(1)).len(), 4);
         shown.notes = Some(Notes {
             said: (718..724).map(said).collect(),
             wrote: vec!["chairs: rent!".into(), "ask Tom".into()],
-            deaf: false,
+            ..Notes::default()
         });
         let parts = parts(&shown, Some(1), since, Language::English);
         assert_eq!(parts[0], Part::Field { jots: true });
@@ -946,6 +969,21 @@ mod tests {
             })
             .collect();
         assert_eq!(long, ["12:00", "12:01", "12:02", "12:03"]);
+        // A name that comes is of the same lines, and a long one has its room.
+        let before = keys(&shown, Some(1));
+        let room = |shown: &Shown| {
+            let parts = super::parts(shown, Some(1), since, Language::English);
+            parts.iter().find_map(|part| match part {
+                Part::Said { named, .. } => Some(*named),
+                _ => None,
+            })
+        };
+        assert_eq!(room(&shown), Some(NAMED.0));
+        for said in shown.notes.iter_mut().flat_map(|notes| &mut notes.said).filter(|said| said.by != By::You) {
+            said.by = By::Maybe("Alexandre".into());
+        }
+        assert_eq!(keys(&shown, Some(1)), before);
+        assert!(room(&shown) > Some(NAMED.0));
         assert!(parts.contains(&Part::Wrote("chairs: rent! · ask Tom".into())));
         // And why nothing more comes, when something is in the way.
         assert!(!keys(&shown, Some(1)).contains(&Key::Trouble));

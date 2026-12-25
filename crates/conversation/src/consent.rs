@@ -41,6 +41,21 @@ pub fn does(ask: &Ask) -> Vec<Does> {
     }
 }
 
+/// Whether `tool` is about nothing of the user's: the web, and what the agent
+/// keeps for itself. Whatever else it reads is on this computer, or in an
+/// account.
+pub fn is_nobodys(tool: &str) -> bool {
+    const NOBODYS: [&str; 8] = [
+        "WebSearch", "WebFetch", "ToolSearch", "TaskList", "TaskGet", "TaskCreate", "TaskUpdate", "TodoWrite",
+    ];
+    NOBODYS.contains(&tool)
+}
+
+/// Whether `ask` only looks, or changes a file as it is worked on.
+pub fn is_light(ask: &Ask) -> bool {
+    does(ask).iter().all(|does| matches!(does.kind, Kind::Changes | Kind::Builds))
+}
+
 /// What a yes to it that was meant for something else would cost.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Weight {
@@ -66,11 +81,12 @@ pub fn weighs(question: &Question, ask: &Ask) -> Weight {
     let given = |name: &str| ask.input.get(name).and_then(Value::as_str);
     // Asked by what goes on beside the conversation, a yes is easily one to
     // the conversation.
-    if acting::is_sure(question) || acting::is_for_notes(question) || acting::is_beside(question).is_some() || acting::is_of_sent(question).is_some() {
+    if acting::is_sure(question) || acting::is_beside(question).is_some() || acting::is_of_sent(question).is_some() {
         return Weight::Grave;
     }
-    // A voice is only learnt once they know that they said yes to that.
-    if acting::is_to_learn(question) {
+    // A voice is only learnt once they know that they said yes to that. The one
+    // who is let in may be saying it.
+    if acting::is_to_learn(question) || acting::is_to_let_in(question) || acting::is_of_names(question) {
         return Weight::Grave;
     }
     // The system asks them too: they are to know what for.
@@ -129,15 +145,16 @@ fn line(ask: &Ask) -> Option<(String, Shell)> {
     }
 }
 
+/// The agent's own, that change nothing of the user's.
+const OWN: [&str; 14] = [
+    "ToolSearch", "TaskOutput", "BashOutput", "TaskList", "TaskGet", "TaskCreate", "TaskUpdate",
+    "TaskStop", "KillShell", "TodoWrite", "ListMcpResourcesTool", "ReadMcpResourceTool",
+    "ListAgents", "Skill",
+];
+
 /// What a tool does, by its name: one that isn't of the agent's own says
 /// nothing else of it.
 fn named(ask: &Ask) -> Option<Vec<Does>> {
-    /// The agent's own, that change nothing of the user's.
-    const OWN: [&str; 14] = [
-        "ToolSearch", "TaskOutput", "BashOutput", "TaskList", "TaskGet", "TaskCreate", "TaskUpdate",
-        "TaskStop", "KillShell", "TodoWrite", "ListMcpResourcesTool", "ReadMcpResourceTool",
-        "ListAgents", "Skill",
-    ];
     const LOOKS: [&str; 22] = [
         "get", "list", "search", "read", "find", "fetch", "query", "view", "show", "describe",
         "lookup", "look", "check", "browse", "resolve", "status", "count", "inspect", "screenshot",
@@ -311,6 +328,22 @@ fn asks_for(said: &str, does: &Does) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_nobody_s_is_told_from_what_is_the_user_s() {
+        let ask = |name: &str, kind: &str, input: Value| Ask { name: name.into(), kind: kind.into(), input, tool: name.into() };
+        let search = ask("WebSearch", "fetch", serde_json::json!({ "query": "cinema" }));
+        assert!(is_nobodys(&search.name) && is_light(&search));
+        for (theirs, light) in [
+            (ask("Read", "read", serde_json::json!({ "file_path": "C:/notes.txt" })), true),
+            (ask("mcp__mail__list_messages", "other", serde_json::json!({})), true),
+            (ask("Bash", "execute", serde_json::json!({ "command": "cat notes.txt" })), true),
+            (ask("mcp__mail__send_message", "other", serde_json::json!({})), false),
+            (ask("Bash", "execute", serde_json::json!({ "command": "rm notes.txt" })), false),
+        ] {
+            assert_eq!((is_nobodys(&theirs.name), is_light(&theirs)), (false, light), "{}", theirs.name);
+        }
+    }
 
     #[test]
     fn what_is_asked_is_weighed() {

@@ -1294,3 +1294,86 @@ fn a_yes_to_something_else_allows_nothing() {
     assert!(sends("Can I send it, in Mail?"));
     assert!(!sends("Can I delete this for good?"));
 }
+
+fn lina() -> Guest {
+    Guest { name: Some("Lina".into()), as_user: false }
+}
+
+impl Told {
+    /// Someone else says `text`.
+    fn hears_from(&mut self, guest: Guest, text: &str) -> Vec<Act> {
+        self.heard(Heard::Started);
+        self.talk.is_by(guest);
+        self.heard(said(text))
+    }
+}
+
+#[test]
+fn a_friend_is_answered_as_the_user_is() {
+    let mut told = Told::new();
+    told.heard(Heard::Started);
+    told.talk.is_by(lina());
+    assert_eq!(told.talk.view().lines[0].who.as_deref(), Some("Lina"));
+    let acts = told.heard(said("What's on tonight?"));
+    assert_eq!(prompts(&acts), [guests::said_by(Some("Lina"), "What's on tonight?")]);
+    assert_eq!(says(&told.agent(text("Three films. The"))), ["Three films."]);
+    told.agent(ended());
+    // The next words are the user's.
+    told.heard(Heard::Started);
+    assert_eq!(prompts(&told.heard(said("And tomorrow?"))), ["And tomorrow?"]);
+    let who: Vec<_> = told.talk.view().lines.iter().filter(|line| line.by == By::User).map(|line| line.who.clone()).collect();
+    assert_eq!(who, [Some("Lina".into()), None]);
+    let kept = told.talk.to_keep().0;
+    assert_eq!(kept[0].who, Who::Other("Lina".into()));
+    // Whoever the user lets speak as them does.
+    told.agent(ended());
+    let acts = told.hears_from(Guest { as_user: true, ..lina() }, "Open Notepad.");
+    assert_eq!(prompts(&acts), ["Open Notepad."]);
+}
+
+#[test]
+fn what_a_friend_says_waits_for_what_the_user_asked() {
+    let mut told = Told::new();
+    told.answered("Tell me all.", "It is a long story. It goes");
+    let acts = told.hears_from(lina(), "What time is it?");
+    // It says the rest, and nothing is cancelled.
+    assert!(!acts.contains(&Act::Cancel) && prompts(&acts).is_empty(), "{acts:?}");
+    let acts = told.hears_from(lina(), "Stop.");
+    assert!(acts.iter().all(|act| matches!(act, Act::Hush { .. } | Act::Resume)), "{acts:?}");
+    assert!(!told.talk.is_stopping());
+    let acts = told.agent(ended());
+    assert_eq!(prompts(&acts), [guests::said_by(Some("Lina"), "What time is it?")]);
+    // Hers is hers to stop.
+    assert!(told.hears_from(lina(), "Stop.").contains(&Act::Cancel));
+}
+
+#[test]
+fn a_friend_answers_nothing_that_the_user_is_asked() {
+    let mut told = Told::new();
+    told.talk.approves_aloud = true;
+    told.heard(Heard::Started);
+    told.heard(said("Write it down."));
+    told.agent(asks());
+    for words in ["Yes.", "No.", "Yes, go ahead."] {
+        let acts = told.hears_from(lina(), words);
+        assert!(!acts.iter().any(|act| matches!(act, Act::Answer(..) | Act::Prompt(_) | Act::Cancel)), "{acts:?}");
+        assert!(told.talk.asks());
+    }
+    told.now += Duration::from_secs(2);
+    told.heard(Heard::Started);
+    assert!(told.heard(said("Yes.")).iter().any(|act| matches!(act, Act::Answer(_, Answer::Allow))));
+}
+
+#[test]
+fn a_friend_who_has_no_name_yet_gives_it_as_they_ask() {
+    let mut told = Told::new();
+    let nobody = || Guest { name: None, as_user: false };
+    let is = |name: &str| Act::Itself(itself::Asked::Others(itself::Others::Is(name.into())));
+    assert_eq!(told.hears_from(nobody(), "I'm Lina, by the way."), [is("Lina"), Act::Resume]);
+    let acts = told.hears_from(nobody(), "Hi, I'm Lina. What's on tonight?");
+    assert_eq!(acts[0], is("Lina"));
+    assert_eq!(prompts(&acts), [guests::said_by(Some("Lina"), "Hi, I'm Lina. What's on tonight?")]);
+    told.agent(ended());
+    told.hears_from(nobody(), "What time is it?");
+    assert_eq!(told.talk.view().lines.last().expect("there").who.as_deref(), Some("Guest"));
+}

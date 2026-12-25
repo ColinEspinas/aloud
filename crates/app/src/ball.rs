@@ -55,6 +55,9 @@ pub struct Where {
 /// What it says beside it while it is out of its bar.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Says {
+    /// Who said it, when it is someone else than the user: it is before the
+    /// words.
+    pub who: Option<String>,
     pub text: String,
     /// How many of the last words aren't sure yet.
     pub unsure: usize,

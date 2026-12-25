@@ -8,13 +8,21 @@
 pub mod made;
 pub mod making;
 pub mod saying;
+pub mod who;
 
 pub use made::{Notes, Task};
+pub use who::{By, Found, Known};
 
-use crate::library::{self, Entry, Library, Of, Record, Titled};
+use crate::{
+    approval::plain,
+    library::{self, Entry, Library, Of, Record, Titled},
+    people::called,
+};
 use jiff::Zoned;
+use saying::With;
 use speech::{
     Language,
+    prints::Print,
     scribe::{Said, Who},
 };
 use std::{
@@ -29,7 +37,7 @@ use std::{
 pub struct Line {
     /// When, since it began.
     pub at: Duration,
-    pub who: Who,
+    pub who: By,
     pub text: String,
 }
 
@@ -44,6 +52,9 @@ pub fn clock(at: Duration) -> String {
     }
 }
 
+/// How many of the last things heard may be what the user just said to the
+/// application.
+const LATELY: usize = 8;
 /// How long after something was said it may still change: something said
 /// before it may be known later, as it takes longer to say.
 const CHANGES: Duration = Duration::from_secs(20);
@@ -59,16 +70,16 @@ const LAST: usize = 6_000;
 /// With fewer words than this there is nothing to make notes of.
 const FEW: usize = 8;
 
-/// What the others are called in what is kept, as the library has names.
-const OTHERS: &str = "Others";
-
 /// A file beside what was said for as long as its notes are to be made: how
 /// many times they were asked for. The application may stop before.
 const OWED: &str = "unfinished";
 
 struct Held {
-    line: Line,
+    at: Duration,
     to: Duration,
+    /// Whose voice it is. Who that is may be known later.
+    of: who::Of,
+    text: String,
 }
 
 /// What is being written down.
@@ -76,6 +87,9 @@ pub struct Taking {
     record: Record,
     began: SystemTime,
     language: Language,
+    there: who::There,
+    /// All that was heard, for the voices to be sorted at the end.
+    heard: Vec<Said>,
     /// In the order it was said.
     lines: Vec<Held>,
     /// How many of them won't change.
@@ -103,6 +117,8 @@ impl Taking {
             record,
             began,
             language,
+            there: who::There::default(),
+            heard: Vec::new(),
             lines: Vec::new(),
             settled: 0,
             owed: false,
@@ -121,8 +137,66 @@ impl Taking {
         &self.record.entry().id
     }
 
-    pub fn lines(&self) -> impl DoubleEndedIterator<Item = &Line> {
-        self.lines.iter().map(|held| &held.line)
+    pub fn lines(&self) -> impl DoubleEndedIterator<Item = Line> {
+        self.lines.iter().map(|held| self.line(held))
+    }
+
+    fn line(&self, held: &Held) -> Line {
+        Line { at: held.at, who: self.there.by(held.of), text: held.text.clone() }
+    }
+
+    /// Whose voices are known already, as that is now.
+    pub fn knows(&mut self, known: Known) {
+        self.there.knows(known);
+    }
+
+    /// The user said who is there.
+    pub fn with(&mut self, with: With) {
+        self.there.with(with);
+    }
+
+    /// Whether what the computer plays is a call.
+    pub fn is_in_a_call(&mut self, call: bool) {
+        self.there.is_in_a_call(call);
+    }
+
+    /// Whether others are heard near the user.
+    pub fn is_a_room(&self) -> bool {
+        self.there.is_a_room()
+    }
+
+    /// Whether someone is heard near the user of whom nothing is known.
+    pub fn has_a_stranger(&self) -> bool {
+        self.there.has_a_stranger()
+    }
+
+    /// Those who are heard, as the user may speak of them.
+    pub fn called(&self) -> Vec<By> {
+        self.there.called()
+    }
+
+    /// The number of who is called that, or may be.
+    pub fn number_of(&self, name: &str) -> Option<u32> {
+        self.there.number_of(name)
+    }
+
+    /// The user said whose the voice with this number is: what it sounds like.
+    pub fn is(&mut self, number: u32, by: By) -> Option<Print> {
+        self.there.is(number, by)
+    }
+
+    /// Nobody there is called that: the number of who was.
+    pub fn is_not(&mut self, name: &str) -> Option<u32> {
+        self.there.is_not(name)
+    }
+
+    /// All that the user said of whose voices those are, to go back to it.
+    pub fn names(&self) -> who::Said {
+        self.there.names_said()
+    }
+
+    pub fn names_were(&mut self, said: who::Said) {
+        self.there.names_were(said);
     }
 
     pub fn jotted(&self) -> &[String] {
@@ -133,22 +207,37 @@ impl Taking {
     /// written with what comes next when the disk doesn't take it.
     pub fn says(&mut self, said: Said) -> io::Result<()> {
         let latest = said.to;
-        self.adds(said);
+        self.adds(&said);
+        self.heard.push(said);
         let old = |held: &Held| held.to + CHANGES < latest;
         let more = self.lines[self.settled..].iter().take_while(|held| old(held)).count();
         self.settles(self.settled + more)
     }
 
+    /// The user said this to the application, and called it for that: it isn't
+    /// for the notes, nor is its name, which `calls` tells.
+    pub fn was_for_it(&mut self, said: &str, calls: impl Fn(&str) -> bool) -> io::Result<()> {
+        let left = |text: &str| without(text, said, &calls);
+        for heard in self.heard.iter_mut().rev().take(LATELY).filter(|heard| heard.who == Who::You) {
+            if let Some(left) = left(&heard.text) {
+                heard.text = left;
+            }
+        }
+        self.heard.retain(|heard| !heard.text.is_empty());
+        for held in &mut self.lines[self.settled..] {
+            if let Some(left) = left(&held.text) {
+                held.text = left;
+            }
+        }
+        let settled = self.settled;
+        let mut at = 0..;
+        self.lines.retain(|held| at.next().is_some_and(|at| at < settled) || !held.text.is_empty());
+        self.settles(settled)
+    }
+
     /// The lines up to `to` won't change.
     fn settles(&mut self, to: usize) -> io::Result<()> {
-        let kept = |held: &Held| library::Said {
-            at: self.began + held.line.at,
-            who: match held.line.who {
-                Who::You => library::Who::User,
-                Who::Others => library::Who::Other(OTHERS.into()),
-            },
-            text: held.line.text.clone(),
-        };
+        let kept = |held: &Held| self.line(held).kept(self.began);
         let said = self.lines[self.settled..to].iter().map(kept).collect();
         let going: Vec<_> = self.lines[to..].iter().map(kept).collect();
         self.settled = to;
@@ -165,26 +254,23 @@ impl Taking {
         Ok(())
     }
 
-    fn adds(&mut self, said: Said) {
+    fn adds(&mut self, said: &Said) {
+        let of = self.there.hears(said.who, said.voice.as_ref());
         // Never before what is written for good.
-        let after = self.lines[self.settled..].iter().rposition(|held| held.line.at <= said.from);
+        let after = self.lines[self.settled..].iter().rposition(|held| held.at <= said.from);
         let at = self.settled + after.map_or(0, |after| after + 1);
         let before = after.map(|_| at - 1);
         if let Some(before) = before
-            && goes_on(&self.lines[before], &said)
+            && self.there.by(self.lines[before].of) == self.there.by(of)
+            && goes_on(&self.lines[before], said)
         {
             let held = &mut self.lines[before];
-            held.line.text.push(' ');
-            held.line.text.push_str(&said.text);
+            held.text.push(' ');
+            held.text.push_str(&said.text);
             held.to = held.to.max(said.to);
             return;
         }
-        let line = Line {
-            at: said.from,
-            who: said.who,
-            text: said.text,
-        };
-        self.lines.insert(at, Held { line, to: said.to });
+        self.lines.insert(at, Held { at: said.from, to: said.to, of, text: said.text.clone() });
     }
 
     /// Takes in what the user jots down.
@@ -203,16 +289,17 @@ impl Taking {
     /// said since it was last told, and where all of it is. Nothing when it
     /// knows.
     pub fn told(&mut self) -> String {
-        let knows = self.knows.replace((self.lines.last().map(|held| held.line.clone()), self.jotted.len()));
+        let last = (self.lines().next_back(), self.jotted.len());
+        let knows = self.knows.replace(last);
         if knows == self.knows {
             return String::new();
         }
         let mut told = format!(
-            "<notes>\nNotes are being taken of what is said around the user: the other side of their call, a lecture or a video is \"Others\", several people maybe, and the user is \"You\". It has gone on for {}. All of it is in \"{}\".\n",
+            "<notes>\nNotes are being taken of what is said around the user, who is \"You\". Anyone else has their name when their voice is known, with a question mark when it is only likely, or a number when it isn't, as \"Voice 2\". \"Others\" is several people that nothing tells apart. It has gone on for {}. All of it is in \"{}\".\n",
             clock(self.lines.last().map_or(Duration::ZERO, |held| held.to)),
             self.record.place().join("said.txt").display(),
         );
-        let new: Vec<&Line> = self.lines().filter(|line| line.at >= self.told).collect();
+        let new: Vec<Line> = self.lines().filter(|line| line.at >= self.told).collect();
         let mut left = LAST;
         let last = new.iter().rev().take_while(|line| {
             let fits = line.text.len() < left;
@@ -231,7 +318,7 @@ impl Taking {
         }
         told.push_str("</notes>\n");
         // One that may still change is told again.
-        self.told = self.lines.last().map_or(Duration::ZERO, |held| held.line.at);
+        self.told = self.lines.last().map_or(Duration::ZERO, |held| held.at);
         told
     }
 
@@ -244,11 +331,21 @@ impl Taking {
     /// It is over: all of it is on the disk. Nothing is left of one in which
     /// nothing was said.
     pub fn ends(mut self) -> Option<Taken> {
+        if self.heard.iter().any(|said| said.voice.is_some()) {
+            let heard = std::mem::take(&mut self.heard);
+            self.there.settles(heard.iter().filter_map(|said| Some((said.who, said.voice.as_ref()?))));
+            // Whose each line is may be another now.
+            (self.settled, self.lines) = (0, Vec::new());
+            for said in &heard {
+                self.adds(said);
+            }
+            self.record.begins_again();
+        }
         if let Err(error) = self.settles(self.lines.len()) {
             log::warn!("notes: the end isn't kept yet: {error}");
         }
         let ended = self.began + self.lines.last().map_or(Duration::ZERO, |held| held.to);
-        let said: Vec<Line> = self.lines.into_iter().map(|held| held.line).collect();
+        let said: Vec<Line> = self.lines().collect();
         if said.is_empty() && self.jotted.is_empty() {
             return None;
         }
@@ -258,6 +355,9 @@ impl Taking {
             ended,
             language: self.language,
             said,
+            voices: self.there.spoke(),
+            with: self.there.told().clone(),
+            names: Vec::new(),
             jotted: self.jotted,
             tries: 0,
         })
@@ -271,11 +371,14 @@ fn hour(at: SystemTime) -> String {
 
 /// A line, as the agent reads it.
 fn written(at: &str, line: &Line) -> String {
-    let who = match line.who {
-        Who::You => "You",
-        Who::Others => OTHERS,
-    };
-    format!("[{at}] {who}: {}", harmless(&line.text))
+    format!("[{at}] {}: {}", harmless(&line.who.kept()), harmless(&line.text))
+}
+
+impl Line {
+    /// As it is kept, of one that `began` then.
+    fn kept(&self, began: SystemTime) -> library::Said {
+        library::Said { at: began + self.at, who: self.who.who(), text: self.text.clone() }
+    }
 }
 
 /// `text` with nothing in it that would be read as a mark of ours.
@@ -283,13 +386,47 @@ fn harmless(text: &str) -> String {
     text.replace(['<', '\n'], " ")
 }
 
-/// Whether `said` is the rest of what `before` has.
+/// What is left of `text` without what the user `asked` the application at the
+/// end of it, nor its name before that, which `calls` tells. Nothing when that
+/// isn't there.
+pub fn without(text: &str, asked: &str, calls: &impl Fn(&str) -> bool) -> Option<String> {
+    let words = |text: &str| plain(text).split(' ').filter(|word| !word.is_empty()).count();
+    let long = words(asked);
+    let ends = |text: &str| -> Vec<usize> {
+        let starts = text.char_indices().filter(|(at, _)| *at == 0 || text[..*at].ends_with(char::is_whitespace));
+        // In French a mark stands alone, and is no word.
+        let is_word = |at: &usize| {
+            text[*at..].split_whitespace().next().is_some_and(|word| word.contains(char::is_alphanumeric))
+        };
+        starts.map(|(at, _)| at).filter(is_word).collect()
+    };
+    let at = ends(text).into_iter().rev().find(|at| words(&text[*at..]) >= long)?;
+    if long == 0 || plain(&text[at..]) != plain(asked) {
+        return None;
+    }
+    let before = text[..at].trim_end();
+    // "Hey Aloud", and not the end of the sentence before.
+    let mut words = ends(before).into_iter().rev().take(3);
+    let mut name = words.next().filter(|at| calls(&before[*at..]));
+    while let (Some(last), Some(next)) = (name, words.next()) {
+        if before[..last].trim_end().ends_with(['.', '!', '?', '…']) || !calls(&before[next..]) {
+            break;
+        }
+        name = Some(next);
+    }
+    // One or two words end many sentences of the others.
+    if long < 3 && at > 0 && name.is_none() {
+        return None;
+    }
+    Some(before[..name.unwrap_or(before.len())].trim_end().into())
+}
+
+/// Whether `said`, by the same one, is the rest of what `before` has.
 fn goes_on(before: &Held, said: &Said) -> bool {
     let words = |text: &str| text.split_whitespace().count();
-    let text = &before.line.text;
+    let text = &before.text;
     let whole = text.ends_with(['.', '!', '?', '…']) && words(text) >= SENTENCE;
-    before.line.who == said.who
-        && said.from.saturating_sub(before.to) < GOES_ON
+    said.from.saturating_sub(before.to) < GOES_ON
         && text.len() + said.text.len() < LONG
         && (!whole || words(&said.text) < SENTENCE)
 }
@@ -301,6 +438,11 @@ pub struct Taken {
     ended: SystemTime,
     language: Language,
     said: Vec<Line>,
+    /// The voices there were, and who the user said was there.
+    voices: Vec<who::Spoke>,
+    with: With,
+    /// The names found of those who have a number.
+    names: Vec<(u32, By)>,
     jotted: Vec<String>,
     /// How many times its notes were asked for.
     tries: usize,
@@ -324,7 +466,7 @@ impl Taken {
         let line = |said: library::Said| Line {
             // The file has no less than a second.
             at: said.at.duration_since(began).unwrap_or_default(),
-            who: if said.who == library::Who::User { Who::You } else { Who::Others },
+            who: By::of(&said.who),
             text: said.text,
         };
         let taken = Self {
@@ -333,6 +475,9 @@ impl Taken {
             ended: whole.said.last().map_or(began, |last| last.at),
             language,
             said: whole.said.into_iter().map(line).collect(),
+            voices: Vec::new(),
+            with: With::default(),
+            names: Vec::new(),
             jotted: whole.jotted.lines().map(String::from).collect(),
             tries,
         };
@@ -392,6 +537,80 @@ impl Taken {
         self.record.ends()
     }
 
+    /// Those of the names found in it that the words show, from now on with a
+    /// question mark in it. No name is better than a wrong one.
+    pub fn finds(&mut self, names: &[Found]) -> Vec<Found> {
+        let mut found: Vec<Found> = Vec::new();
+        for one in names {
+            let Some(name) = called(&one.name).filter(|name| name.split(' ').count() <= 3) else { continue };
+            let is = |other: &str| plain(other) == plain(&name);
+            let taken = self.said.iter().any(|line| matches!(&line.who, By::Named(there) if is(there)));
+            if taken || found.iter().any(|other| other.voice == one.voice || is(&other.name)) {
+                continue;
+            }
+            let theirs = |line: &Line| line.who == By::Voice(one.voice);
+            let quoted = |words: &str, theirs: &dyn Fn(&Line) -> bool| {
+                let words = plain(words);
+                !words.is_empty() && self.said.iter().any(|line| theirs(line) && plain(&line.text).contains(&words))
+            };
+            let named = |words: &str| format!(" {} ", plain(words)).contains(&format!(" {} ", plain(&name)));
+            let asked = quoted(&one.asked, &|line| !theirs(line));
+            let said = quoted(&one.said, &theirs);
+            let told = self.with.names.iter().any(|there| is(there));
+            if !said || !(named(&one.said) || asked && named(&one.asked) || told) {
+                log::info!("notes: a name was found that the words don't show");
+                continue;
+            }
+            let asked = if asked { one.asked.trim().into() } else { String::new() };
+            found.push(Found { voice: one.voice, name, asked, said: one.said.trim().into() });
+        }
+        found.extend(self.is_left(&found));
+        for one in &found {
+            let (number, name) = (By::Voice(one.voice), By::Maybe(one.name.clone()));
+            for who in self.said.iter_mut().map(|line| &mut line.who).filter(|who| **who == number) {
+                who.clone_from(&name);
+            }
+            for who in self.voices.iter_mut().map(|voice| &mut voice.by).filter(|who| **who == number) {
+                who.clone_from(&name);
+            }
+            self.names.push((one.voice, name));
+        }
+        if !found.is_empty() {
+            self.record.begins_again();
+            let all = self.said.iter().map(|line| line.kept(self.began)).collect();
+            if let Err(error) = self.record.says(all, &[]) {
+                log::warn!("notes: the names aren't kept yet: {error}");
+            }
+        }
+        found
+    }
+
+    /// The only voice with no name is of the only one who was said to be there
+    /// and has none.
+    fn is_left(&self, found: &[Found]) -> Option<Found> {
+        let named = |name: &&String| {
+            let is = |other: &str| plain(other) == plain(name);
+            found.iter().any(|one| is(&one.name)) || self.voices.iter().any(|voice| matches!(&voice.by, By::Named(there) if is(there)))
+        };
+        let mut names = self.with.names.iter().filter(|name| !named(name));
+        let unknown = |voice: &&who::Spoke| {
+            voice.by == By::Voice(voice.number) && !found.iter().any(|one| one.voice == voice.number) && voice.print.heard() >= who::NEW
+        };
+        let mut voices = self.voices.iter().filter(unknown);
+        let (name, voice) = (names.next()?, voices.next()?);
+        let yours = self.said.iter().any(|line| line.who == By::You);
+        if names.next().is_some() || voices.next().is_some() || !yours {
+            return None;
+        }
+        let first = self.said.iter().find(|line| line.who == voice.by)?;
+        Some(Found { voice: voice.number, name: name.clone(), asked: String::new(), said: first.text.clone() })
+    }
+
+    /// Whose voices these were, for the user to name them.
+    pub fn voices(&self) -> &[who::Spoke] {
+        &self.voices
+    }
+
     /// Keeps the notes made of it: what the list has of it from now on.
     pub fn noted(mut self, mut notes: Notes) -> io::Result<Option<Entry>> {
         let hours: Vec<String> = self.said.iter().map(|line| hour(self.began + line.at)).collect();
@@ -401,7 +620,40 @@ impl Taken {
             notes.title.clone_from(&self.record.entry().title);
         }
         let language = notes.language.unwrap_or(self.language);
-        let kept = self.record.notes(&notes.written(self.began, self.ended, language));
+        // They were made with numbers, whatever the language.
+        let mut names = self.names.clone();
+        for line in &self.said {
+            if let By::Voice(number) = line.who
+                && !names.iter().any(|(of, _)| *of == number)
+            {
+                names.push((number, line.who.clone()));
+            }
+        }
+        let named = |mut text: String| {
+            for (number, name) in &names {
+                for from in Language::ALL {
+                    text = who::renamed(&text, &By::Voice(*number).shown(from), &name.shown(language));
+                }
+                // The one who made them said both, at times.
+                if let By::Named(bare) | By::Maybe(bare) = name {
+                    let shown = name.shown(language);
+                    for twice in [format!("{shown} ({bare})"), format!("{bare} ({shown})")] {
+                        text = text.replace(&twice, &shown);
+                    }
+                }
+            }
+            text
+        };
+        notes.title = named(notes.title);
+        // A name it gave to a voice is as sure where it does something.
+        for task in &mut notes.todo {
+            let is = names.iter().find(|(_, name)| name.is_called(&task.who));
+            if let Some((_, name)) = is {
+                task.who = name.shown(language);
+            }
+        }
+        let written = named(notes.written(self.began, self.ended, language));
+        let kept = self.record.notes(&written);
         self.record.is_titled(&notes.title, Titled::Agent);
         kept?;
         self.settled();

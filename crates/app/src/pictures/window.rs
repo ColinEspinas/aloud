@@ -10,7 +10,8 @@ use crate::{
 use conversation::{
     Settings,
     engine::{Agent, Shown},
-    library::{Entry, Of},
+    library::{Entry, Of, Who},
+    notes::By,
     settings::Listens,
     under_way::{Notes, Peek, Said, Stands, UnderWay, What},
 };
@@ -81,7 +82,7 @@ const SAID: [&[(&str, &str, &str)]; 2] = [
     &[
         (
             "11:58",
-            "Others",
+            "Lina",
             "So we keep the opening on the fourteenth, if the budget goes through.",
         ),
         (
@@ -91,15 +92,16 @@ const SAID: [&[(&str, &str, &str)]; 2] = [
         ),
         (
             "12:13",
-            "Others",
+            "Lina",
             "Then I'll wait for Friday before I order the chairs.",
         ),
-        ("12:19", "Others", "And who does the poster?"),
+        ("12:19", "Tom?", "I can see to the lights, if someone lends me a ladder."),
+        ("12:20", "Voice 3", "And who does the poster?"),
     ],
     &[
         (
             "11:58",
-            "Others",
+            "Lina",
             "Donc on garde l'ouverture le quatorze, si le budget passe.",
         ),
         (
@@ -109,10 +111,15 @@ const SAID: [&[(&str, &str, &str)]; 2] = [
         ),
         (
             "12:13",
-            "Others",
+            "Lina",
             "Alors j'attends vendredi pour commander les chaises.",
         ),
-        ("12:19", "Others", "Et qui fait l'affiche ?"),
+        (
+            "12:19",
+            "Tom?",
+            "Je peux m'occuper des lumières, si on me prête une échelle.",
+        ),
+        ("12:20", "Voice 3", "Et qui fait l'affiche ?"),
     ],
 ];
 const TALK: [&[(&str, &str, &str)]; 2] = [
@@ -321,6 +328,7 @@ pub async fn all(folder: &Path, cx: &mut AsyncApp) -> anyhow::Result<()> {
         ("notes-en", English, Light, USUAL, entry(OPENING)),
         ("notes-fr-dark", French, Dark, USUAL, entry(OPENING)),
         ("said-en", English, Light, USUAL, Look::Said(OPENING)),
+        ("said-fr-dark", French, Dark, USUAL, Look::Said(OPENING)),
         ("conversation-en", English, Light, USUAL, entry(INVOICES)),
         ("conversation-fr-dark", French, Dark, USUAL, entry(INVOICES)),
         ("search-en", English, Light, USUAL, Look::Finds("chairs")),
@@ -505,14 +513,14 @@ async fn one(
             let said = |(hour, who, text): &(&str, &str, &str)| {
                 anyhow::Ok(Said {
                     at: at(0, hour)?,
-                    user: *who == "You",
+                    by: if *who == "You" { By::You } else { By::of(&Who::Other((*who).into())) },
                     text: (*text).into(),
                 })
             };
             shown.notes = Some(Notes {
                 said: SAID[0].iter().map(said).collect::<Result<_, _>>()?,
                 wrote: WROTE[0].lines().map(Into::into).collect(),
-                deaf: false,
+                ..Notes::default()
             });
         }
         _ => {}

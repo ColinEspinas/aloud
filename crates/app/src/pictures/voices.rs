@@ -11,7 +11,9 @@ use crate::{
 };
 use conversation::{
     Settings,
-    engine::{Getting, Shown},
+    engine::{Getting, Knows, Other, Shown},
+    people::May,
+    voice::How,
 };
 use fndn::{Mode, focus};
 use gpui::{
@@ -26,8 +28,18 @@ use speech::{
 };
 use std::{
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
+
+/// The user's voice, and those of three others.
+fn known() -> Shown {
+    let days = |days: u64| SystemTime::now() - Duration::from_secs(days * 24 * 3600);
+    let one = |id, name: Option<&str>, may, since| {
+        Other { id, name: name.map(Into::into), may, since: days(since), heard: days(0) }
+    };
+    let people = vec![one(1, Some("Lina"), May::Ask, 0), one(2, Some("Tom"), May::BeNamed, 24), one(3, None, May::Ask, 0)];
+    Shown { knows: Knows { how: Some(How::Reading), people, ..Knows::default() }, ..Look::default().shown }
+}
 
 /// One picture: what there is, and what the user looks at.
 struct Look {
@@ -93,6 +105,8 @@ fn looks() -> Vec<Look> {
     vec![
         Look { name: "page", need: None, ..Look::default() },
         Look { name: "page-playing", need: None, playing: Some((Choice::Light(0), 0.4)), ..Look::default() },
+        Look { name: "known", need: None, height: 460., shown: known(), ..Look::default() },
+        Look { name: "knownfr", need: None, height: 480., mode: Mode::Dark, shown: known(), ..french() },
         Look { name: "light", ..Look::default() },
         Look { name: "playing", playing: Some((Choice::Light(1), 0.42)), ..Look::default() },
         Look { name: "keys", pointed: Some(9), ..Look::default() },
@@ -192,6 +206,9 @@ pub async fn all(folder: &Path, cx: &mut AsyncApp) -> anyhow::Result<()> {
             window.defer(cx, |window, cx| {
                 window.dispatch_event(PlatformInput::MouseMove(away), cx);
             });
+            if !look.shown.knows.people.is_empty() {
+                page.goes_to_voices(true, window, cx);
+            }
             page.picker.update(cx, |picker, cx| {
                 home.update(cx, |home, cx| {
                     if !matches!(look.account, Account::Unknown) {

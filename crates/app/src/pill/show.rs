@@ -2,7 +2,7 @@
 //! what waits for the user first.
 
 use super::{
-    approval::{self, Approval},
+    approval::Approval,
     bar,
     learns::Sentence,
     one::{self, Part},
@@ -151,8 +151,10 @@ pub struct Show {
     pub quiet: bool,
     /// The words come one by one: room is made ahead of them.
     pub leads: bool,
-    /// How long it has been, or how far it is.
+    /// How long it has been, how far it is, or what else there is to say.
     pub since: Option<String>,
+    /// The user is asked that, and can answer or not.
+    pub asks: bool,
     pub mark: Option<Mark>,
     /// The title of the window it is about.
     pub window: Option<String>,
@@ -177,12 +179,16 @@ impl Show {
                 End::Retry | End::ShowMe(_) | End::Undo(_) | End::WasMe(_) | End::Open | End::TakeNotes
             )
         });
-        let words = match self.says.text.trim() {
-            "" => words::status(status, language),
-            words => words,
+        let words = match (self.says.text.trim(), &self.says.who) {
+            ("", _) => words::status(status, language).to_string(),
+            (words, None) => words.to_string(),
+            (words, Some(who)) => format!("{who}{} {words}", language.pick(":", " :")),
         };
+        if let Some(asks) = self.since.as_ref().filter(|_| self.asks) {
+            return Some((format!("{words}. {asks}"), true));
+        }
         let dot = match self.dot {
-            None => return Some((words.to_string(), calls)),
+            None => return Some((words, calls)),
             Some(Dot::Goes) => language.pick("Something is under way", "Quelque chose est en cours"),
             Some(Dot::Notes) => language.pick("Taking notes", "Prise de notes"),
         };
@@ -268,6 +274,7 @@ struct Beside {
     says: Says,
     quiet: bool,
     since: Option<String>,
+    asks: bool,
     red: bool,
     window: Option<String>,
     ends: Vec<End>,
@@ -280,6 +287,7 @@ impl Beside {
             says: Says { text: text.into(), ..Says::default() },
             quiet: false,
             since: None,
+            asks: false,
             red: false,
             window: None,
             ends,
@@ -421,7 +429,7 @@ impl Past {
             self.offers = shown.in_call.then_some(None);
         }
         let taken = shown.under_way.iter().any(|one| matches!(one.what, What::Notes { .. }));
-        if taken || approval::is_for_notes(shown) {
+        if taken {
             self.offers = None;
         }
         if self.done.is_some() && self.done != shown.news {
@@ -486,7 +494,12 @@ impl Past {
                     return Some(Beside { quiet: true, ..Beside::new(news.text.clone(), mood, ends) });
                 }
             };
-            let mood = if status == Status::Speaking { Mood::Speaks } else { Mood::Pleased };
+            let mood = match status {
+                Status::Speaking => Mood::Speaks,
+                // It would like something, and goes on without it.
+                _ if news.text.ends_with('?') => Mood::Asks,
+                _ => Mood::Pleased,
+            };
             return Some(Beside::new(news.text.clone(), mood, ends));
         }
         if !calm(status) || self.changed.is_some() || self.said.is_some() {
@@ -521,6 +534,11 @@ impl Past {
             (What::Notes { .. }, Stands::Goes) if !one.now.is_empty() => {
                 let why = one.now.split(". ").next().unwrap_or_default().trim_end_matches('.');
                 Some(Beside { red: true, ..Beside::new(why, Mood::Waits, vec![End::Ends(one.id)]) })
+            }
+            // They may say it, or not: it goes by itself.
+            (What::Notes { .. }, Stands::Goes) if seen.shown.notes.as_ref().is_some_and(|notes| notes.asks_who) => {
+                let asks = language.pick("Who is with you?", "Qui est avec vous\u{a0}?");
+                Some(Beside { since: Some(asks.into()), asks: true, ..told(one, seen) })
             }
             (What::Lesson, Stands::Goes) if !one.now.is_empty() => {
                 // It says the step, then waits for the user to do it.
@@ -741,8 +759,8 @@ impl Past {
         };
         let under_way = |text: String| Says {
             text,
-            unsure: 0,
             shimmers: true,
+            ..Says::default()
         };
         let status = words::status(view.status, language);
         if let Some((step, true)) = self.step(seen)
@@ -754,6 +772,7 @@ impl Past {
             // The words as they are heard.
             Status::Hearing => match view.lines.last() {
                 Some(line) if line.by == By::User => Says {
+                    who: line.who.clone(),
                     text: line.text.trim().to_string(),
                     unsure: if line.going { UNSURE } else { 0 },
                     shimmers: false,
@@ -857,7 +876,7 @@ impl Past {
             let (says, since) = self.words(seen, now);
             Beside { says, since, ..Beside::new("", mood, self.ends(seen)) }
         });
-        let Beside { says, quiet, since, red: is_red, window, ends, .. } = beside;
+        let Beside { says, quiet, since, asks, red: is_red, window, ends, .. } = beside;
         let status = seen.shown.view.status;
         let bare = seen.out || says.text.is_empty();
         let answers = if seen.out {
@@ -878,6 +897,7 @@ impl Past {
             leads: matches!(status, Status::Hearing | Status::Speaking),
             says,
             since: since.filter(|_| !seen.out),
+            asks: asks && !seen.out,
             window,
             dot: red.or(goes).filter(|_| mark != Some(Mark::Red)),
             mark,
@@ -915,8 +935,11 @@ fn told(one: &UnderWay, seen: &Seen) -> Beside {
     let ends = vec![End::Ends(one.id)];
     match (&one.what, one.stands) {
         (What::Notes { since }, _) => {
+            // More than their call is written down: they are told so.
+            let both = seen.shown.notes.as_ref().is_some_and(|notes| notes.both);
+            let both = both.then(|| language.pick("The room and your call", "La pièce et votre appel"));
             Beside {
-                since: Some(when::counted(*since, seen.clock)),
+                since: Some(both.map_or_else(|| when::counted(*since, seen.clock), Into::into)),
                 red: true,
                 ..Beside::new(one.name.clone(), Mood::Listens, ends)
             }
@@ -1053,7 +1076,6 @@ mod tests {
             (json!({ "command": "ls" }), false),
             // Whose answers had other words, or a card of its own.
             (json!({ "question": "Can I?", "front": "Registration" }), false),
-            (json!({ "question": "Do they know? It is written.", "notes": true }), false),
         ] {
             asks.view.asked = Some((ask(input.clone()), lasting));
             let show = show(&asks);
@@ -1330,6 +1352,36 @@ mod tests {
     }
 
     #[test]
+    fn who_is_there_is_asked_for_as_long_as_it_is_and_no_longer() {
+        let began = SystemTime::UNIX_EPOCH;
+        let clock = began + Duration::from_secs(761);
+        let of = |asks_who, both| {
+            let mut notes = shown(Status::Listening, Vec::new());
+            notes.under_way = vec![under_way(2, What::Notes { since: began }, "Taking notes")];
+            notes.notes = Some(conversation::under_way::Notes { asks_who, both, ..Default::default() });
+            notes
+        };
+        let (takes, asks, both) = (of(false, false), of(true, false), of(false, true));
+        // It comes back for it once it was told, and nothing has to be done.
+        let shows = over_time(&[(0., &takes), (60., &asks), (69., &asks), (70., &takes)], clock);
+        for show in &shows[1..3] {
+            assert_eq!((show.says.text.as_str(), show.since.as_deref()), ("Taking notes", Some("Who is with you?")));
+            assert_eq!((show.mark, show.ends.as_slice(), show.card.is_none()), (Some(Mark::Red), [End::Ends(2)].as_slice(), true));
+            let read = show.read(Status::Listening, Language::English);
+            assert_eq!(read, Some(("Taking notes. Who is with you?".into(), true)));
+        }
+        assert_eq!((shows[3].says.text.as_str(), shows[3].dot), ("", Some(Dot::Notes)));
+        // What the user says to it is what matters.
+        let mut hears = asks.clone();
+        hears.view.status = Status::Hearing;
+        assert_eq!(over_time(&[(0., &hears)], clock)[0].since, None);
+        // That their call isn't all of it is told as it begins.
+        let shows = over_time(&[(0., &both), (6., &both)], clock);
+        assert_eq!((shows[0].since.as_deref(), shows[0].asks), (Some("The room and your call"), false));
+        assert_eq!(shows[1].says.text, "");
+    }
+
+    #[test]
     fn what_stands_in_the_way_of_the_notes_is_said_for_as_long_as_it_does() {
         let mut notes = shown(Status::Listening, Vec::new());
         notes.under_way = vec![under_way(2, What::Notes { since: SystemTime::UNIX_EPOCH }, "Taking notes")];
@@ -1363,11 +1415,6 @@ mod tests {
         for show in &shows[3..] {
             assert_eq!((show.says.text.as_str(), show.ends.len(), show.mood), ("", 0, Mood::Sleeps));
         }
-        // Refused once it was asked whether the others know, neither.
-        let mut asks = call.clone();
-        asks.view.asked = Some((ask(json!({ "question": "Do they know?", "notes": true })), false));
-        let shows = over_time(&[(0., &calm), (1., &call), (3., &asks), (4., &call)], SystemTime::UNIX_EPOCH);
-        assert_eq!((shows[1].ends.len(), shows[3].ends.len()), (1, 0));
         // Notes are taken already: there is nothing to offer.
         let mut notes = call.clone();
         notes.under_way = vec![under_way(2, What::Notes { since: SystemTime::UNIX_EPOCH }, "")];
@@ -1401,6 +1448,11 @@ mod tests {
             told.news = Some(news.clone());
             let calm = show(&told);
             assert_eq!((calm.says.text.as_str(), calm.mood), ("The export is over", Mood::Pleased));
+            if let Some(news) = &mut told.news {
+                news.text = "Move me closer?".into();
+            }
+            assert_eq!(show(&told).mood, Mood::Asks);
+            told.news = Some(news.clone());
             assert_eq!(calm.ends, Vec::from_iter(end));
             // Said aloud, it is the same.
             told.view.status = Status::Speaking;
@@ -1502,6 +1554,17 @@ mod tests {
         line.going = true;
         held.view.lines = vec![line];
         assert_eq!((show_of(&held).says.text.as_str(), show_of(&held).ends.len()), ("Make this", 0));
+    }
+
+    #[test]
+    fn who_else_speaks_is_named_before_their_words() {
+        let mut line = Line::new(By::User, "Is there one in English?");
+        (line.who, line.going) = (Some("Lina".into()), true);
+        let shown = shown(Status::Hearing, vec![line]);
+        let show = show(&shown);
+        assert_eq!((show.says.who.as_deref(), show.says.text.as_str()), (Some("Lina"), "Is there one in English?"));
+        let read = show.read(Status::Hearing, Language::French).expect("words").0;
+        assert_eq!(read, "Lina : Is there one in English?");
     }
 
     #[test]

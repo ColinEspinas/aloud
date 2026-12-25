@@ -4,6 +4,7 @@
 use super::*;
 use crate::{
     engine::{allowing::Ear, voices::{Happened as Of, Voices}},
+    people::May,
     settings::{Offered, Others},
     under_way::Then,
     voice::{How, tests::{Keeper, print}},
@@ -40,8 +41,9 @@ impl Tried {
     }
 
     fn follows(&mut self) {
+        // Long enough for a computer that is busy.
         self.running.goes_on_with_voices(Instant::now());
-        while let Ok(input) = self.receiver.recv_timeout(Duration::from_millis(20)) {
+        while let Ok(input) = self.receiver.recv_timeout(Duration::from_millis(100)) {
             self.running.take(input);
             self.running.goes_on_with_voices(Instant::now());
         }
@@ -79,7 +81,7 @@ impl Tried {
 }
 
 fn another(text: &str, who: usize) -> Heard {
-    Heard::Another { text: text.into(), print: Some(print(who, 3.0)) }
+    Heard::Another { text: text.into(), print: Some(print(who, 3.0)), who: None }
 }
 
 #[test]
@@ -253,6 +255,61 @@ fn it_is_kept_until_it_is_forgotten() {
     next.follows();
     assert_eq!((next.knows(), next.they_are_told()), (&Knows::default(), Some(("Your voice is forgotten", Then::Nothing))));
     assert!(!file.exists() && keeper.0.lock().expect("not poisoned").is_none());
+}
+
+#[test]
+fn someone_else_is_known_from_one_day_to_the_next_and_forgotten_alone() {
+    let keeper = Arc::new(Keeper::default());
+    let home = tempfile::tempdir().expect("a folder");
+    let place = |places: &mut Places| {
+        places.home = home.path().into();
+        places.voice = Some(keeper.clone());
+    };
+    let names = |tried: &Tried| -> Vec<Option<String>> { tried.knows().people.iter().map(|one| one.name.clone()).collect() };
+    let mut first = tried(place);
+    first.running.voice_was(Some(crate::voice::Voice::read(print(1, 15.0))));
+    let now = SystemTime::now();
+    first.running.people_are(|people| {
+        people.adds(Some("Lina"), May::Ask, print(2, 5.0), now);
+        people.adds(None, May::Ask, print(3, 5.0), now);
+        true
+    });
+    first.follows();
+    assert_eq!(names(&first), [Some("Lina".into()), None]);
+    // Their voice is learnt from what they say, and the user's isn't.
+    let lina = first.knows().people[0].id;
+    first.heard(Heard::Started);
+    first.heard(Heard::By(lina));
+    first.heard(Heard::Voice(print(2, 3.0)));
+    let heard = |tried: &Tried| tried.running.voices.people().get(lina).expect("there").print().heard();
+    assert_eq!((heard(&first), first.running.voices.voice().expect("a voice").heard()), (8.0, 15.0));
+    // The next day, who has no name isn't there.
+    let secret = || keeper.0.lock().expect("not poisoned").clone();
+    let mut next = tried(place);
+    while next.knows().people.is_empty() {
+        next.follows();
+    }
+    assert_eq!((names(&next), next.is_known_as(1), heard(&next)), (vec![Some("Lina".into())], true, 8.0));
+    next.commands(Command::May(lina, May::BeNamed));
+    assert_eq!(next.knows().people[0].may, May::BeNamed);
+    // Once the user's is forgotten, hers is still there, under another secret.
+    let before = secret();
+    next.says("Forget my voice.");
+    next.follows();
+    let mut then = tried(place);
+    while then.knows().people.is_empty() {
+        then.follows();
+    }
+    assert!(!then.is_known_as(1) && secret().is_some() && secret() != before);
+    then.commands(Command::ForgetSomeone(lina));
+    then.follows();
+    assert!(then.knows().people.is_empty());
+    // Until the thread that keeps them is done.
+    let since = Instant::now();
+    while home.path().join("voices.kept").exists() || secret().is_some() {
+        assert!(since.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 #[test]

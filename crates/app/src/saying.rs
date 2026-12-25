@@ -40,6 +40,8 @@ const DIM: f32 = 0.56;
 const LEFT: f32 = 26.;
 const RIGHT: f32 = 18.;
 const BEFORE: f32 = 10.;
+/// How much more than a space there is between who said it and the words.
+const NAMED: f32 = 6.;
 
 /// What a letter drawn softly is made of: how far around its place, by how
 /// soft it is, and how much of it. The shares make 1.
@@ -66,6 +68,8 @@ struct Word {
     shown: Value,
     soft: Value,
     sure: Value,
+    /// It is who said it.
+    names: bool,
     gone: bool,
 }
 
@@ -75,6 +79,8 @@ pub struct Ink {
     pub color: Hsla,
     /// Of the words that aren't sure yet.
     pub unsure: Hsla,
+    /// Of who said it.
+    pub name: Hsla,
 }
 
 /// What can be seen of a long text.
@@ -93,6 +99,7 @@ pub struct Saying {
     /// Letter by letter, for figures.
     letters: bool,
     still: bool,
+    who: String,
     text: String,
     unsure: usize,
     words: Vec<Word>,
@@ -156,6 +163,7 @@ impl Saying {
             weight,
             letters: false,
             still: false,
+            who: String::new(),
             text: String::new(),
             unsure: 0,
             words: Vec::new(),
@@ -180,6 +188,11 @@ impl Saying {
 
     /// Says `text` from now on, whose last `unsure` words may change.
     pub fn says(&mut self, text: &str, unsure: usize, now: Instant, window: &Window, cx: &App) {
+        self.says_of(None, text, unsure, now, window, cx);
+    }
+
+    /// The same, with `who` said it before it.
+    pub fn says_of(&mut self, who: Option<&str>, text: &str, unsure: usize, now: Instant, window: &Window, cx: &App) {
         let font = Font {
             family: cx.theme().font_family(),
             weight: self.weight,
@@ -191,7 +204,7 @@ impl Saying {
             ..window.text_style().font()
         };
         let size = px(self.size);
-        self.tells(text, unsure, now, |word| {
+        self.tells(who, text, unsure, now, |word| {
             let run = TextRun {
                 len: word.len(),
                 font: font.clone(),
@@ -209,19 +222,22 @@ impl Saying {
 
     fn tells(
         &mut self,
+        who: Option<&str>,
         text: &str,
         unsure: usize,
         now: Instant,
         mut measured: impl FnMut(&str) -> (f32, Option<ShapedLine>),
     ) {
-        if self.text == text && self.unsure == unsure {
+        let who = who.filter(|_| !text.is_empty()).unwrap_or_default();
+        if self.text == text && self.unsure == unsure && self.who == who {
             return;
         }
-        (self.text, self.unsure) = (text.to_string(), unsure);
+        (self.text, self.unsure, self.who) = (text.to_string(), unsure, who.to_string());
+        let named = who.split_whitespace().count();
         let words: Vec<&str> = if self.letters {
             text.split("").filter(|letter| !letter.is_empty()).collect()
         } else {
-            text.split_whitespace().collect()
+            who.split_whitespace().chain(text.split_whitespace()).collect()
         };
         let (mut before, gone): (Vec<Word>, Vec<Word>) = std::mem::take(&mut self.words)
             .into_iter()
@@ -237,7 +253,11 @@ impl Saying {
         let places: Vec<(f32, f32, Option<ShapedLine>)> = words
             .iter()
             .zip(&same)
-            .map(|(word, same)| {
+            .enumerate()
+            .map(|(place, (word, same))| {
+                if place > 0 && place == named {
+                    x += NAMED;
+                }
                 // The same word is as it was shaped.
                 let (wide, line) = match same.map(|at| &before[at]) {
                     Some(old) if old.text == *word => (old.wide, old.line.clone()),
@@ -274,7 +294,7 @@ impl Saying {
                     );
                 }
                 word.sure.go(is_sure, SURE, now);
-                (word.x, word.wide, word.line) = (x, wide, line);
+                (word.x, word.wide, word.line, word.names) = (x, wide, line, at < named);
                 word.text = (*text).to_string();
                 next.push(word);
                 continue;
@@ -302,6 +322,7 @@ impl Saying {
                 shown: Value::new(0.),
                 soft: Value::new(if self.still { 0. } else { SOFT }),
                 sure: Value::new(is_sure),
+                names: at < named,
                 gone: false,
             };
             word.rise.go_after(wait, 0., How::WORD_IN, now);
@@ -416,7 +437,7 @@ impl Saying {
                     continue;
                 }
                 let sure = word.sure.value(now);
-                let color = ink.unsure.blend(ink.color.opacity(sure));
+                let color = if word.names { ink.name } else { ink.unsure.blend(ink.color.opacity(sure)) };
                 let from = word.x + word.off.value(now) - seen.gone;
                 let soft = word.soft.value(now);
                 let base = f32::from(at.y)
@@ -508,9 +529,30 @@ mod tests {
 
     /// Every letter is as wide.
     fn tell(line: &mut Saying, text: &str, now: Instant) {
-        line.tells(text, 0, now, |word| {
+        line.tells(None, text, 0, now, |word| {
             (word.chars().count() as f32 * 7., None)
         });
+    }
+
+    #[test]
+    fn who_said_it_comes_before_the_words_and_moves_them() {
+        let start = Instant::now();
+        let mut line = line();
+        let wide = |word: &str| (word.chars().count() as f32 * 7., None);
+        line.tells(None, "What is on", 1, start, wide);
+        let settled = later(start, 2000);
+        places(&mut line, settled);
+        line.tells(Some("Lina"), "What is on tonight", 1, settled, wide);
+        // They go from where they were.
+        let now = places(&mut line, settled);
+        assert_eq!((now[0].0.as_str(), now[1].1), ("Lina", 0.));
+        let then = places(&mut line, later(settled, 2000));
+        let at: Vec<f32> = then.iter().map(|(_, x, _)| *x).collect();
+        assert_eq!(at, [0., 41., 76., 97., 118.]);
+        assert_eq!(line.words.iter().map(|word| word.names).collect::<Vec<_>>(), [true, false, false, false, false]);
+        // Nobody says nothing.
+        line.tells(Some("Lina"), "", 0, later(settled, 2000), wide);
+        assert!(line.words.iter().all(|word| word.gone));
     }
 
     /// Where each word is now.

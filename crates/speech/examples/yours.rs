@@ -332,7 +332,7 @@ fn hears(hearing: &mut Hearing, sound: &[f32], says: Option<&[f32]>, ends: &[usi
                     let after = ended.map(|after| after + deciphered_in.as_secs_f32());
                     made.said.push(json!({ "text": text, "at": now, "after": after }));
                 }
-                Heard::Another { text, print } => {
+                Heard::Another { text, print, .. } => {
                     let like = known.zip(print.as_ref()).map(|(known, print)| known.like(print));
                     let long = print.map(|print| print.heard());
                     made.others.push(json!({ "text": text, "at": now, "like": like, "long": long }));
@@ -431,7 +431,7 @@ fn room(models: &Models, pieces: &[Piece], noise: &[f32], part: usize, parts: us
                 let says = kind.ends_with("over it").then_some(&says[..]);
                 let without = std::env::var_os("KNOWN").is_none();
                 for knows in [false, true].into_iter().filter(|knows| *knows || without) {
-                    let yours = knows.then(|| Yours { print: print.clone(), stricter: 0.0 });
+                    let yours = knows.then(|| Yours { print: print.clone(), stricter: 0.0, others: Vec::new() });
                     hearing.take(Listen::Yours(yours), false, &|_| ());
                     let before = worked();
                     let made = hears(&mut hearing, &sound, says, &ends, Some(&print));

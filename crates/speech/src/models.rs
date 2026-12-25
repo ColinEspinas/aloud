@@ -36,6 +36,8 @@ pub enum Model {
     Activity,
     /// Tells one voice from another, for the user's to be known.
     Speaker,
+    /// Tells when each of several people speaks, for the notes.
+    Turns,
     /// Speaks both languages as their own, on a graphics card.
     Natural,
     /// Turns what [`Model::Natural`] makes into sound.
@@ -45,18 +47,22 @@ pub enum Model {
 }
 
 impl Model {
-    pub const ALL: [Model; 8] = [
+    pub const ALL: [Model; 9] = [
         Model::Recogniser,
         Model::Voice,
         Model::French,
         Model::Activity,
         Model::Speaker,
+        Model::Turns,
         Model::Natural,
         Model::NaturalCodec,
         Model::NaturalProgram,
     ];
     /// All that a graphics card needs to speak.
     pub const NATURAL: [Model; 3] = [Model::NaturalProgram, Model::NaturalCodec, Model::Natural];
+
+    /// All that tells who says what in a room.
+    pub const APART: [Model; 2] = [Model::Speaker, Model::Turns];
 
     /// What the computer needs to hear and to speak by itself, in French
     /// with one of the voices of France.
@@ -73,6 +79,7 @@ impl Model {
             Model::French => "pocket-french-int8",
             Model::Activity => "silero_vad.onnx",
             Model::Speaker => "3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx",
+            Model::Turns => "sherpa-onnx-pyannote-segmentation-3-0",
             Model::Natural => "qwen-talker-1.7b-base-Q8_0.gguf",
             Model::NaturalCodec => "qwen-tokenizer-12hz-Q8_0.gguf",
             Model::NaturalProgram => "natural",
@@ -92,6 +99,7 @@ impl Model {
             Model::Activity => format!("{RELEASES}/asr-models/{}", self.name()),
             // The name is misspelt there.
             Model::Speaker => format!("{RELEASES}/speaker-recongition-models/{}", self.name()),
+            Model::Turns => format!("{RELEASES}/speaker-segmentation-models/{}.tar.bz2", self.name()),
             Model::Natural | Model::NaturalCodec => format!("{QWEN}/{}", self.name()),
             Model::NaturalProgram => PROGRAM.map(|(address, ..)| address).unwrap_or_default().into(),
         }
@@ -116,6 +124,7 @@ impl Model {
             Model::French => "e8ade9d1043dfec6e5d0e85770171cf5363d2def53196e9c19dbb1624095f9ef",
             Model::Activity => "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6",
             Model::Speaker => "53cab20ba8f2eb2f6e2d89ecc18e88ef3222169b61b4419cbc13666744a4574b",
+            Model::Turns => "24615ee884c897d9d2ba09bb4d30da6bb1b15e685065962db5b02e76e4996488",
             Model::Natural => "4b9a33a236908dd9435a42f7a396e38038329d053b704342a6413c08544c4fda",
             Model::NaturalCodec => "1883beeed99348fc35e23dd225e9082f93f6f8c109330a33d935baa8acdbfd94",
             Model::NaturalProgram => PROGRAM.map(|(_, sha256, _)| sha256).unwrap_or_default(),
@@ -130,6 +139,7 @@ impl Model {
             Model::French => 85_977_560,
             Model::Activity => 643_854,
             Model::Speaker => 28_281_165,
+            Model::Turns => 6_958_444,
             Model::Natural => 2_079_448_256,
             Model::NaturalCodec => 291_150_624,
             Model::NaturalProgram => PROGRAM.map(|(.., size)| size).unwrap_or_default(),
@@ -165,6 +175,7 @@ impl Model {
                 "voices/estelle.wav",
                 "voices/fabien.wav",
             ],
+            Model::Turns => &["model.onnx"],
             Model::Activity | Model::Speaker | Model::Natural | Model::NaturalCodec => &[],
             Model::NaturalProgram => &[SERVER],
         }

@@ -32,7 +32,7 @@ fn line() -> Saying {
 
 pub struct Doing {
     words: Saying,
-    text: String,
+    says: (Option<String>, String),
     /// Where the ball is, in points.
     at: Point<Pixels>,
     here: Value,
@@ -48,7 +48,7 @@ impl Doing {
     pub fn new() -> Self {
         Self {
             words: line(),
-            text: String::new(),
+            says: Default::default(),
             at: Point::default(),
             here: Value::new(0.),
             grows: Value::new(SMALL),
@@ -72,10 +72,11 @@ impl Doing {
             self.grows.set(if still { 1. } else { SMALL });
         }
         self.words.keeps_still(still);
-        self.words.says(&says.text, says.unsure, now, window, cx);
+        self.words.says_of(says.who.as_deref(), &says.text, says.unsure, now, window, cx);
         self.words.shimmers(says.shimmers && !still, now);
-        let changed = self.here.target() < 0.5 || self.text != says.text;
-        self.text.clone_from(&says.text);
+        let now_says = (says.who.clone(), says.text.clone());
+        let changed = self.here.target() < 0.5 || self.says != now_says;
+        self.says = now_says;
         self.here.go(1., How::SHOW, now);
         self.grows.go(1., How::POP, now);
         let wide = HIGH + GAP + self.words.width().min(WIDEST) + END;
@@ -145,7 +146,7 @@ impl Doing {
         let turn = Turn { around: self.at, size: self.grows.value(now), tilt: 0. };
         let theme = cx.theme();
         let colors = theme.colors();
-        let ink = Ink { color: colors.ink.into(), unsure: colors.ink_3.into() };
+        let ink = Ink { color: colors.ink.into(), unsure: colors.ink_3.into(), name: colors.ink_2.into() };
         let (ground, shadows) = (colors.surface.into(), theme.shadows().overlay);
         Surface { area, radius: HIGH / 2., turn, color: ground, shadows, opacity }.paint(window);
 

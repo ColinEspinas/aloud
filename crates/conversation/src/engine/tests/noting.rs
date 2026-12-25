@@ -13,13 +13,6 @@ use speech::{
 
 const MADE: &str = r#"{"language": "en", "title": "The opening", "summary": "It stays on the 14th.", "decided": ["The chairs are rented."], "todo": [{"what": "Ask the town hall", "who": "you", "when": "Friday"}]}"#;
 
-/// A conversation in which the others are known to agree, or not yet.
-fn tried(told_others: bool, prompted: impl FnMut(usize, &Value) -> Vec<Does> + 'static) -> Tried {
-    let mut tried = Tried::new(prompted);
-    tried.running.settings.told_others = told_others;
-    tried
-}
-
 /// The agent of the conversation, and the ones that make the notes.
 fn usual_agents(program: usize, line: &Value) -> Vec<Does> {
     prompted(line, || match program {
@@ -52,6 +45,7 @@ impl Tried {
             from: Duration::from_secs(at),
             to: Duration::from_secs(at + 2),
             text: text.into(),
+            voice: None,
         };
         let id = self.notes().id;
         self.happens(Of::Wrote(id, Wrote::Said(said)));
@@ -76,7 +70,7 @@ fn call(program: &str, process: u32) -> Of {
 
 #[test]
 fn a_call_is_written_down_and_its_notes_made_once_it_ends() {
-    let mut tried = tried(true, usual_agents);
+    let mut tried = Tried::new(usual_agents);
     tried.happens(call("zoom.exe", 7));
     assert!(tried.running.next.in_call);
     assert!(tried.running.next.under_way.is_empty(), "nothing is written down before it is asked for");
@@ -88,7 +82,7 @@ fn a_call_is_written_down_and_its_notes_made_once_it_ends() {
     assert_eq!((under_way.name.as_str(), under_way.stands), ("Taking notes", Stands::Goes));
     let What::Notes { since } = under_way.what else { panic!("notes") };
     let shown = tried.running.next.notes.clone().expect("what was said");
-    let said: Vec<_> = shown.said.iter().map(|said| (said.user, said.at.duration_since(since).expect("after").as_secs())).collect();
+    let said: Vec<_> = shown.said.iter().map(|said| (said.by == crate::notes::By::You, said.at.duration_since(since).expect("after").as_secs())).collect();
     assert_eq!(said, [(false, 3), (true, 9)]);
     assert_eq!(shown.wrote, ["chairs: rent!"]);
     assert_eq!(tried.library().list().len(), 1, "it is kept as it goes");
@@ -127,8 +121,8 @@ fn a_call_is_written_down_and_its_notes_made_once_it_ends() {
 }
 
 #[test]
-fn the_user_is_asked_first_whether_the_others_know() {
-    let mut tried = tried(false, |_, line| {
+fn notes_begin_as_soon_as_they_are_asked_for() {
+    let mut tried = Tried::new(|_, line| {
         prompted(line, || {
             if told(line).contains("write it all down") {
                 vec![writes("Sure.\n/notes\n/done\n"), answer(line, json!({ "stopReason": "end_turn" }))]
@@ -139,35 +133,23 @@ fn the_user_is_asked_first_whether_the_others_know() {
     });
     tried.sees();
     let asked = |tried: &Tried| tried.running.talk.view().asked.map(|(ask, _)| ask.input);
-    // Asked in their own words, the agent understands it. The question waits
-    // for them, however long it has been done.
+    // Asked in their own words, the agent understands it.
     tried.says("In a minute they begin, write it all down.");
     assert!(!tried.running.talk.works());
     assert_eq!(tried.lines(By::Agent).concat().trim(), "Sure.");
-    assert_eq!(asked(&tried).expect("asked")["notes"], true);
-    assert!(!tried.running.noting.takes());
-    tried.does(Command::Answer(Answer::Deny));
-    assert!(!tried.running.noting.takes() && asked(&tried).is_none());
-    let messages = tried.asked(1).len();
-    // Something else than an answer isn't a yes, and it is asked no more.
-    tried.says("Take notes.");
-    tried.says("Take notes.");
-    assert_eq!(tried.asked(1).len(), messages, "the agent has nothing to do in it");
-    tried.says("What time is it?");
-    assert!(!tried.running.noting.takes() && asked(&tried).is_none());
-    tried.says("Take notes.");
-    tried.does(Command::Answer(Answer::Allow));
-    assert!(tried.running.noting.takes());
-    assert!(tried.running.next.notes.is_some(), "the window sees it, and keeps the answer");
-    // It isn't asked twice.
+    assert!(tried.running.noting.takes() && asked(&tried).is_none(), "nothing is asked before");
+    tried.running.show();
+    assert!(tried.running.next.notes.is_some());
     let id = tried.notes().id;
     tried.does(Command::End(id));
     assert!(tried.running.next.under_way.is_empty());
     assert!(tried.library().list().iter().all(|entry| entry.of != Kind::Meeting), "nothing was said");
     let news = tried.running.next.news.as_ref().map(|news| news.text.as_str());
     assert_eq!(news, Some("Nothing was said: there are no notes"));
+    let messages = tried.asked(1).len();
     tried.says("Take notes.");
-    assert!(tried.running.noting.takes());
+    assert!(tried.running.noting.takes() && asked(&tried).is_none());
+    assert_eq!(tried.asked(1).len(), messages, "the agent has nothing to do in it");
     tried.running.show();
     tried.says("Stop taking notes.");
     assert!(!tried.running.noting.takes());
@@ -175,7 +157,7 @@ fn the_user_is_asked_first_whether_the_others_know() {
 
 #[test]
 fn a_call_after_another_is_another_meeting() {
-    let mut tried = tried(true, |program, line| if program == 1 { usual_agents(1, line) } else { Vec::new() });
+    let mut tried = Tried::new(|program, line| if program == 1 { usual_agents(1, line) } else { Vec::new() });
     // Begun before the call, they are of the call from then on.
     tried.does(Command::TakeNotes);
     tried.is_said(Who::You, 1, "I join them now, let us see who is there today.");
@@ -203,7 +185,7 @@ fn a_call_after_another_is_another_meeting() {
 
 #[test]
 fn notes_that_couldn_t_be_made_are_tried_again_and_what_was_said_is_kept() {
-    let mut tried = tried(true, |program, line| {
+    let mut tried = Tried::new(|program, line| {
         prompted(line, || match program {
             1 => whole(line),
             _ => vec![refuse(line, -32603, "No network."), Does::Ends],
@@ -235,7 +217,7 @@ fn notes_that_couldn_t_be_made_are_tried_again_and_what_was_said_is_kept() {
 
 #[test]
 fn a_meeting_that_is_deleted_is_by_the_agent_that_made_its_notes_too() {
-    let mut tried = tried(true, super::own::keeping(|told| if told.contains("<said>") { MADE.into() } else { "All right.".into() }));
+    let mut tried = Tried::new(super::own::keeping(|told| if told.contains("<said>") { MADE.into() } else { "All right.".into() }));
     tried.says("Hello there, my friend.");
     tried.does(Command::TakeNotes);
     tried.is_said(Who::Others, 3, "So we keep the opening on the fourteenth.");
@@ -252,7 +234,7 @@ fn a_meeting_that_is_deleted_is_by_the_agent_that_made_its_notes_too() {
 
 #[test]
 fn what_stands_in_the_way_is_told() {
-    let mut tried = tried(true, usual_agents);
+    let mut tried = Tried::new(usual_agents);
     tried.happens(call("zoom.exe", 7));
     tried.does(Command::TakeNotes);
     let id = tried.notes().id;
@@ -275,7 +257,7 @@ fn what_stands_in_the_way_is_told() {
 
 #[test]
 fn the_agent_is_told_what_is_said_with_what_the_user_asks() {
-    let mut tried = tried(true, |_, line| {
+    let mut tried = Tried::new(|_, line| {
         prompted(line, || {
             if told(line).contains("Write down") {
                 vec![writes("/jot \"ask Tom about the lights\"\n/done\n"), answer(line, json!({ "stopReason": "end_turn" }))]
@@ -301,7 +283,7 @@ fn the_agent_is_told_what_is_said_with_what_the_user_asks() {
 
 /// The application started again, with what the one before left.
 fn started_again(before: &Tried, prompted: impl FnMut(usize, &Value) -> Vec<Does> + 'static) -> Tried {
-    let mut again = tried(true, prompted);
+    let mut again = Tried::new(prompted);
     again.running.noting.library = before.library();
     again.running.looks_for_left();
     again.settles();
@@ -312,7 +294,7 @@ fn started_again(before: &Tried, prompted: impl FnMut(usize, &Value) -> Vec<Does
 fn notes_that_weren_t_made_when_it_stopped_are_made_at_the_next_start_once() {
     // Stopped in the middle of the call, or while they were being made.
     for ended in [false, true] {
-        let mut first = tried(true, |program, line| if program == 1 { usual_agents(1, line) } else { Vec::new() });
+        let mut first = Tried::new(|program, line| if program == 1 { usual_agents(1, line) } else { Vec::new() });
         first.does(Command::TakeNotes);
         first.is_said(Who::Others, 3, "So we keep the opening on the fourteenth, and rent the chairs.");
         if ended {
@@ -344,7 +326,7 @@ fn notes_that_failed_three_times_are_let_be_at_the_next_start() {
     let fails = |program: usize, line: &Value| {
         prompted(line, || if program == 1 { whole(line) } else { vec![refuse(line, -32603, "No network."), Does::Ends] })
     };
-    let mut first = tried(true, fails);
+    let mut first = Tried::new(fails);
     first.does(Command::TakeNotes);
     first.is_said(Who::Others, 1, "Clay keeps the water, and sand lets it go at once.");
     first.does(Command::End(first.notes().id));

@@ -1,4 +1,5 @@
-//! The user's voice, for what others say near them to be left alone.
+//! The user's voice, for what others say near them to be left alone, and those
+//! of the others it knows.
 //!
 //! - It is only learnt if they say yes: they are asked while the first
 //!   download goes on, or once they say that something wasn't from them.
@@ -10,8 +11,10 @@
 use super::{own::Back, *};
 use crate::{
     settings::{Offered, Others},
+    name::Name,
+    people::{May, People, Person},
     under_way::Then,
-    voice::{How, Keeps, Kept, Voice},
+    voice::{All, How, Keeps, Kept, Voice},
 };
 use speech::{
     Language,
@@ -59,6 +62,25 @@ pub struct Knows {
     pub reads: Option<Reads>,
     /// How much is there of what it takes, while that is downloaded alone.
     pub comes: Option<f32>,
+    /// The others it knows, and those who talk to it today.
+    pub people: Vec<Other>,
+}
+
+/// Someone else it knows, for the window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Other {
+    pub id: u64,
+    pub name: Option<String>,
+    pub may: May,
+    pub since: SystemTime,
+    pub heard: SystemTime,
+}
+
+impl From<&Person> for Other {
+    fn from(person: &Person) -> Self {
+        let Person { id, name, may, since, heard, .. } = person;
+        Self { id: *id, name: name.clone(), may: *may, since: *since, heard: *heard }
+    }
 }
 
 /// A sentence to read.
@@ -74,8 +96,8 @@ pub struct Reads {
 
 /// What happened to it, away from the conversation.
 pub(super) enum Happened {
-    /// What was kept of it was read.
-    Kept(Voice),
+    /// What was kept was read.
+    Kept(Box<All>),
     /// The user read, the time numbered.
     Read(u64, Read),
     Comes(f32),
@@ -85,8 +107,10 @@ pub(super) enum Happened {
 /// What is done with what is kept.
 enum Keeping {
     Reads,
-    Writes(Box<Voice>),
-    Forgets,
+    Writes(Box<All>),
+    /// Some of it is forgotten: a copy of the file, wherever it may be, says
+    /// nothing any more.
+    Forgets(Box<All>),
 }
 
 /// The sentences being read.
@@ -112,6 +136,9 @@ pub(super) struct Voices {
     pub starts: Starts,
     keeping: Option<Sender<Keeping>>,
     voice: Option<Voice>,
+    people: People,
+    /// Who of them says what is being said, or was last. The user when nobody.
+    pub by: Option<u64>,
     reading: Option<Reading>,
     /// Which time they read.
     number: u64,
@@ -135,13 +162,13 @@ fn keeps(kept: Kept, told: Sender<Input>) -> Option<Sender<Keeping>> {
         for keeping in receiver {
             let done = match keeping {
                 Keeping::Reads => {
-                    if let Some(voice) = kept.read() {
-                        let _ = told.send(Input::Voices(Happened::Kept(voice)));
+                    if let Some(all) = kept.read() {
+                        let _ = told.send(Input::Voices(Happened::Kept(Box::new(all))));
                     }
                     Ok(())
                 }
-                Keeping::Writes(voice) => kept.write(&voice),
-                Keeping::Forgets => kept.forget(),
+                Keeping::Writes(all) => kept.write(&all),
+                Keeping::Forgets(left) => kept.forget().and_then(|()| kept.write(&left)),
             };
             if let Err(error) = done {
                 log::warn!("voice: {error}");
@@ -164,6 +191,8 @@ impl Voices {
             starts: |models, read| learning::start(models, read),
             keeping,
             voice: None,
+            people: People::default(),
+            by: None,
             reading: None,
             number: 0,
             offered: false,
@@ -180,6 +209,26 @@ impl Voices {
         }
     }
 
+    /// Writes down all that is known, with nothing left of what was `forgotten`.
+    fn writes(&self, forgotten: bool) {
+        let all = Box::new(All { yours: self.voice.clone(), people: self.people.clone() });
+        self.keep(if forgotten { Keeping::Forgets(all) } else { Keeping::Writes(all) });
+    }
+
+    pub fn people(&self) -> &People {
+        &self.people
+    }
+
+    /// The user's voice, once it is known.
+    pub fn yours(&self) -> Option<&Print> {
+        self.voice.as_ref()?.print()
+    }
+
+    /// Whether what tells a voice from another is being downloaded.
+    pub fn brings(&self) -> bool {
+        self.comes.is_some()
+    }
+
     #[cfg(test)]
     pub fn number(&self) -> u64 {
         self.number
@@ -188,6 +237,16 @@ impl Voices {
     #[cfg(test)]
     pub fn voice(&self) -> Option<&Voice> {
         self.voice.as_ref()
+    }
+
+    /// Whether it knows the user's voice from anyone's.
+    pub fn tells_apart(&self) -> bool {
+        self.voice.as_ref().is_some_and(|voice| voice.known)
+    }
+
+    #[cfg(test)]
+    pub fn is_known(&mut self, voice: Voice) {
+        self.voice = Some(voice);
     }
 
     /// When what was left alone is to be let go of.
@@ -205,6 +264,7 @@ impl Voices {
             learns: self.voice.as_ref().is_some_and(|voice| !voice.known),
             reads,
             comes: self.comes,
+            people: self.people.iter().map(Other::from).collect(),
         }
     }
 }
@@ -224,9 +284,10 @@ impl Running {
     /// What the hearing is to know of the user's voice.
     pub(super) fn tell_voice(&self) {
         let voice = self.voices.voice.as_ref().filter(|_| self.models.has(Model::Speaker));
-        let alone = self.settings.others == Others::Alone;
+        let alone = self.settings.others != Others::Heard;
         let yours = voice.filter(|_| alone).and_then(|voice| {
-            Some(Yours { print: voice.print()?.clone(), stricter: voice.stricter })
+            let others = self.voices.people.known();
+            Some(Yours { print: voice.print()?.clone(), stricter: voice.stricter, others })
         });
         let learns = voice.is_some_and(|voice| voice.learns() && (alone || !voice.known));
         self.hear(Listen::Learns(learns));
@@ -235,9 +296,37 @@ impl Running {
 
     /// What is known of the voice is another thing.
     fn voice_is(&mut self, voice: Option<Voice>) {
-        self.voices.keep(voice.clone().map_or(Keeping::Forgets, |voice| Keeping::Writes(Box::new(voice))));
         self.voices.voice = voice;
+        self.voices.writes(self.voices.voice.is_none());
         self.tell_voice();
+    }
+
+    /// Who else is known is `changed`, and what of it: whether anything was, and
+    /// it is told and written if so.
+    pub(super) fn people_are(&mut self, change: impl FnOnce(&mut People) -> bool) -> bool {
+        let changed = change(&mut self.voices.people);
+        if changed {
+            self.voices.writes(false);
+            self.tell_voice();
+        }
+        changed
+    }
+
+    /// Those who are known are these again: nothing is left of the others.
+    pub(super) fn people_were(&mut self, people: People) {
+        self.guests.expects_nobody();
+        self.voices.people = people;
+        self.voices.writes(true);
+        self.tell_voice();
+    }
+
+    /// Nothing is left of someone else's voice.
+    pub(super) fn forgets_someone(&mut self, id: u64) {
+        if self.voices.people.forgets(id) {
+            log::info!("voice: someone is forgotten");
+            self.voices.writes(true);
+            self.tell_voice();
+        }
     }
 
     /// Offers to learn the user's voice, unless they were already.
@@ -399,6 +488,10 @@ impl Running {
 
     /// What they said to it, for it to know their voice better.
     pub(super) fn learns_from(&mut self, print: Print) {
+        if let Some(by) = self.voices.by {
+            self.people_are(|people| people.says(by, &print, SystemTime::now()));
+            return;
+        }
         let Some(mut voice) = self.voices.voice.clone() else { return };
         let before = voice.known;
         if !voice.says(print) {
@@ -413,20 +506,24 @@ impl Running {
 
     /// Someone else spoke: nothing is done of it, and the user is told so the
     /// first times.
-    pub(super) fn leaves_alone(&mut self, text: String, print: Option<Print>, now: Instant) {
+    pub(super) fn leaves_alone(&mut self, text: String, print: Option<Print>, who: Option<u64>, now: Instant) -> Vec<Act> {
+        if let Some(acts) = self.calls_it(&text, print.as_ref(), who, now) {
+            return acts;
+        }
         log::info!("heard: it wasn't the user, it is left alone");
         self.next.left_alone += 1;
         self.voices.refused = Some(Refused { text, print, at: now });
         self.talk.refused = true;
         // What was just told may be taken back: it stays.
         if self.settings.left_alone >= TOLD || self.next.news.is_some() || self.talk.asks() {
-            return;
+            return Vec::new();
         }
         self.settings.left_alone += 1;
         let told = self.settings.left_alone.into();
         self.tells_settings(serde_json::Map::from_iter([("left_alone".to_string(), told)]));
         let text = self.words().pick("That wasn't you", "Ce n'était pas vous");
         self.has_news(text.into(), Then::WasMe, None, TOLD_FOR);
+        Vec::new()
     }
 
     /// It was the user after all: what they said is taken up, and how their
@@ -434,6 +531,8 @@ impl Running {
     /// something like theirs.
     pub(super) fn was_me(&mut self, said: bool, now: Instant) -> Vec<Act> {
         let Some(Refused { text, print, .. }) = self.refuses_no_more() else { return Vec::new() };
+        // It was heard as anyone's: its name is still there.
+        let text = Name::new(&self.settings.name).called(&text).unwrap_or(text);
         if let (Some(voice), Some(print)) = (&self.voices.voice, print) {
             let like = voice.print().is_some_and(|known| known.like(&print) >= PERHAPS);
             if like || !said {
@@ -495,8 +594,16 @@ impl Running {
 
     pub(super) fn voice_happened(&mut self, happened: Happened) {
         match happened {
-            Happened::Kept(voice) => {
-                self.voices.voice.get_or_insert(voice);
+            Happened::Kept(all) => {
+                let All { yours, mut people } = *all;
+                if let Some(yours) = yours {
+                    self.voices.voice.get_or_insert(yours);
+                }
+                let old = people.forgets_old(SystemTime::now());
+                self.voices.people = people;
+                if old {
+                    self.voices.writes(true);
+                }
                 self.brings_speaker();
                 self.tell_voice();
             }
@@ -536,6 +643,11 @@ impl Running {
         if self.voices.due().is_some_and(|due| due <= now) {
             self.refuses_no_more();
         }
+        if self.voices.people.forgets_old(SystemTime::now()) {
+            self.voices.writes(true);
+            self.tell_voice();
+        }
+        self.goes_on_with_guests(now);
         self.next.knows = self.voices.knows();
     }
 }

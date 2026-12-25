@@ -141,6 +141,13 @@ impl Record {
         if news { self.about.write(&self.place()) } else { Ok(()) }
     }
 
+    /// What was said in it is given again from the first word, in place of what
+    /// there is.
+    pub fn begins_again(&mut self) {
+        self.whole = 0;
+        self.waits.clear();
+    }
+
     /// Has its folder made.
     fn is_kept(&mut self) -> io::Result<()> {
         if self.kept {

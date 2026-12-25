@@ -5,6 +5,7 @@
 //! there or by saying so. Whoever runs one of these keeps its [`UnderWay`] up
 //! to date, and takes it off the list once it is over.
 
+use crate::notes::By;
 use std::{sync::Arc, time::SystemTime};
 
 /// What kind of thing it is, which gives its icon and what ends it.
@@ -97,13 +98,17 @@ pub struct Notes {
     pub wrote: Vec<String>,
     /// No word has come for a while, though the call plays sound.
     pub deaf: bool,
+    /// They are asked who is with them, for a few seconds: whoever they name is
+    /// known by it.
+    pub asks_who: bool,
+    /// The room is written down with their call.
+    pub both: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Said {
     pub at: SystemTime,
-    /// By the user, and not by the others.
-    pub user: bool,
+    pub by: By,
     pub text: String,
 }
 

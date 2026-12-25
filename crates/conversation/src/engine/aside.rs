@@ -127,6 +127,10 @@ impl Running {
                 self.says_of_voice(said, Instant::now());
                 Ok(())
             }
+            Asked::Others(said) => {
+                self.says_of_others(said, Instant::now());
+                Ok(())
+            }
             Asked::Writes(text) => {
                 match &self.doer {
                     Some(doer) if self.acting() => doer.writes(text),

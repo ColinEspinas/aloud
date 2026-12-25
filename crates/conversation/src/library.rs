@@ -28,9 +28,11 @@ pub use lines::{Said, Who};
 pub use record::Record;
 pub use retold::retold;
 
+use crate::notes::who::{By, renamed};
 use agents::Past;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use speech::Language;
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -102,6 +104,15 @@ pub struct Whole {
     pub notes: String,
     /// What the user wrote during it.
     pub jotted: String,
+}
+
+/// What was said in one and its notes, before someone was called otherwise in
+/// them.
+#[derive(Clone, Debug)]
+pub struct Before {
+    id: String,
+    said: Vec<u8>,
+    notes: Option<Vec<u8>>,
 }
 
 const ABOUT: &str = "about.json";
@@ -191,6 +202,36 @@ impl Library {
         let mut about = self.about(id).ok_or(io::ErrorKind::NotFound)?;
         about.is_titled(title, Titled::User);
         about.write(&self.place(id))
+    }
+
+    /// Whoever is called `from` in `id` is called `to` from now on, in what was
+    /// said and in its notes, in `language`. What there was, for it to be put
+    /// back.
+    pub fn calls(&self, id: &str, from: &By, to: &By, language: Language) -> io::Result<Before> {
+        self.about(id).ok_or(io::ErrorKind::NotFound)?;
+        let place = self.place(id);
+        let before = Before { id: id.into(), said: fs::read(place.join(SAID))?, notes: fs::read(place.join(NOTES)).ok() };
+        let mut said = lines::read(&before.said);
+        for said in said.iter_mut().filter(|said| said.who == from.who()) {
+            said.who = to.who();
+        }
+        put(&place.join(SAID), said.iter().map(lines::write).collect::<String>().as_bytes())?;
+        if let Some(notes) = &before.notes {
+            let mut notes = String::from_utf8_lossy(notes).into_owned();
+            // They are in the language of what was said.
+            for from in Language::ALL.map(|language| from.shown(language)) {
+                notes = renamed(&notes, &from, &to.shown(language));
+            }
+            put(&place.join(NOTES), notes.as_bytes())?;
+        }
+        Ok(before)
+    }
+
+    /// Puts back what was before [`Library::calls`].
+    pub fn puts_back(&self, before: &Before) -> io::Result<()> {
+        let place = self.place(&before.id);
+        put(&place.join(SAID), &before.said)?;
+        before.notes.as_ref().map_or(Ok(()), |notes| put(&place.join(NOTES), notes))
     }
 
     /// Deletes `id` for good. What agents keep of it is another matter: see

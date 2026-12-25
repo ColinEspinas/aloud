@@ -2,13 +2,16 @@
 //! the microphone, and what the computer plays.
 //!
 //! Each is cut where nobody speaks, and the words of each stretch are found
-//! as it ends. The sound of it is let go of then: none is kept.
+//! as it ends, with who says them when several people are heard in it. The
+//! sound of it is let go of then: none is kept.
 
 use crate::{
-    deciphering::{Recogniser, samples},
+    apart::{self, Apart},
+    deciphering::{Recogniser, Word, samples},
     ending::worded,
     hearing::{Clean, RATE, WINDOW, detector, silent},
     models::{Model, Models},
+    prints::Print,
 };
 use sherpa_onnx::VoiceActivityDetector;
 use std::{
@@ -21,8 +24,8 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-/// Who says something: the user, in the microphone, or the others, through
-/// the computer.
+/// Where something is said: near the user, in the microphone, by them most
+/// often, or through the computer, by the others.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Who {
     You,
@@ -36,6 +39,17 @@ pub struct Said {
     pub from: Duration,
     pub to: Duration,
     pub text: String,
+    /// What the voice that says it sounds like, once what tells one from
+    /// another is there.
+    pub voice: Option<Voice>,
+}
+
+/// One of the voices of a stretch.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Voice {
+    /// Its number: what else it says in that stretch has the same.
+    pub id: u32,
+    pub print: Print,
 }
 
 /// How well it hears.
@@ -48,6 +62,9 @@ pub enum Hears {
     NoOthers,
     /// People speak, and none of their words has been made out for a while.
     NoWords,
+    /// Some speak too far from the microphone: their voice is lost in the
+    /// noise of the room.
+    Badly,
 }
 
 /// Why there is nothing more to write.
@@ -175,6 +192,13 @@ const SILENCE: Duration = Duration::from_secs(600);
 const NOTHING: Duration = Duration::from_secs(60);
 /// How long people speak for with no word made out before it is told.
 const NO_WORDS: Duration = Duration::from_secs(45);
+/// How long the microphone is listened to before it is known how well they are
+/// heard, and how long someone speaks in it at least.
+const HEARD: Duration = Duration::from_secs(60);
+const SPOKEN: Duration = Duration::from_secs(15);
+/// How many times stronger the loudest tenth of it is than the quietest, 9 dB:
+/// under this, a third of the words are lost in the noise of the room or more.
+const CLEAR: f32 = 8.0;
 
 /// A stretch ends after this silence.
 const PAUSE: Duration = Duration::from_millis(600);
@@ -226,7 +250,7 @@ impl Cutter {
             return None;
         };
         stretch.sound.extend(sound);
-        powers.push(sound.iter().map(|sample| sample * sample).sum());
+        powers.push(power(sound));
         *silent = if voiced { 0 } else { *silent + sound.len() };
         let long = stretch.sound.len();
         if *silent >= samples(PAUSE) || (long >= samples(LONG) && *silent >= samples(BREATH)) {
@@ -282,6 +306,8 @@ struct Source {
     cutter: Cutter,
     /// Since when it has had nothing in it at all.
     empty_since: Duration,
+    /// How strong each part of the last of it is, and whether someone speaks.
+    last: VecDeque<(f32, bool)>,
 }
 
 impl Source {
@@ -292,6 +318,7 @@ impl Source {
             waiting: Clean::default(),
             cutter: Cutter::default(),
             empty_since: Duration::ZERO,
+            last: VecDeque::new(),
         })
     }
 
@@ -320,15 +347,44 @@ impl Source {
                 self.detector.pop();
             }
             spoken += if voiced { WINDOW } else { 0 };
+            let power = power(&words);
+            // Where nothing came says nothing of the room.
+            if power > 1e-12 {
+                self.last.push_back((power, voiced));
+                let over = self.last.len().saturating_sub(samples(HEARD) / WINDOW);
+                self.last.drain(..over);
+            }
             ended.extend(self.cutter.take(&words, voiced));
         }
         (ended, spoken)
     }
 }
 
+/// Whether those who speak in the `last` of a sound are hardly louder than
+/// the noise around them.
+fn is_faint(last: &VecDeque<(f32, bool)>) -> bool {
+    let voiced = last.iter().filter(|(_, voiced)| *voiced).count();
+    if last.len() < samples(HEARD) / WINDOW || voiced < samples(SPOKEN) / WINDOW {
+        return false;
+    }
+    let mut powers: Vec<f32> = last.iter().map(|(power, _)| *power).collect();
+    powers.sort_by(f32::total_cmp);
+    let tenth = powers.len() / 10;
+    powers[powers.len() - 1 - tenth] < CLEAR * powers[tenth]
+}
+
+fn power(sound: &[f32]) -> f32 {
+    sound.iter().map(|sample| sample * sample).sum::<f32>() / sound.len().max(1) as f32
+}
+
 /// What writes, on whatever thread it is.
 pub struct Writing {
+    models: Models,
     recogniser: Arc<Recogniser>,
+    /// Who says what, once what it takes is downloaded, and how many voices
+    /// were heard.
+    apart: Option<Apart>,
+    voices: u32,
     you: Source,
     others: Source,
     ready: VecDeque<(Who, Stretch)>,
@@ -349,7 +405,10 @@ impl Writing {
         }
         let source = |who| Source::new(models, who).ok_or("the detector couldn't be loaded");
         Ok(Self {
+            models: models.clone(),
             recogniser: Recogniser::shared(models).ok_or("the recogniser couldn't be loaded")?,
+            apart: Apart::load(models),
+            voices: 0,
             you: source(Who::You)?,
             others: source(Who::Others)?,
             ready: VecDeque::new(),
@@ -395,27 +454,51 @@ impl Writing {
         let Some((who, Stretch { from, sound })) = self.ready.pop_front() else {
             return false;
         };
-        let text = self.recogniser.decipher(&sound);
+        let words = self.recogniser.words(&sound);
         // A hesitation is nothing to read again.
-        if worded(&text) {
+        if worded(&text(&words)) {
             let time = |samples: usize| Duration::from_secs_f64(samples as f64 / f64::from(RATE));
-            let said = Said {
-                who,
-                from: time(from),
-                to: time(from + sound.len()),
-                text,
-            };
-            self.last = self.last.max(said.to);
+            self.last = self.last.max(time(from + sound.len()));
             self.spoken = 0;
-            wrote(Wrote::Said(said));
+            for said in self.says(who, &words, &sound) {
+                wrote(Wrote::Said(Said { from: time(from) + said.from, to: time(from) + said.to, ..said }));
+            }
         }
         true
     }
 
+    /// What each of those who speak in a stretch says of its `words`, from its
+    /// beginning.
+    fn says(&mut self, who: Who, words: &[Word], sound: &[f32]) -> Vec<Said> {
+        let speakers = self.apart.as_ref().map(|apart| apart.of(sound)).unwrap_or_default();
+        let first = self.voices;
+        self.voices += speakers.len() as u32;
+        let voice = |at: usize| {
+            speakers.get(at).map(|speaker| Voice { id: first + at as u32, print: speaker.print.clone() })
+        };
+        let times: Vec<(f32, f32)> = words.iter().map(|word| (word.from, word.to)).collect();
+        let Some(turns) = apart::turns(&times, &speakers) else {
+            let to = Duration::from_secs_f64(sound.len() as f64 / f64::from(RATE));
+            return vec![Said { who, from: Duration::ZERO, to, text: text(words), voice: voice(0) }];
+        };
+        let time = |seconds: f32| Duration::from_secs_f32(seconds.max(0.0));
+        let said = turns.into_iter().map(|turn| {
+            let words = &words[turn.words];
+            let to = words.last().map_or(0.0, |word| word.to);
+            Said { who, from: time(words[0].from), to: time(to), text: text(words), voice: voice(turn.who) }
+        });
+        said.filter(|said| worded(&said.text)).collect()
+    }
+
     /// Says how it hears, when that changed, and when it is to stop.
-    fn look(&mut self, now: Duration, wrote: &dyn Fn(Wrote)) {
+    pub fn look(&mut self, now: Duration, wrote: &dyn Fn(Wrote)) {
+        if self.apart.is_none() {
+            self.apart = Apart::load(&self.models);
+        }
         let hears = if self.spoken >= samples(NO_WORDS) && self.ready.is_empty() && !self.aside {
             Hears::NoWords
+        } else if is_faint(&self.you.last) {
+            Hears::Badly
         } else if now.saturating_sub(self.others.empty_since) >= NOTHING {
             Hears::NoOthers
         } else {
@@ -444,6 +527,10 @@ impl Writing {
         }
         while self.write_next(wrote) {}
     }
+}
+
+fn text(words: &[Word]) -> String {
+    words.iter().map(|word| word.text.as_str()).collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(test)]
@@ -481,6 +568,20 @@ mod tests {
         // A click is nothing, and a short silence ends nothing.
         assert!(cut(&[(40, false), (1, true), (40, false)]).is_empty());
         assert_eq!(cut(&[(30, true), (pause - 1, false), (30, true)]).len(), 1);
+    }
+
+    #[test]
+    fn voices_that_the_room_covers_are_heard_badly() {
+        let minute = samples(HEARD) / WINDOW;
+        // Someone speaks half of the time, so many times stronger than the
+        // noise.
+        let heard = |times: f32, long: usize| -> VecDeque<(f32, bool)> {
+            (0..long).map(|at| if at % 20 < 10 { (0.001 * times, true) } else { (0.001, false) }).collect()
+        };
+        assert!(is_faint(&heard(4.0, minute)) && !is_faint(&heard(20.0, minute)));
+        assert!(!is_faint(&heard(4.0, minute / 2)), "it isn't known yet");
+        let nobody: VecDeque<(f32, bool)> = (0..minute).map(|_| (0.001, false)).collect();
+        assert!(!is_faint(&nobody));
     }
 
     #[test]

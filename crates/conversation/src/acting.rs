@@ -1,7 +1,11 @@
 //! What is said to the user, and to the agent, of what is done on the
 //! screen.
 
-use crate::talk::{Follows, QUESTION};
+use crate::{
+    guests,
+    notes::Found,
+    talk::{Follows, QUESTION},
+};
 use agents::{Ask, Message, OptionKind, Question};
 use screen::{
     access::Need,
@@ -20,13 +24,18 @@ const BESIDE: &str = "beside";
 /// The same of one that the agent sent, with the id of its request.
 const SENT: &str = "sent";
 const SURE: &str = "setting";
-/// The same of the one before notes are taken, and what the window knows it by.
-const NOTES: &str = "notes";
 /// The same of the one before the microphone is opened.
 const HEARS: &str = "hears";
 /// The same of the one before the user's voice is learnt, and what the window
 /// knows it by.
 const LEARNS: &str = "learns";
+/// The same of the one before someone else is listened to.
+const CALLS: &str = "calls";
+
+/// The same of the one of who was there, and what the window has the words
+/// that say so under.
+const NAMES: &str = "names";
+const WHO: &str = "who";
 
 /// Before what the user said, when it cut the agent in the middle of what it
 /// was doing.
@@ -55,7 +64,7 @@ pub fn woken(came: &str, task: &str) -> String {
 
 /// What the user said while the agent uses its tools, which go on.
 pub fn meanwhile(said: &str) -> String {
-    format!("<user>{said}</user>\n{MEANWHILE}")
+    format!("{}\n{MEANWHILE}", guests::told(said))
 }
 
 /// What the agent is told before what the user said, for what it `follows`.
@@ -75,21 +84,43 @@ pub fn before(follows: &Follows) -> String {
 /// What the user said, with the screen they said it before, and what there is
 /// to say `before` it. Or what nobody said, when the agent is `woken`.
 pub fn message(said: &str, seen: Done<View>, before: &str, woken: bool) -> Message {
-    let told = if woken { said.to_string() } else { format!("<user>{said}</user>") };
+    let told = if woken { said.to_string() } else { guests::told(said) };
+    let said = guests::whole(said);
     match seen {
         Ok(view) => Message {
             text: format!("{}\n{before}{told}", view.told().trim_end()),
             picture: view.picture.map(|picture| picture.bytes.clone()),
-            said: said.into(),
+            said,
         },
         Err(why) => {
             log::warn!("screen: {why}");
             Message {
                 text: format!("The screen can't be seen: {why}.\n{before}{told}"),
                 picture: None,
-                said: said.into(),
+                said,
             }
         }
+    }
+}
+
+/// What someone else said, and what there is to say `before` it. What is on
+/// the screen is the user's.
+pub fn unseen(said: &str, before: &str) -> Message {
+    Message {
+        text: format!("The screen isn't shown.\n{before}{}", guests::told(said)),
+        picture: None,
+        said: guests::whole(said),
+    }
+}
+
+/// What came of the agent's steps, for someone else who may not see the screen.
+pub fn outcome_unseen(told: String, said: Option<&str>) -> Message {
+    let came = told.split("<screen>").next().unwrap_or_default().trim();
+    let more = said.map(|said| format!("\n{}", guests::told(said))).unwrap_or_default();
+    Message {
+        text: format!("{came}\nThe screen isn't shown.{more}"),
+        picture: None,
+        said: said.map_or_else(|| format!("({came})"), guests::whole),
     }
 }
 
@@ -100,13 +131,13 @@ pub fn outcome(told: String, view: View, said: Option<&str>) -> Message {
     let came = told.split("<screen>").next().unwrap_or_default().trim();
     Message {
         said: match said {
-            Some(said) if came.is_empty() => said.into(),
-            Some(said) => format!("{said} ({came})"),
+            Some(said) if came.is_empty() => guests::whole(said),
+            Some(said) => format!("{} ({came})", guests::whole(said)),
             None if came.is_empty() => "(your steps were done)".into(),
             None => format!("({came})"),
         },
         text: match said {
-            Some(said) => format!("{}\n<user>{said}</user>", told.trim_end()),
+            Some(said) => format!("{}\n{}", told.trim_end(), guests::told(said)),
             None => told,
         },
         picture: view.picture.map(|picture| picture.bytes.clone()),
@@ -296,6 +327,56 @@ pub fn is_to_learn(question: &Question) -> bool {
     question.id == LEARNS
 }
 
+/// The question before someone who calls it, and `said` that, is listened to.
+pub fn asked_to_let_in(name: Option<&str>, said: &str, language: Language) -> (Question, Ask) {
+    let words = match name {
+        Some(name) => language.pick(format!("{name} is calling me."), format!("{name} m'appelle.")),
+        None => language.pick("Someone else is calling me.", "Quelqu'un d'autre m'appelle.").into(),
+    };
+    let why = match name {
+        Some(name) => language.pick(format!("Shall I listen to {name} too?"), format!("J'écoute aussi {name} ?")),
+        None => language.pick("Shall I listen to them too?", "J'écoute aussi cette personne ?").into(),
+    };
+    let mut ask = ask(json!({ QUESTION: format!("{words} {why}"), WHY: why }));
+    if !said.is_empty() {
+        ask.input[SAID] = json!(quoted(said, language));
+    }
+    (asks_as(json!(CALLS)), ask)
+}
+
+/// Whether `question` is that one.
+pub fn is_to_let_in(question: &Question) -> bool {
+    question.id == CALLS
+}
+
+/// The question before the screen is looked at for someone else, who `said`
+/// that.
+pub fn asked_to_look(name: Option<&str>, said: &str, language: Language) -> (Question, Ask) {
+    let who = name.unwrap_or(language.pick("Your guest", "Votre invité"));
+    let words = format!("{who} {} {}", language.pick("asks:", "demande :"), quoted(said, language));
+    let why = language.pick("I'd look at your screen. All right?", "Je regarderais votre écran. D'accord ?");
+    (own(), ask(json!({ QUESTION: format!("{words} {why}"), WHY: why })))
+}
+
+/// Who asks for what the user is asked about.
+pub fn guest_asks(name: Option<&str>, language: Language) -> String {
+    match name {
+        Some(name) => language.pick(format!("{name} asks"), format!("{name} le demande")),
+        None => language.pick("Your guest asks", "Votre invité le demande").into(),
+    }
+}
+
+/// The beginning of what was `said`, as someone's words.
+fn quoted(said: &str, language: Language) -> String {
+    const MOST: usize = 140;
+    let mut said = said.trim().to_string();
+    if let Some((cut, _)) = said.char_indices().nth(MOST) {
+        said.truncate(said[..cut].rfind(' ').unwrap_or(cut));
+        said.push('…');
+    }
+    language.pick(format!("“{said}”"), format!("« {said} »"))
+}
+
 /// The question before the microphone is opened for the first time.
 pub fn asked_to_hear(language: Language) -> (Question, Ask) {
     (asks_as(json!(HEARS)), needs(Need::Microphone, "", language))
@@ -329,18 +410,37 @@ pub fn is_sure(question: &Question) -> bool {
     question.id == SURE
 }
 
-/// The question before notes are taken for the first time.
-pub fn asked_for_notes(language: Language) -> (Question, Ask) {
-    let words = language.pick(
-        "Do the others know? What everyone says is written down.",
-        "Les autres sont-ils prévenus ? Tout ce qui se dit sera écrit.",
-    );
-    (asks_as(json!(NOTES)), ask(json!({ NOTES: true, QUESTION: words })))
+/// The question once notes are ready, of who it was that they were `found` to
+/// be from what was said: with it, the words that say so.
+pub fn asked_who(found: &[Found], language: Language) -> (Question, Ask) {
+    let names: Vec<&str> = found.iter().map(|one| one.name.as_str()).collect();
+    let names = both(&names, language);
+    let words = language.pick(format!("Was that {names}?"), format!("C'était {names} ?"));
+    let who: Vec<Value> = found
+        .iter()
+        .map(|one| json!({ "name": one.name, "asked": one.asked, "said": one.said }))
+        .collect();
+    (asks_as(json!(NAMES)), ask(json!({ QUESTION: words, WHO: who })))
 }
 
 /// Whether `question` is that one.
-pub fn is_for_notes(question: &Question) -> bool {
-    question.id == NOTES
+pub fn is_of_names(question: &Question) -> bool {
+    question.id == NAMES
+}
+
+/// Whether that is of one person only.
+pub fn asks_of_one(ask: &Ask) -> bool {
+    ask.input[WHO].as_array().is_some_and(|who| who.len() == 1)
+}
+
+/// "Lina, Tom and Marc".
+pub fn both(names: &[&str], language: Language) -> String {
+    match names {
+        [first @ .., last] if !first.is_empty() => {
+            format!("{} {} {last}", first.join(", "), language.pick("and", "et"))
+        }
+        names => names.concat(),
+    }
 }
 
 fn own() -> Question {
@@ -402,6 +502,10 @@ pub const WARNS: &str = "warns";
 /// and why, which the words of the question end with.
 pub const NEEDS: &str = "needs";
 pub const WHY: &str = "why";
+/// What someone else said, that the question is about; and who asks for what
+/// it is about, when that isn't the user.
+pub const SAID: &str = "said";
+pub const FOR: &str = "for";
 /// The one that takes the application to start again.
 pub const SCREEN: &str = "screen";
 

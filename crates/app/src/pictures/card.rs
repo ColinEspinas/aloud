@@ -4,10 +4,12 @@
 use super::film::{self, HIGH, Part, Scene, Step, Tells, WIDE, scene, sheet, step};
 use agents::Ask;
 use conversation::{
-    Status,
+    Line, Status,
     engine::{Knows, Reads, Shown},
     library::{Entry, Of},
+    notes::By,
     settings::Place,
+    talk,
     under_way::{News, Notes, Peek, Said, Stands, Then, UnderWay, What},
 };
 use fndn::Mode;
@@ -105,7 +107,10 @@ impl Goes {
     fn taken(&self) -> Shown {
         let notes = self.notes();
         let What::Notes { since } = notes.what else { unreachable!("notes") };
-        let said = |at: u64, user, text: &str| Said { at: since + Duration::from_secs(at), user, text: text.into() };
+        let said = |at: u64, user, text: &str| {
+            let by = if user { By::You } else { By::Others };
+            Said { at: since + Duration::from_secs(at), by, text: text.into() }
+        };
         Shown {
             under_way: vec![notes],
             earlier: self.earlier(),
@@ -119,10 +124,75 @@ impl Goes {
                     )),
                 ],
                 wrote: vec![self.says("chairs: rent, not buy", "chaises : louer").into()],
-                deaf: false,
+                ..Notes::default()
             }),
+            in_call: true,
             ..self.quiet()
         }
+    }
+
+    /// The same where people are around the user: it waits for its name.
+    fn room(&self) -> Shown {
+        let mut room = self.taken();
+        let What::Notes { since } = room.under_way[0].what else { unreachable!("notes") };
+        let said = |at: u64, by, text: &str| Said { at: since + Duration::from_secs(at), by, text: text.into() };
+        room.notes = Some(Notes {
+            said: vec![
+                said(698, By::Named("Lina".into()), self.says(
+                    "The chairs come on Thursday, all sixty.",
+                    "Les chaises arrivent jeudi, les soixante.",
+                )),
+                said(715, By::Maybe("Tom".into()), self.says(
+                    "Then I can set up the room that evening.",
+                    "Alors je peux installer la salle ce soir-là.",
+                )),
+                said(731, By::You, self.says("I'll have the keys by then.", "J'aurai les clés d'ici là.")),
+                said(744, By::Voice(3), self.says("And who does the lights?", "Et qui s'occupe des lumières ?")),
+            ],
+            ..Notes::default()
+        });
+        Shown { under_way: room.under_way, notes: room.notes, dozes: true, ..self.calm() }
+    }
+
+    /// What is told of who is there, a line each.
+    fn there(&self) -> Vec<(&'static str, Shown)> {
+        let notes = |does: fn(&mut Notes)| {
+            let mut room = self.room();
+            room.notes.iter_mut().for_each(does);
+            room
+        };
+        let told = |text: &str, then| Shown { news: Some(News { id: 9, text: text.into(), then }), ..self.room() };
+        vec![
+            ("room", self.room()),
+            ("room, asks who", notes(|notes| notes.asks_who = true)),
+            ("room and call", Shown { in_call: true, ..notes(|notes| notes.both = true) }),
+            ("room, far", told(
+                self.says("I don't hear everyone. Move me closer?", "Je n'entends pas tout le monde. Vous me rapprochez ?"),
+                Then::Nothing,
+            )),
+            ("room, named", told(self.says("I know Nora's voice", "Je connais la voix de Nora"), Then::Undo)),
+            ("room, theirs", told(self.says("Voice 2 is you", "Voix 2, c'est vous"), Then::Undo)),
+        ]
+    }
+
+    /// Who was there, once the notes are ready.
+    fn names(&self) -> Shown {
+        let ask = json!({
+            "question": self.says("Was that Lina and Tom?", "C'était Lina et Tom ?"),
+            "who": [
+                {
+                    "name": "Lina",
+                    "asked": self.says("Lina, can you order the chairs?", "Lina, tu peux commander les chaises ?"),
+                    "said": self.says("Yes, today.", "Oui, aujourd'hui."),
+                },
+                {
+                    "name": "Tom",
+                    "asked": self.says("And the poster, Tom?", "Et l'affiche, Tom ?"),
+                    "said": self.says("Almost done.", "Presque finie."),
+                },
+            ],
+        });
+        Shown { under_way: Vec::new(), asks_for: None, peek: None, ..self.asks(ask) }
     }
 
     fn tells(&self, text: &str, then: Then) -> Shown {
@@ -137,15 +207,6 @@ impl Goes {
         shown.asks_for = Some(1);
         shown.peek = Some(peek(1));
         shown
-    }
-
-    fn first(&self) -> Shown {
-        let question = self.says(
-            "Do the others know? What everyone says is written down.",
-            "Les autres sont-ils prévenus ? Tout ce qui se dit sera écrit.",
-        );
-        let ask = json!({ "notes": true, "question": question });
-        Shown { in_call: true, under_way: Vec::new(), asks_for: None, peek: None, ..self.asks(ask) }
     }
 
     fn sends(&self) -> Shown {
@@ -189,7 +250,7 @@ impl Goes {
             ("gone", asks(gone), None),
             ("form", self.asks(form), None),
             ("front", self.asks(front), None),
-            ("first", self.first(), None),
+            ("names", self.names(), None),
             ("writes", run, Some(words)),
         ]
     }
@@ -276,6 +337,48 @@ impl Goes {
         ]
     }
 
+    /// Someone else talks to it, from the moment they call it.
+    fn guests(&self) -> Vec<(&'static str, Shown)> {
+        let alone = |ask| Shown { under_way: Vec::new(), asks_for: None, peek: None, ..self.asks(ask) };
+        let hears = |who: &str, words: &str| {
+            let mut shown = self.calm();
+            let mut line = Line::new(talk::By::User, words);
+            (line.who, line.going) = (Some(who.into()), true);
+            (shown.view.status, shown.view.lines) = (Status::Hearing, vec![line]);
+            shown
+        };
+        let calls = json!({
+            "question": self.says(
+                "Someone else is calling me. Shall I listen to them too?",
+                "Quelqu'un d'autre m'appelle. J'écoute aussi cette personne ?",
+            ),
+            "why": self.says("Shall I listen to them too?", "J'écoute aussi cette personne ?"),
+            "said": self.says("“What's on at the cinema tonight?”", "« Qu'est-ce qui passe au cinéma ce soir ? »"),
+        });
+        let looks = json!({
+            "question": self.says(
+                "Lina asks: “Is Friday free?” I'd look at your screen. All right?",
+                "Lina demande : « Vendredi, c'est libre ? » Je regarderais votre écran. D'accord ?",
+            ),
+            "why": self.says("I'd look at your screen. All right?", "Je regarderais votre écran. D'accord ?"),
+        });
+        let sends = json!({
+            "question": self.says("Send this to Tom?", "Envoyer ceci à Tom ?"),
+            "for": self.says("Lina asks", "Lina le demande"),
+            "description": self.says("Tonight at the Lux: 18:15, 20:00 and 22:10.", "Ce soir au Lux : 18 h 15, 20 h et 22 h 10."),
+        });
+        vec![
+            ("calls", alone(calls)),
+            ("asks", hears("Lina", self.says("Is there one in English?", "Il y en a un en anglais ?"))),
+            ("names", hears(self.says("Guest", "Invité"), self.says("I'm Lina, by the way", "Au fait, je suis Lina"))),
+            ("hello", self.tells(self.says("Hello Lina", "Bonjour Lina"), Then::Undo)),
+            ("lets in", self.tells(self.says("I'm listening to Lina too", "J'écoute aussi Lina"), Then::Undo)),
+            ("lets out", self.tells(self.says("Only you, then", "Rien que vous, alors"), Then::Undo)),
+            ("looks", alone(looks)),
+            ("sends", alone(sends)),
+        ]
+    }
+
     /// They come one after the other, each answered.
     fn questioned(&self) -> (Scene, Part) {
         let (mut steps, mut at) = (vec![step(0, self.calm())], RESTS + 500);
@@ -288,7 +391,7 @@ impl Goes {
             steps.push(Step { writing, ..step(at, shown) });
             at += match name {
                 "send" | "front" => 1700,
-                "form" | "first" => 3000,
+                "form" | "first" | "names" => 3000,
                 _ => 2300,
             };
             steps.push(calm(at));
@@ -334,10 +437,11 @@ impl Goes {
         let mut busy = self.all_of_it();
         busy.view.status = Status::Working;
         busy.muted = true;
-        vec![
+        let mut all = vec![
             card("one", self.all_of_it(), "", None, 340.),
             card("one, open", open.clone(), "", Some(1), 340.),
             card("one, notes", self.taken(), "", Some(4), 340.),
+            card("one, room", self.room(), "", Some(4), 340.),
             card("one, alone", self.calm(), "", None, 130.),
             card("one, words", busy, self.says(
                 "Put the meeting of tomorrow at three, and tell everyone about it before noon please",
@@ -366,7 +470,9 @@ impl Goes {
             one("lesson", self.lesson(self.says("Add a mask", "Ajoutez un masque"), Some((2, 4)))),
             one("lesson, lost", self.lesson(self.says("Go back to Layers first", "Revenez d'abord aux calques"), None)),
             one("held", held),
-        ]
+        ];
+        all.extend(self.there().into_iter().map(|(name, shown)| one(name, shown)));
+        all
     }
 
     fn sends_scene(&self) -> Scene {
@@ -459,10 +565,9 @@ impl Goes {
                     vec![
                         step(0, self.calm()),
                         step(300, call.clone()),
-                        step(1500, self.first()),
-                        step(2800, notes),
+                        step(1500, notes),
                     ],
-                    [every(304, 40, 10), every(1504, 40, 12), every(2804, 40, 12), every(7800, 40, 14)].concat(),
+                    [every(304, 40, 10), every(1504, 40, 12), every(6500, 40, 14)].concat(),
                 ),
                 (300., 0., 440., 220.),
                 6,
@@ -494,7 +599,7 @@ impl Goes {
 
     /// From a call that begins to its notes.
     fn noted(&self) -> (Scene, Part) {
-        const TAKES: u64 = RESTS + 6700;
+        const TAKES: u64 = RESTS + 2900;
         let mut notes = self.taken();
         notes.in_call = true;
         notes.under_way[0].what = What::Notes { since: SystemTime::now() + Duration::from_millis(TAKES) };
@@ -507,7 +612,6 @@ impl Goes {
         let steps = vec![
             step(0, self.calm()),
             step(RESTS + 400, Shown { in_call: true, ..self.quiet() }),
-            step(RESTS + 2500, self.first()),
             step(TAKES, notes),
             step(TAKES + 3000, written),
             step(TAKES + 4800, ready),
@@ -572,6 +676,7 @@ pub async fn questions(folder: &Path, cx: &mut AsyncApp) -> anyhow::Result<()> {
             ("questions", goes.questions(), 3, 310.),
             ("needs", alone(goes.needs()), 2, 150.),
             ("voice", alone(goes.learnt()), 3, 170.),
+            ("guests", alone(goes.guests()), 3, 170.),
         ] {
             let mut pictures = Vec::new();
             for (name, shown, writing) in all {

@@ -373,11 +373,6 @@ impl Home {
                 self.change(|settings| *settings = own::changed(settings, &values), cx);
             }
         }
-        // Notes are taken once they have said that the others know: they
-        // aren't asked again.
-        if self.shown.notes.is_some() && !self.settings.told_others {
-            self.change(|settings| settings.told_others = true, cx);
-        }
     }
 
     /// The key, as the user's keyboard has it, when there is one and it works.

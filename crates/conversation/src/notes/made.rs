@@ -1,6 +1,7 @@
 //! The notes made of what was said, and the file they are kept in: Markdown,
 //! that a person can read and change without the application.
 
+use super::Found;
 use jiff::Zoned;
 use speech::Language;
 use std::{fmt::Write as _, time::SystemTime};
@@ -30,6 +31,9 @@ pub struct Notes {
     pub todo: Vec<Task>,
     /// What the user jotted down.
     pub wrote: Vec<String>,
+    /// The names found of those who have only a number: they aren't in the
+    /// file as such.
+    pub voices: Vec<Found>,
 }
 
 /// The headings of the file, in one language.

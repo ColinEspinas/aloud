@@ -505,6 +505,33 @@ const MORE: &[&str] = &[
     "deroule",
 ];
 
+const SAY: &[&str] = &[
+    "say it",
+    "say it out loud",
+    "say it aloud",
+    "say that out loud",
+    "say that aloud",
+    "read it out",
+    "read it out loud",
+    "read it aloud",
+    "read it to me",
+    "read it to us",
+    "read that out loud",
+    "read that aloud",
+    "dis le",
+    "dites le",
+    "dis le a voix haute",
+    "dites le a voix haute",
+    "dis le tout haut",
+    "dis ca a voix haute",
+    "lis le a voix haute",
+    "lisez le a voix haute",
+    "lis le moi",
+    "lisez le moi",
+    "lis le nous",
+    "lis ca a voix haute",
+];
+
 /// Whether the whole of `said` is one of `sentences`, but for what may be
 /// around it. With `begun`, whether it may become one.
 pub(crate) fn is_one_of(said: &str, sentences: &[&str], begun: bool) -> bool {
@@ -542,11 +569,16 @@ pub fn asks_for_more(said: &str) -> bool {
     is_one_of(&bare(said), MORE, false)
 }
 
+/// Whether all `said` asks for is to hear what is written.
+pub fn asks_to_hear(said: &str) -> bool {
+    is_one_of(&bare(said), SAY, false)
+}
+
 /// Whether `said`, that isn't whole, may still become a sentence that leaves
 /// what is written where it is.
 pub fn may_leave_it(said: &str) -> bool {
     let said = bare(said);
-    [WRITE, SPEAK, MORE]
+    [WRITE, SPEAK, MORE, SAY]
         .iter()
         .any(|sentences| is_one_of(&said, sentences, true))
 }
@@ -554,6 +586,16 @@ pub fn may_leave_it(said: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_written_is_said_when_that_is_all_they_ask() {
+        for said in ["Say it.", "Okay, say it out loud.", "Can you read it to us?", "Dis-le.", "Lis-le-moi, s'il te plaît."] {
+            assert!(asks_to_hear(said) && switches(said).is_none(), "{said}");
+        }
+        for said in ["Say it to Marc.", "Say hello.", "Dis-le à Marc.", "Read it again and fix it."] {
+            assert!(!asks_to_hear(said), "{said}");
+        }
+    }
 
     #[test]
     fn another_way_of_answering_is_asked_for_in_both_languages() {

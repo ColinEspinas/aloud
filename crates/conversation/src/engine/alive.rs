@@ -276,10 +276,11 @@ impl Running {
 
     /// One that the agent sent asks: between two sentences, unless they said yes
     /// to that already.
-    pub(super) fn sent_asks(&mut self, question: Question, ask: Ask) -> Vec<Act> {
-        if self.allows(&ask) {
-            return vec![Act::Answer(acting::of_sent(question), Answer::Allow)];
+    pub(super) fn sent_asks(&mut self, question: Question, mut ask: Ask) -> Vec<Act> {
+        if let Some(answer) = self.settles_behind(&ask) {
+            return vec![Act::Answer(acting::of_sent(question), answer)];
         }
+        self.names_guest(&mut ask, true);
         self.alive.sent.push((acting::of_sent(question), ask, false));
         Vec::new()
     }

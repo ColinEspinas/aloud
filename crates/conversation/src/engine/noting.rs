@@ -4,7 +4,7 @@
 //! Nothing is written down before the user has said once that the others
 //! know. A call that ends ends its notes, and another is another meeting.
 
-use super::*;
+use super::{room::{Asks, Room}, *};
 use crate::{
     library::Library,
     notes::{self, Taken, Taking, making, making::Making},
@@ -26,6 +26,8 @@ const TRIES: usize = 3;
 const AGAIN: Duration = Duration::from_secs(30);
 /// How long it stays told that they are ready.
 const STAYS: Duration = Duration::from_secs(20);
+/// The same when they are to be asked who was there, which comes after.
+const STAYS_BEFORE: Duration = Duration::from_secs(8);
 /// The longest it takes to make them.
 const LONGEST: Duration = Duration::from_secs(300);
 
@@ -41,6 +43,9 @@ pub enum Happened {
     Making(u64, usize, agents::Heard),
     /// The application stopped before the notes of these were made.
     Left(Vec<String>),
+    /// What tells one voice from another is being downloaded, or was.
+    Comes,
+    Came(Result<(), String>),
 }
 
 /// All the notes under way: those being taken, and those of before that are
@@ -57,19 +62,26 @@ pub struct Noting {
     pub(super) aside: bool,
     /// Those of the last time that wait for an agent to make them.
     left: Vec<String>,
+    pub(super) room: Room,
 }
 
 /// One of them.
-struct Noted {
-    id: u64,
-    since: SystemTime,
+pub(super) struct Noted {
+    pub id: u64,
+    pub since: SystemTime,
     /// The call it is of, when it is of one.
-    call: Option<Call>,
+    pub call: Option<Call>,
     /// It is still heard. What was said last is written after.
     heard: bool,
     scribe: Option<Scribe>,
-    taking: Option<Taking>,
+    pub taking: Option<Taking>,
     hears: Hears,
+    /// Whether the user is asked who is with them, and was told that someone is
+    /// too far to be heard.
+    pub asks: Asks,
+    pub told_far: bool,
+    /// When it is over, unless something is said in the room.
+    pub ends: Option<Instant>,
     deaf: Option<String>,
     /// It is over, and all of it is written.
     taken: Option<Taken>,
@@ -88,11 +100,12 @@ impl Noting {
             made: Vec::new(),
             aside: false,
             left: Vec::new(),
+            room: Room::default(),
         }
     }
 
     /// The one being taken.
-    fn heard(&mut self) -> Option<&mut Noted> {
+    pub(super) fn heard(&mut self) -> Option<&mut Noted> {
         self.all.iter_mut().find(|noted| noted.heard)
     }
 
@@ -100,7 +113,21 @@ impl Noting {
         self.all.iter_mut().find(|noted| noted.id == id)
     }
 
-    /// Whether notes are being taken: it is as quiet then as in a call.
+    /// What is written down now.
+    pub(super) fn takes_down(&mut self) -> Option<&mut Taking> {
+        self.heard()?.taking.as_mut()
+    }
+
+    pub(super) fn takes_down_now(&self) -> Option<&Taking> {
+        self.all.iter().find(|noted| noted.heard)?.taking.as_ref()
+    }
+
+    /// Where it is with asking who is there.
+    pub(super) fn asks(&self) -> Asks {
+        self.all.iter().find(|noted| noted.heard).map_or(Asks::NotYet, |noted| noted.asks)
+    }
+
+    /// Whether notes are being taken: it answers in writing then, as in a call.
     pub fn takes(&self) -> bool {
         self.all.iter().any(|noted| noted.heard)
     }
@@ -142,11 +169,16 @@ impl Noting {
     /// The meeting `id` is deleted: its notes aren't made any more.
     pub fn lets_go(&mut self, id: &str) {
         self.all.retain(|noted| noted.heard || !noted.is(id));
+        self.room.lets_go(id);
     }
 
     /// How long until something is to be looked at.
     pub fn waits(&self) -> Option<Duration> {
-        let next = self.all.iter().filter_map(|noted| noted.due).min();
+        let due = |noted: &Noted| {
+            let asks = if let Asks::Until(until) = noted.asks { Some(until) } else { None };
+            noted.due.into_iter().chain(noted.ends.into_iter().chain(asks).filter(|_| noted.heard)).min()
+        };
+        let next = self.all.iter().filter_map(due).min();
         next.map(|next| next.saturating_duration_since(Instant::now()))
     }
 }
@@ -200,39 +232,19 @@ impl Running {
     }
 
     /// Does `step` when it is about notes. What is left for the screen.
-    pub(super) fn does_notes(&mut self, step: Step, now: Instant) -> Result<Vec<Act>, Step> {
+    pub(super) fn does_notes(&mut self, step: Step) -> Result<(), Step> {
         match step {
-            Step::Notes => Ok(self.takes_notes(now)),
-            Step::Jot(text) => {
-                self.jots(&text);
-                Ok(Vec::new())
-            }
-            step => Err(step),
+            Step::Notes => self.takes_notes(),
+            Step::Jot(text) => self.jots(&text),
+            step => return Err(step),
         }
+        Ok(())
     }
 
-    /// Takes notes from now on, once the user has said that the others know.
-    pub(super) fn takes_notes(&mut self, now: Instant) -> Vec<Act> {
-        let asked = self.question.as_ref().is_some_and(|(question, _)| acting::is_for_notes(question));
-        if self.noting.takes() || asked && self.talk.asks() {
-            return Vec::new();
-        }
-        if !self.settings.told_others {
-            let (question, ask) = acting::asked_for_notes(self.words());
-            return self.asks(question, ask, now);
-        }
-        self.begins_notes();
-        Vec::new()
-    }
-
-    /// The user answered that they may be taken, or not.
-    pub(super) fn may_take_notes(&mut self, may: bool, now: Instant) {
-        self.question.take_if(|(question, _)| acting::is_for_notes(question));
-        if may {
-            // The window keeps it with the settings, once it sees them taken.
-            self.settings.told_others = true;
-            let acts = self.takes_notes(now);
-            self.act(acts);
+    /// Takes notes from now on, unless it does already.
+    pub(super) fn takes_notes(&mut self) {
+        if !self.noting.takes() {
+            self.begins_notes();
         }
     }
 
@@ -242,6 +254,7 @@ impl Running {
         let mut noted = Noted::new(id, taking.began());
         (noted.call, noted.heard, noted.taking) = (self.noting.call.clone(), true, Some(taking));
         self.noting.all.push(noted);
+        self.begins_in_the_room();
         if self.audio.is_none() {
             return;
         }
@@ -430,7 +443,11 @@ impl Running {
             noted.due = Some(Instant::now() + AGAIN * tries as u32);
             return;
         }
-        let entry = noted.taken.take().and_then(Taken::as_it_is);
+        let taken = noted.taken.take();
+        if let Some(taken) = &taken {
+            self.remembers_who(taken, Vec::new(), None);
+        }
+        let entry = taken.and_then(Taken::as_it_is);
         self.noted(id, entry);
         self.tells_notes(self.words().pick(
             "The notes couldn't be made. What was said is kept.",
@@ -447,13 +464,16 @@ impl Running {
     }
 
     fn tells_notes(&mut self, text: &str) {
-        self.has_news(text.into(), Then::Open, None, STAYS);
+        let stays = if self.noting.room.asks() { STAYS_BEFORE } else { STAYS };
+        self.has_news(text.into(), Then::Open, None, stays);
     }
 
     /// Takes in what happened to the notes.
     pub(super) fn notes_happened(&mut self, happened: Happened) {
         match happened {
             Happened::Left(left) => self.noting.left = left,
+            Happened::Comes => {}
+            Happened::Came(came) => self.apart_came(came),
             Happened::Call(call) => self.is_in(call),
             Happened::Wrote(id, wrote) => self.wrote(id, wrote),
             Happened::Deaf(id, why) => {
@@ -478,8 +498,10 @@ impl Running {
                     Some(Err(why)) => self.not_made(id, &why),
                     Some(Ok(notes)) => {
                         noted.making = None;
-                        let Some(taken) = noted.taken.take() else { return };
+                        let Some(mut taken) = noted.taken.take() else { return };
                         self.noting.made.push(taken.place());
+                        let found = taken.finds(&notes.voices);
+                        self.remembers_who(&taken, found, notes.language);
                         let entry = taken.noted(notes).unwrap_or_else(|error| {
                             log::warn!("notes: they couldn't be kept: {error}");
                             None
@@ -500,26 +522,47 @@ impl Running {
         let id = noted.id;
         if call.is_none() {
             if noted.call.is_some() {
-                self.ends_notes(id);
+                if self.stays_in_the_room() {
+                    self.hears_around(id);
+                } else {
+                    self.ends_notes(id);
+                }
             }
         } else if noted.call != call {
             // What they were in is a call from now on, or the program plays
             // from elsewhere.
             noted.call = call;
+            noted.ends = None;
+            if let Some(taking) = &mut noted.taking {
+                taking.is_in_a_call(true);
+            }
             self.hears_around(id);
         }
     }
 
-    fn wrote(&mut self, id: u64, wrote: Wrote) {
+    fn wrote(&mut self, id: u64, mut wrote: Wrote) {
+        if let Wrote::Said(said) = &mut wrote
+            && said.who == Who::You
+        {
+            let Some(text) = self.is_for_the_notes(std::mem::take(&mut said.text)) else { return };
+            said.text = text;
+        }
         let Some(noted) = self.noting.of(id) else { return };
         match wrote {
             Wrote::Ready => {}
             Wrote::Said(said) => {
+                if said.who == Who::You {
+                    noted.ends = None;
+                }
                 if let Some(Err(error)) = noted.taking.as_mut().map(|taking| taking.says(said)) {
                     log::warn!("notes: what is said isn't kept yet: {error}");
                 }
+                self.looks_at_who_is_there(Instant::now());
             }
-            Wrote::Hears(hears) => noted.hears = hears,
+            Wrote::Hears(hears) => {
+                noted.hears = hears;
+                self.hears_the_room(hears);
+            }
             Wrote::Stops(why) => {
                 log::info!("notes: over by themselves: {why:?}");
                 if noted.heard {
@@ -533,6 +576,7 @@ impl Running {
 
     /// What failed is tried again.
     pub(super) fn goes_on_noting(&mut self, now: Instant) {
+        self.goes_on_in_the_room(now);
         // Before it is ready, asking for them would be a try for nothing.
         if self.next.agent == Agent::Ready && !self.noting.left.is_empty() {
             self.makes_left();
@@ -559,6 +603,8 @@ impl Running {
         self.next.under_way.retain(|one| !matches!(one.what, What::Notes { .. }));
         self.next.notes = None;
         self.talk.noting = self.noting.takes();
+        self.talk.asks_who = self.asks_who();
+        self.talk.there = self.noting.takes_down_now().map_or_else(|| self.noting.room.there(), Taking::called);
         for noted in &self.noting.all {
             let (name, stands) = if noted.heard {
                 (words.pick("Taking notes", "Prise de notes"), Stands::Goes)
@@ -580,8 +626,8 @@ impl Running {
                     .take(SHOWN)
                     .map(|line| under_way::Said {
                         at: noted.since + line.at,
-                        user: line.who == Who::You,
-                        text: line.text.clone(),
+                        by: line.who,
+                        text: line.text,
                     })
                     .collect();
                 said.reverse();
@@ -589,6 +635,8 @@ impl Running {
                     said,
                     wrote: taking.jotted().to_vec(),
                     deaf: noted.hears == Hears::NoWords,
+                    asks_who: self.talk.asks_who,
+                    both: noted.call.is_some() && taking.is_a_room(),
                 });
             }
         }
@@ -605,6 +653,9 @@ impl Noted {
             scribe: None,
             taking: None,
             hears: Hears::Well,
+            asks: Asks::NotYet,
+            told_far: false,
+            ends: None,
             deaf: None,
             taken: None,
             making: None,

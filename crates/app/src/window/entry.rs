@@ -10,6 +10,7 @@ use crate::{home::Home, preferences::companion::Companion};
 use conversation::{
     Command,
     library::{Library, Of, Said, Who, Whole},
+    notes::By,
     under_way::Notes,
 };
 use fndn::{
@@ -50,14 +51,17 @@ const WIDEST: f32 = 760.;
 const SAYS: Duration = Duration::from_millis(1500);
 /// How far an arrow scrolls.
 const STEP: f32 = 48.;
-/// The room for who said it: "You" and "Others" fit.
-const NAMED: f32 = 48.;
+/// The room for who said it: "You" and "Others" fit, and a name that is
+/// longer has more, up to a point.
+const NAMED: (f32, f32) = (48., 120.);
 
 /// What someone said, ready to be drawn.
 struct Line {
     at: SharedString,
     who: SharedString,
     is_user: bool,
+    /// Nobody said yet that it is them.
+    maybe: bool,
     /// As it is told to a screen reader.
     told: SharedString,
     words: Vec<Block>,
@@ -122,6 +126,8 @@ pub struct Before {
     /// The line that was looked for, until it is shown.
     wanted: Option<String>,
     rows: ListState,
+    /// How many times names were changed in what is kept, when it was read.
+    renamed: u64,
     scroll: ScrollHandle,
     keys: FocusHandle,
     /// The title, while it is changed, and what ends that.
@@ -154,13 +160,14 @@ impl Before {
             let shown = &home.read(cx).shown;
             this.talks
                 .follows(shown.goes_on.as_ref().map(|entry| entry.id.as_str()));
+            let renamed = std::mem::replace(&mut this.renamed, shown.renamed) != shown.renamed;
             let all = shown.goes_on.iter().chain(&shown.earlier);
             let last = all
                 .filter(|entry| entry.id == this.id)
                 .map(|entry| entry.last)
                 .max();
-            if let (Read::Here(here), Some(last)) = (&this.read, last)
-                && here.whole.entry.last < last
+            if let Read::Here(here) = &this.read
+                && (renamed || last.is_some_and(|last| here.whole.entry.last < last))
             {
                 this.reads(cx);
             }
@@ -168,6 +175,7 @@ impl Before {
         })
         .detach();
         let companion = cx.new(|cx| Companion::new(home.clone(), 26., cx));
+        let renamed = home.read(cx).shown.renamed;
         let mut before = Self {
             home,
             library,
@@ -176,6 +184,7 @@ impl Before {
             said: false,
             wanted,
             rows: ListState::new(0, ListAlignment::Top, px(400.)),
+            renamed,
             scroll: ScrollHandle::new(),
             keys: cx.focus_handle().tab_stop(true),
             title: None,
@@ -234,6 +243,12 @@ impl Before {
             self.read = Read::Gone;
             return;
         };
+        // Its lines are cut elsewhere once names have more room.
+        if let Read::Here(was) = &self.read
+            && named(&was.said) != named(&here.said)
+        {
+            self.rows.remeasure();
+        }
         let count = here.said.len();
         // What is added to it doesn't move what is read.
         match self.rows.item_count() {
@@ -678,18 +693,7 @@ impl Before {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (here, last) = (here.clone(), here.said.len().saturating_sub(1));
-        // The names of others may be longer than "You".
-        let longest = here
-            .said
-            .iter()
-            .map(|line| line.who.chars().count())
-            .max()
-            .unwrap_or(0);
-        let named = if longest <= 6 {
-            NAMED
-        } else {
-            (longest as f32 * 7.5).min(120.)
-        };
+        let named = named(&here.said);
         let rows = list(
             self.rows.clone(),
             cx.processor(move |_, at: usize, window, cx| match here.said.get(at) {
@@ -855,26 +859,21 @@ pub fn written(notes: &Notes, l: Language, window: &mut Window, cx: &mut App) ->
         .said
         .iter()
         .map(|said| {
-            let who = if said.user {
-                Who::User
-            } else {
-                Who::Other("Others".into())
-            };
             Line::new(
                 &Said {
                     at: said.at,
-                    who,
+                    who: said.by.who(),
                     text: said.text.clone(),
                 },
                 l,
             )
         })
         .collect();
-    let last = lines.len().saturating_sub(1);
+    let (last, named) = (lines.len().saturating_sub(1), named(&lines));
     let lines: Vec<_> = lines
         .iter()
         .enumerate()
-        .map(|(at, line)| said(at, line, NAMED, at == last, window, cx))
+        .map(|(at, line)| said(at, line, named, at == last, window, cx))
         .collect();
     div()
         .id("written")
@@ -907,6 +906,12 @@ fn wrote(jotted: &str, l: Language, cx: &App) -> Option<AnyElement> {
                 .child(jotted.to_string()),
         );
     Some(part.into_any_element())
+}
+
+/// The room that the longest name among those of `lines` takes.
+fn named(lines: &[Line]) -> f32 {
+    let longest = lines.iter().map(|line| line.who.chars().count()).max().unwrap_or(0);
+    (longest as f32 * 8.).clamp(NAMED.0, NAMED.1)
 }
 
 /// What someone said, on its line: when, who, and what.
@@ -945,9 +950,15 @@ fn said(
                 .w(px(named))
                 .pr(px(tokens::SPACE_1))
                 .truncate()
-                .font_weight(FontWeight::MEDIUM)
+                .font_weight(if line.maybe {
+                    FontWeight::NORMAL
+                } else {
+                    FontWeight::MEDIUM
+                })
                 .text_color(if line.is_user {
                     colors.accent
+                } else if line.maybe {
+                    colors.ink_3
                 } else {
                     colors.ink_2
                 })
@@ -1070,6 +1081,7 @@ impl Line {
             at: at.into(),
             who: who.into(),
             is_user: said.who == Who::User,
+            maybe: matches!(By::of(&said.who), By::Maybe(_)),
             words,
         }
     }
@@ -1078,11 +1090,8 @@ impl Line {
 /// Who said it, in the user's language.
 fn name(who: &Who, l: Language) -> String {
     match who {
-        Who::User => l.pick("You", "Vous").into(),
         Who::Aloud => crate::words::NAME.into(),
-        // Those of a call that nothing tells apart.
-        Who::Other(name) if name == "Others" => l.pick("Others", "Autres").into(),
-        Who::Other(name) => name.clone(),
+        who => By::of(who).shown(l),
     }
 }
 
@@ -1199,6 +1208,29 @@ mod tests {
             "Hello\n- [ ] Zero\n- [ ] One\n- [ ] Two\n"
         );
         fs::remove_dir_all(place).expect("it is there");
+    }
+
+    #[test]
+    fn whoever_spoke_has_their_name_or_a_number_in_the_users_language() {
+        let who = [
+            Who::User,
+            Who::Other("Others".into()),
+            Who::Other("Voice 12".into()),
+            Who::Other("Lina?".into()),
+            Who::Other("Tom".into()),
+            Who::Aloud,
+        ];
+        let said = who.map(|who| (who, "Yes."));
+        let of = |l| {
+            let here = Here::new(whole(Of::Meeting, "", &said), l);
+            let maybe: Vec<bool> = here.said.iter().map(|line| line.maybe).collect();
+            assert_eq!(maybe, [false, false, false, true, false, false]);
+            assert!(here.said[0].is_user && !here.said[1].is_user);
+            assert!((NAMED.0..NAMED.1).contains(&named(&here.said)) && named(&here.said[..2]) == NAMED.0);
+            here.said.iter().map(|line| line.who.to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(of(Language::English), ["You", "Others", "Voice 12", "Lina?", "Tom", "Aloud"]);
+        assert_eq!(of(Language::French), ["Vous", "Autres", "Voix 12", "Lina?", "Tom", "Aloud"]);
     }
 
     #[test]

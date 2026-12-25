@@ -61,9 +61,15 @@ pub enum Listens {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Others {
+    /// Left alone, and the user is asked about who calls it by its name.
     #[default]
+    Ask,
     Alone,
     Heard,
+}
+
+impl Others {
+    pub const ALL: [Self; 3] = [Self::Ask, Self::Alone, Self::Heard];
 }
 
 /// Whether the user was offered to have their voice learnt.
@@ -189,8 +195,9 @@ pub struct Settings {
     pub key: String,
     /// What it never looks at: words of a window's title, or of its program.
     pub private: Vec<String>,
-    /// The user was told, once, that who is written down must know of it.
-    pub told_others: bool,
+    /// Before there was a question, all settings had `others` in them, as it
+    /// was by itself: it has another name since.
+    #[serde(rename = "near")]
     pub others: Others,
     /// Whether they were offered to have their voice learnt.
     pub learns: Offered,
@@ -239,7 +246,6 @@ impl Default for Settings {
             // The keyboard of a MacBook has no Ctrl at its right.
             key: if cfg!(target_os = "macos") { "right-option" } else { "right-ctrl" }.into(),
             private: Vec::new(),
-            told_others: false,
             others: Others::default(),
             learns: Offered::default(),
             left_alone: 0,
@@ -385,6 +391,10 @@ fn followed(mut kept: Value) -> Value {
     if settings.get("shortcut").is_some_and(|keys| keys == "") && !settings.contains_key("key") {
         settings.insert("key".into(), "".into());
     }
+    // Who had everyone listened to still has.
+    if settings.get("others").is_some_and(|others| others == "heard") && !settings.contains_key("near") {
+        settings.insert("near".into(), "heard".into());
+    }
     kept
 }
 
@@ -407,6 +417,19 @@ mod tests {
         std::fs::write(&file, r#"{ "patience": 700, "hears": "french" }"#).expect("written");
         assert_eq!(Settings::read(&file).patience, 700);
         assert_eq!(Settings::read(&file).agent(), AgentKind::ClaudeCode);
+    }
+
+    #[test]
+    fn who_calls_it_is_asked_about_unless_everyone_was_listened_to() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let file = folder.path().join("settings.json");
+        for (kept, others) in [("alone", Others::Ask), ("heard", Others::Heard)] {
+            std::fs::write(&file, format!(r#"{{ "others": "{kept}" }}"#)).expect("written");
+            assert_eq!(Settings::read(&file).others, others);
+        }
+        let settings = Settings { others: Others::Alone, ..Settings::default() };
+        settings.write(&file).expect("written");
+        assert_eq!(Settings::read(&file).others, Others::Alone);
     }
 
     #[test]

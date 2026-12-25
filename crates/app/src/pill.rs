@@ -13,7 +13,6 @@ mod approval;
 mod bar;
 mod card;
 mod escape;
-mod first;
 mod folds;
 mod landing;
 mod learns;
@@ -1553,7 +1552,6 @@ labelled("opens", language.pick("Open", "Ouvrir"), ButtonVariant::Secondary)
 legible::yes(Button::new("take-notes"), theme)
                 .label(language.pick("Take notes", "Prendre des notes"))
                 .size(ButtonSize::Sm)
-                // The first time, it asks whether the others know.
                 .on_click(on(|pill, cx| pill.home.read(cx).tell(Command::TakeNotes)))
                 .into_any_element(),
             ),
@@ -1828,7 +1826,7 @@ impl Render for Pill {
             } else {
                 ""
             };
-            face.words.says(text, show.says.unsure, now, window, cx);
+            face.words.says_of(show.says.who.as_deref(), text, show.says.unsure, now, window, cx);
             face.words
                 .shimmers(show.says.shimmers && !text.is_empty(), now);
             face.since.says(
@@ -1886,10 +1884,12 @@ impl Render for Pill {
         let ink = Ink {
             color: if show.quiet { colors.ink_2 } else { colors.ink }.into(),
             unsure: colors.ink_3.into(),
+            name: colors.ink_2.into(),
         };
         let quiet = Ink {
             color: colors.ink_3.into(),
             unsure: colors.ink_3.into(),
+            name: colors.ink_3.into(),
         };
         let mark = if writes {
             IconName::TextAa

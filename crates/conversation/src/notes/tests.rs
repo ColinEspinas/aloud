@@ -1,5 +1,6 @@
 use super::{made::*, *};
-use crate::library::Library;
+use crate::{library::Library, people::{May, People}};
+use speech::scribe::{Voice, Who};
 
 const YOU: Who = Who::You;
 const THEM: Who = Who::Others;
@@ -10,6 +11,7 @@ fn said(who: Who, from: u64, to: u64, text: &str) -> Said {
         from: Duration::from_secs(from),
         to: Duration::from_secs(to),
         text: text.into(),
+        voice: None,
     }
 }
 
@@ -22,7 +24,7 @@ fn taking() -> (tempfile::TempDir, Library, Taking) {
 }
 
 fn shown(taking: &Taking) -> Vec<String> {
-    taking.lines().map(|line| written(&clock(line.at), line)).collect()
+    taking.lines().map(|line| written(&clock(line.at), &line)).collect()
 }
 
 /// What another program would find on the disk now.
@@ -167,6 +169,7 @@ fn opening() -> Notes {
             task("Make the poster", "", ""),
         ],
         wrote: vec!["chairs: rent!".into(), "ask Tom about the lights".into()],
+        voices: Vec::new(),
     }
 }
 
@@ -297,7 +300,7 @@ fn what_the_application_stopped_in_the_middle_of_is_closed_and_its_notes_made_on
     assert_eq!(left(&library), std::slice::from_ref(&id));
 
     let mut taken = Taken::left(&library, &id, Language::English).expect("to be made");
-    assert_eq!((taken.said.len(), taken.said[1].who, taken.tries()), (2, YOU, 0));
+    assert_eq!((taken.said.len(), taken.said[1].who.clone(), taken.tries()), (2, By::You, 0));
     assert_eq!(taken.jotted, ["chairs: rent!"]);
     assert!(taken.says_something());
     taken.tried();
@@ -321,4 +324,200 @@ fn what_the_application_stopped_in_the_middle_of_is_closed_and_its_notes_made_on
 fn a_time_is_shown_as_on_a_clock() {
     let shown = |seconds| clock(Duration::from_secs(seconds));
     assert_eq!([shown(5), shown(718), shown(3725)], ["00:05", "11:58", "1:02:05"]);
+}
+
+/// Something said by the voice numbered `id`, which sounds as `at` does, for
+/// three seconds.
+fn by(who: Who, id: u32, at: usize, from: u64, text: &str) -> Said {
+    let print = crate::voice::tests::print(at, 3.0);
+    Said { voice: Some(Voice { id, print }), ..said(who, from, from + 3, text) }
+}
+
+const LINA: usize = 1;
+const TOM: usize = 2;
+const ME: usize = 9;
+
+/// The user's voice is known, and that of these.
+fn known(people: &[(&str, usize)]) -> Known {
+    let print = crate::voice::tests::print;
+    let mut all = People::default();
+    for (name, at) in people {
+        all.adds(Some(name), May::BeNamed, print(*at, 30.0), SystemTime::now());
+    }
+    Known { yours: Some(print(ME, 30.0)), people: all }
+}
+
+fn with(names: &[&str]) -> With {
+    With { names: names.iter().map(|name| name.to_string()).collect(), many: None }
+}
+
+/// Someone who calls the others by their name, and they answer.
+fn in_a_room(taking: &mut Taking) {
+    for one in [
+        by(YOU, 1, ME, 0, "Lina, can you order the chairs?"),
+        by(YOU, 2, LINA, 4, "Yes, today. All sixty of them."),
+        by(YOU, 3, TOM, 8, "I ask the town hall about the budget."),
+        by(YOU, 1, ME, 12, "Thank you both, that is all for today."),
+    ] {
+        taking.says(one).expect("kept");
+    }
+}
+
+#[test]
+fn in_a_room_those_who_are_known_have_their_name_and_the_others_a_number() {
+    let (_folder, library, mut taking) = taking();
+    taking.knows(known(&[("Lina", LINA)]));
+    in_a_room(&mut taking);
+    let who = |taking: &Taking| taking.lines().map(|line| line.who.kept()).collect::<Vec<_>>();
+    assert_eq!(who(&taking), ["You", "Lina", "Voice 2", "You"]);
+    assert!(taking.is_a_room() && taking.has_a_stranger());
+    // What the user says of it holds.
+    assert!(taking.is(2, By::Named("Marc".into())).is_some());
+    assert_eq!(who(&taking), ["You", "Lina", "Marc", "You"]);
+    assert!(!taking.has_a_stranger());
+    let said = taking.names();
+    assert_eq!((taking.is_not("Marc"), taking.is_not("Nora")), (Some(2), None));
+    assert_eq!(who(&taking), ["You", "Lina", "Voice 2", "You"]);
+    taking.names_were(said);
+    let taken = taking.ends().expect("something was said");
+    let kept: Vec<library::Who> = library.read(taken.id()).expect("kept").said.into_iter().map(|said| said.who).collect();
+    let named = |name: &str| library::Who::Other(name.into());
+    assert_eq!(kept, [library::Who::User, named("Lina"), named("Marc"), library::Who::User]);
+}
+
+#[test]
+fn whose_a_voice_is_is_settled_once_all_of_it_was_heard() {
+    let (_folder, _library, mut taking) = taking();
+    // Nobody is known. Alone, a voice near the user is theirs.
+    taking.says(by(YOU, 1, ME, 0, "Let us begin with the chairs then.")).expect("kept");
+    let who = |taking: &Taking| taking.lines().map(|line| line.who.kept()).collect::<Vec<_>>();
+    assert_eq!(who(&taking), ["You"]);
+    assert!(!taking.has_a_stranger());
+    taking.says(by(YOU, 2, LINA, 4, "Sixty of them, and no more than that.")).expect("kept");
+    assert_eq!(who(&taking), ["Voice 1", "Voice 2"]);
+    // Two words say little of whose they are.
+    let short = Said { voice: Some(Voice { id: 3, print: crate::voice::tests::print(TOM, 0.6) }), ..said(YOU, 9, 10, "Yes.") };
+    taking.says(short).expect("kept");
+    assert_eq!(who(&taking).len(), 3);
+    assert!(taking.is(1, By::You).is_some());
+    assert_eq!(who(&taking)[..2], ["You", "Voice 1"]);
+    let taken = taking.ends().expect("something was said");
+    assert_eq!(taken.voices().len(), 1);
+}
+
+#[test]
+fn in_a_call_what_is_near_is_the_user_s_unless_someone_is_beside_them() {
+    let (_folder, _library, mut taking) = taking();
+    taking.knows(known(&[("Lina", LINA)]));
+    taking.is_in_a_call(true);
+    // They have a cold, or sit back.
+    taking.says(by(YOU, 1, 5, 0, "Can you hear me well?")).expect("kept");
+    taking.says(by(THEM, 2, LINA, 4, "Yes, very well.")).expect("kept");
+    taking.says(by(THEM, 3, TOM, 8, "So do I, from here.")).expect("kept");
+    let who = |taking: &Taking| taking.lines().map(|line| line.who.kept()).collect::<Vec<_>>();
+    assert_eq!(who(&taking), ["You", "Lina", "Voice 2"]);
+    assert!(!taking.is_a_room() && !taking.has_a_stranger());
+    // What the others say comes back from the speakers.
+    taking.says(by(YOU, 4, TOM, 14, "And the budget?")).expect("kept");
+    assert_eq!(who(&taking)[3], "Voice 2");
+}
+
+#[test]
+fn the_only_one_who_isn_t_known_is_the_only_one_the_user_named_who_isn_t() {
+    let (_folder, _library, mut taking) = taking();
+    taking.knows(known(&[("Lina", LINA)]));
+    taking.with(with(&["Lina", "Tom"]));
+    in_a_room(&mut taking);
+    let who: Vec<String> = taking.lines().map(|line| line.who.kept()).collect();
+    assert_eq!(who, ["You", "Lina", "Tom?", "You"]);
+    assert!(!taking.has_a_stranger(), "they said who is there");
+    // It is asked about with what he said first, whatever the agent finds.
+    let mut taken = taking.ends().expect("something was said");
+    let found = taken.finds(&[]);
+    let tom = Found { voice: 2, name: "Tom".into(), said: "I ask the town hall about the budget.".into(), ..Found::default() };
+    assert_eq!(found, [tom]);
+}
+
+#[test]
+fn a_name_is_only_given_when_the_words_show_it_and_with_a_question_mark() {
+    let (_folder, library, mut taking) = taking();
+    taking.knows(known(&[]));
+    in_a_room(&mut taking);
+    let mut taken = taking.ends().expect("something was said");
+    let found = |voice, name: &str, asked: &str, said: &str| Found {
+        voice,
+        name: name.into(),
+        asked: asked.into(),
+        said: said.into(),
+    };
+    let asked = making::asks(&taken);
+    assert!(asked.contains("] Voice 1: Yes, today.") && asked.contains("\"voices\""), "{asked}");
+    let lina = found(1, "Lina", "Lina, can you order the chairs?", "Yes, today.");
+    let all = [
+        lina.clone(),
+        // Nobody said so.
+        found(2, "Tom", "Tom, can you ask them?", "I ask the town hall"),
+        found(2, "Marc", "Lina, can you order the chairs?", "I ask the town hall"),
+        found(2, "Lina", "Lina, can you order the chairs?", "I ask the town hall"),
+        found(7, "Nora", "", "I am Nora."),
+    ];
+    assert_eq!(taken.finds(&all), [lina]);
+    let id = taken.id().to_string();
+    let notes = Notes {
+        language: Some(Language::French),
+        title: "Les chaises".into(),
+        summary: "Voix 1 commande les chaises. Voix 10 n'est personne.".into(),
+        todo: vec![
+            Task { what: "Demander à la mairie".into(), who: "Voice 2".into(), ..Task::default() },
+            // It says who that is, though it was told not to.
+            Task { what: "Livrer les chaises".into(), who: "Voix 1 (Lina)".into(), ..Task::default() },
+            Task { what: "Payer les chaises".into(), who: "Lina".into(), ..Task::default() },
+        ],
+        ..Notes::default()
+    };
+    taken.noted(notes).expect("kept");
+    let whole = library.read(&id).expect("kept");
+    assert!(whole.notes.contains("Lina? commande les chaises. Voix 10 n'est"), "{}", whole.notes);
+    assert!(whole.notes.contains("Demander à la mairie · Voix 2"), "{}", whole.notes);
+    assert!(whole.notes.contains("Livrer les chaises · Lina?\n"), "{}", whole.notes);
+    assert!(whole.notes.contains("Payer les chaises · Lina?\n"), "{}", whole.notes);
+    assert_eq!(whole.said[1].who, library::Who::Other("Lina?".into()));
+
+    // They say yes: it is so wherever she is.
+    let (maybe, is) = (By::Maybe("Lina".into()), By::Named("Lina".into()));
+    let before = library.calls(&id, &maybe, &is, Language::French).expect("there");
+    let named = library.read(&id).expect("kept");
+    assert!(named.notes.contains("Lina commande les chaises."), "{}", named.notes);
+    assert_eq!(named.said[1].who, library::Who::Other("Lina".into()));
+    library.puts_back(&before).expect("there");
+    let back = library.read(&id).expect("kept");
+    assert_eq!((back.notes, back.said), (whole.notes, whole.said));
+}
+
+#[test]
+fn without_a_number_no_name_is_looked_for() {
+    let (_folder, _library, mut taking) = taking();
+    taking.knows(known(&[("Lina", LINA), ("Tom", TOM)]));
+    in_a_room(&mut taking);
+    let asked = making::asks(&taking.ends().expect("something was said"));
+    assert!(asked.contains("] Tom: I ask") && !asked.contains("\"voices\""), "{asked}");
+}
+
+#[test]
+fn what_is_said_to_the_application_isn_t_in_the_notes() {
+    let calls = |said: &str| ["aloud", "hey aloud", "hé aloud"].contains(&plain(said).as_str());
+    let left = |text: &str, asked: &str| without(text, asked, &calls);
+    assert_eq!(left("Aloud, what did Lina say?", "what did Lina say?").as_deref(), Some(""));
+    let both = "Thursday works. Hey Aloud, what did Lina say?";
+    assert_eq!(left(both, "what did Lina say?").as_deref(), Some("Thursday works."));
+    assert_eq!(left("Hé, Aloud ! On est combien ?", "On est combien ?").as_deref(), Some(""));
+    assert_eq!(left("Lina and Tom.", "Lina and Tom.").as_deref(), Some(""));
+    assert_eq!(left("I think so, yes.", "Yes."), None);
+    assert_eq!(left("What did Lina say?", "What did Tom say?"), None);
+    let (_folder, library, mut taking) = taking();
+    taking.says(by(YOU, 1, ME, 0, "Thursday works for all of us.")).expect("kept");
+    taking.says(by(YOU, 1, ME, 9, "Aloud, what did Lina say?")).expect("kept");
+    taking.was_for_it("what did Lina say?", calls).expect("kept");
+    assert_eq!(kept(&library, &taking), ["Thursday works for all of us."]);
+    assert_eq!(taking.ends().expect("something was said").said.len(), 1);
 }

@@ -59,7 +59,14 @@ where you look at it or stop it.
 
 "Take notes", in a call, a lecture or a video: what you and the others say is
 written down on your computer, and the sound isn't kept. When it is over, you have
-what was decided and what is to be done. Tell the others first.
+what was decided and what is to be done.
+
+In a room too: "Take notes, I'm with Lina and Tom". It tells the voices apart,
+puts a name on those it knows, and finds other names in what is said: "Was that
+Lina and Tom?" Nobody's voice is learnt without your yes. Call it by its name to
+ask it something: it answers in writing. With four people around a table,
+it is right about who said what more than eight times in ten, and less when
+someone is far from the microphone.
 
 ### It asks when it matters
 
@@ -105,6 +112,14 @@ alone what others say around you. When it isn't sure, it counts it as yours, and
 the key you hold works for anyone. "That was me", "that wasn't me", "forget my
 voice" are enough to put it right.
 
+### A friend can talk to it too
+
+When someone else calls it by its name, it asks you whether to listen to them.
+"Listen to Lina too" works as well, and "stop listening to Lina" ends it. They
+are answered as you are, but what is yours stays so: before it looks at your
+calendar, your files or your screen for them, it asks you. With Claude, nothing
+is opened for them until you say yes; other agents are only told to ask.
+
 ### Nothing to learn by heart
 
 You talk: that is all there is to it. "Speak slower", "remember that I use
@@ -128,7 +143,8 @@ goes to your agent too, as text.
 If you let it learn your voice, it keeps a print of it: a few hundred numbers, in
 a file that only your computer can read, sent nowhere. The sound isn't kept. It
 isn't a lock: a recording, or a voice close to yours, can pass, so what it asks
-before acting never relies on it.
+before acting never relies on it. The same is kept of someone you let in, and
+forgotten within the day if they have no name.
 
 ## Where it works
 

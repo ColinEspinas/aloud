@@ -1,7 +1,10 @@
 //! What the user asks of the application itself: it is done at once, and the
 //! agent never hears of it.
 
-use crate::approval::plain;
+use crate::{
+    approval::{self, Verdict, plain},
+    people,
+};
 use screen::machine::Chord;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -12,6 +15,21 @@ pub enum Asked {
     Writes(String),
     /// Something of their voice.
     Voice(Voice),
+    /// Something of who else it listens to.
+    Others(Others),
+}
+
+/// What they say of the others.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Others {
+    /// It is to listen to this one too.
+    LetsIn(String),
+    /// Not any more, or to nobody but the user.
+    LetsOut(Option<String>),
+    /// Nothing is to be left of their voice.
+    Forgets(String),
+    /// Someone else says what they are called.
+    Is(String),
 }
 
 /// What they say of their voice.
@@ -33,7 +51,153 @@ pub fn asked(said: &str) -> Option<Asked> {
     if let Some(of) = of_voice(&plain(said)) {
         return Some(Asked::Voice(of));
     }
+    if let Some(of) = of_others(&plain(said)).or_else(|| lets_in_2(said)) {
+        return Some(Asked::Others(of));
+    }
     written(said).map(|text| Asked::Writes(text.into()))
+}
+
+/// The same, of someone else: they only say who they are. The rest is for the
+/// agent, who asks the user.
+pub fn asked_by_guest(said: &str) -> Option<Asked> {
+    name_said(said).map(|name| Asked::Others(Others::Is(name)))
+}
+
+/// What someone says they are called, among other things.
+pub fn name_in(said: &str) -> Option<String> {
+    said.split([',', '.', '!', '?', ';', ':']).find_map(name_said)
+}
+
+/// Who the user says it is, when they are asked about someone, and say yes to
+/// it or nothing else.
+pub fn yes_it_is(said: &str) -> Option<String> {
+    let parts = said.split([',', '.', '!', '?', ';', ':']).filter(|part| !part.trim().is_empty());
+    let mut others = parts.filter(|part| approval::verdict(part) != Some(Verdict::Allow));
+    let one = others.next().filter(|_| others.next().is_none())?;
+    let of = plain(one);
+    let of = ["yes ", "oui "].iter().find_map(|yes| of.strip_prefix(yes)).unwrap_or(&of);
+    let named = ["it s ", "that s ", "this is ", "it is ", "c est "].iter().find_map(|is| name(of.strip_prefix(is)?))?;
+    is_written(&named, one).then_some(named)
+}
+
+/// Who the user says someone they are with is, in so many words.
+pub fn they_are(said: &str) -> Option<String> {
+    const IS: [&str; 17] = [
+        "this is ", "that s ", "it s ", "meet ", "her name is ", "his name is ", "their name is ", "she s called ",
+        "he s called ", "they re called ", "c est ", "voici ", "je te présente ", "je vous présente ", "elle s appelle ",
+        "il s appelle ", "son nom est ",
+    ];
+    let of = plain(said);
+    let of = bare(&of);
+    let named = IS.iter().find_map(|is| name(of.strip_prefix(is)?))?;
+    is_written(&named, said).then_some(named)
+}
+
+/// "Listen to Lina too", as it is often heard: "Listen to Lina 2".
+fn lets_in_2(said: &str) -> Option<Others> {
+    let of = plain(said);
+    let of = bare(&of);
+    let of = ["listen to ", "you can listen to "].iter().find_map(|listen| of.strip_prefix(listen))?;
+    let named = [" 2", " two", " to"].iter().find_map(|too| name(of.strip_suffix(too)?))?;
+    is_written(&named, said).then_some(Others::LetsIn(named))
+}
+
+/// How it is asked to listen to someone, before their name and after it.
+/// "Listen to Radiohead" is for the agent: nothing in it says "too".
+const LETS_IN: [(&str, &[&str]); 12] = [
+    ("listen to ", TOO), ("you can listen to ", TOO), ("also listen to ", &[""]), ("you can also listen to ", &[""]),
+    ("let ", &["talk to you", "talk to you too", "speak to you", "speak to you too"]),
+    ("", &["can talk to you", "can talk to you too", "can speak to you", "can speak to you too"]),
+    ("écoute aussi ", &[""]), ("écoutez aussi ", &[""]), ("écoute ", AUSSI), ("écoutez ", AUSSI),
+    ("tu peux écouter ", AUSSI),
+    ("", &["peut te parler", "peut te parler aussi", "peut aussi te parler", "peut vous parler", "peut aussi vous parler"]),
+];
+const TOO: &[&str] = &["too", "as well", "also"];
+const AUSSI: &[&str] = &["aussi", "également"];
+/// How it is asked not to any more.
+const LETS_OUT: [&str; 14] = [
+    "stop listening to ", "don t listen to ", "do not listen to ", "you can stop listening to ", "n écoute plus ",
+    "n écoutez plus ", "arrête d écouter ", "arrêtez d écouter ", "ne écoute plus ", "écoute plus ",
+    "tu peux arrêter d écouter ", "ne l écoute plus ", "don t listen any more to ", "stop hearing ",
+];
+const ONLY_ME: [&str; 16] = [
+    "only listen to me", "listen only to me", "listen to me only", "just listen to me", "listen to nobody else",
+    "listen to no one else", "stop listening to the others", "stop listening to everyone else", "only me now",
+    "n écoute que moi", "écoute que moi", "écoute seulement moi", "écoute moi seulement", "n écoutez que moi",
+    "n écoute plus les autres", "n écoute plus que moi",
+];
+const LATER: [&str; 6] = ["any more", "anymore", "now", "maintenant", "s il te plaît", "please"];
+/// What someone is to the user, before their name.
+const WHO: [&str; 18] = [
+    "my friend ", "my colleague ", "my wife ", "my husband ", "my partner ", "my brother ", "my sister ", "my mother ",
+    "my father ", "my son ", "my daughter ", "mon ami ", "mon amie ", "ma collègue ", "mon collègue ", "ma femme ",
+    "mon mari ", "ma copine ",
+];
+/// Who isn't called anything by that.
+const NO_NAME: [&str; 26] = [
+    "me", "us", "them", "her", "him", "it", "this", "that", "music", "everyone", "everybody", "the", "moi", "nous",
+    "eux", "elle", "lui", "ça", "cela", "ceci", "la", "le", "les", "tout", "my", "someone",
+];
+
+/// `said`, when it is no more than a name.
+fn name(said: &str) -> Option<String> {
+    let said = WHO.iter().find_map(|who| said.strip_prefix(who)).unwrap_or(said).trim();
+    let words: Vec<&str> = said.split(' ').collect();
+    let is_one = !said.is_empty() && words.len() <= 3 && !words.iter().any(|word| NO_NAME.contains(word));
+    people::called(said).filter(|_| is_one)
+}
+
+fn of_others(said: &str) -> Option<Others> {
+    let said = bare(said);
+    let said = LATER.iter().find_map(|later| said.strip_suffix(later)?.strip_suffix(' ')).unwrap_or(said);
+    if ONLY_ME.contains(&said) {
+        return Some(Others::LetsOut(None));
+    }
+    for (before, after) in LETS_IN {
+        let Some(rest) = said.strip_prefix(before) else { continue };
+        let named = after.iter().find_map(|after| {
+            let named = if after.is_empty() { rest } else { rest.strip_suffix(after)?.strip_suffix(' ')? };
+            name(named)
+        });
+        if let Some(named) = named {
+            return Some(Others::LetsIn(named));
+        }
+    }
+    if let Some(named) = LETS_OUT.iter().find_map(|out| name(said.strip_prefix(out)?)) {
+        return Some(Others::LetsOut(Some(named)));
+    }
+    let of = said.split_once(' ').filter(|(does, _)| FORGETS.contains(does)).map(|(_, of)| of)?;
+    let french = ["la voix de ", "la voix d "].iter().find_map(|of_whom| of.strip_prefix(of_whom));
+    let whose = french.or_else(|| of.strip_suffix(" s voice")).or_else(|| of.strip_suffix(" voice"))?;
+    name(whose).map(Others::Forgets)
+}
+
+/// The name someone says is theirs. "I'm hungry" isn't one: a name is written
+/// with a capital.
+fn name_said(said: &str) -> Option<String> {
+    const CALLED: [&str; 8] = [
+        "my name is ", "you can call me ", "call me ", "je m appelle ", "moi c est ", "appelle moi ",
+        "tu peux m appeler ", "mon nom est ",
+    ];
+    const IS: [&str; 5] = ["i m ", "i am ", "this is ", "je suis ", "c est "];
+    const FROM: [&str; 10] = [
+        "French", "English", "American", "British", "Canadian", "German", "Italian", "Spanish", "Belgian", "Swiss",
+    ];
+    const AFTER: [&str; 6] = ["by the way", "here", "too", "au fait", "aussi", "d ailleurs"];
+    let of = plain(said);
+    let of = bare(&of);
+    let of = ["hello ", "hi ", "hey ", "bonjour ", "salut ", "and ", "et "].iter().find_map(|hi| of.strip_prefix(hi)).unwrap_or(of);
+    let of = AFTER.iter().find_map(|after| of.strip_suffix(after)?.strip_suffix(' ')).unwrap_or(of);
+    if let Some(named) = CALLED.iter().find_map(|is| name(of.strip_prefix(is)?)) {
+        return Some(named);
+    }
+    let named = IS.iter().find_map(|is| name(of.strip_prefix(is)?))?;
+    (is_written(&named, said) && !FROM.contains(&named.as_str())).then_some(named)
+}
+
+/// Whether `said` has each word of `name` as it is written.
+fn is_written(name: &str, said: &str) -> bool {
+    name.split(' ').all(|word| said.split(|letter: char| !letter.is_alphanumeric()).any(|one| one == word))
 }
 
 /// How what is said of their voice is said. What they say of anyone else's is
@@ -213,6 +377,81 @@ mod tests {
             "C'est moi qui l'ai envoyé.", "Oublie ma question.", "Baisse ta voix.", "It wasn't me who broke it.",
         ] {
             assert_eq!(asked(said), None, "{said}");
+        }
+    }
+
+    #[test]
+    fn who_else_is_listened_to_is_said_in_both_languages() {
+        let lets_in = |name: &str| Others::LetsIn(name.into());
+        let lets_out = |name: &str| Others::LetsOut(Some(name.into()));
+        for (said, of) in [
+            ("Listen to Lina too.", lets_in("Lina")),
+            ("You can listen to my friend Lina too, please.", lets_in("Lina")),
+            ("Listen to Jean Marc as well.", lets_in("Jean Marc")),
+            ("Let Tom talk to you.", lets_in("Tom")),
+            ("Lina can talk to you too.", lets_in("Lina")),
+            ("Écoute aussi Lina.", lets_in("Lina")),
+            ("Tu peux écouter mon amie Éloïse aussi ?", lets_in("Éloïse")),
+            ("Lina peut te parler.", lets_in("Lina")),
+            ("Listen to Lina 2.", lets_in("Lina")),
+            ("Listen to Lina to.", lets_in("Lina")),
+            ("Stop listening to Lina.", lets_out("Lina")),
+            ("Don't listen to Tom anymore.", lets_out("Tom")),
+            ("N'écoute plus Lina, s'il te plaît.", lets_out("Lina")),
+            ("Only listen to me.", Others::LetsOut(None)),
+            ("N'écoute que moi maintenant.", Others::LetsOut(None)),
+            ("Forget Lina's voice.", Others::Forgets("Lina".into())),
+            ("Oublie la voix de Tom.", Others::Forgets("Tom".into())),
+        ] {
+            assert_eq!(asked(said), Some(Asked::Others(of)), "{said}");
+        }
+        for said in [
+            "Listen to Radiohead.", "Listen to this too.", "Listen to chapter 2.", "Listen to the last song by Lina too.", "Let me talk to you.",
+            "Écoute la radio aussi.", "Listen to me.", "Forget the voice mail.", "Can you talk to Lina?",
+            "Let Lina know that I'm late.", "I'm Lina.",
+        ] {
+            assert_eq!(asked(said), None, "{said}");
+        }
+    }
+
+    #[test]
+    fn someone_else_says_what_they_are_called() {
+        for (said, name) in [
+            ("I'm Lina, by the way.", "Lina"), ("Hi, I'm Tom.", "Tom"), ("My name is lina.", "Lina"),
+            ("Je suis Lina, au fait.", "Lina"), ("Moi c'est Tom.", "Tom"), ("Je m'appelle Jean-Marc.", "Jean Marc"),
+        ] {
+            assert_eq!(asked_by_guest(said), Some(Asked::Others(Others::Is(name.into()))), "{said}");
+        }
+        for said in [
+            "I'm hungry.", "I'm French.", "I'm on my way to Lyon.", "Je suis fatigué.", "C'est bon.", "Forget my voice.",
+            "Listen to Tom too.", "Don't look at this window.",
+        ] {
+            assert_eq!(asked_by_guest(said), None, "{said}");
+        }
+        assert_eq!(name_in("Hi, I'm Lina, what's on at the cinema?").as_deref(), Some("Lina"));
+        assert_eq!(name_in("What's on at the cinema?"), None);
+    }
+
+    #[test]
+    fn the_user_says_who_they_are_with() {
+        for said in [
+            "This is Lina.", "Meet my friend Lina!", "Her name is Lina.", "C'est Lina.", "Voici Lina.",
+            "Je te présente ma collègue Lina.", "Elle s'appelle Lina.",
+        ] {
+            assert_eq!(they_are(said).as_deref(), Some("Lina"), "{said}");
+        }
+        for said in ["This is it.", "This is fine.", "C'est bon.", "Voici la suite.", "It's Lina who told me.", "Lina."] {
+            assert_eq!(they_are(said), None, "{said}");
+        }
+    }
+
+    #[test]
+    fn who_calls_is_named_by_the_user_with_their_yes() {
+        for said in ["Yes, that's Lina.", "It's my friend Lina.", "Oui, c'est Lina !", "Yes, sure. It's Lina."] {
+            assert_eq!(yes_it_is(said).as_deref(), Some("Lina"), "{said}");
+        }
+        for said in ["Yes.", "No, it's Lina.", "Yes, that's fine.", "It's late.", "Oui, c'est bon.", "What time is it?"] {
+            assert_eq!(yes_it_is(said), None, "{said}");
         }
     }
 

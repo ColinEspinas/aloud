@@ -1,8 +1,9 @@
-//! Whose voice is heard: the user's, or someone else's near them. It is
-//! looked at while they speak, on a thread of its own: nobody waits for it.
+//! Whose voice is heard: the user's, that of someone it knows, or someone
+//! else's near them. It is looked at while they speak, on a thread of its own:
+//! nobody waits for it.
 //!
 //! What can't be told counts as the user's: it is worse not to hear them than
-//! to hear someone else.
+//! to hear someone else. Unless it sounds more like someone it knows.
 
 use crate::{
     ahead,
@@ -50,7 +51,32 @@ pub struct Yours {
     /// How much more alike than usual a voice has to be: others were taken
     /// for them.
     pub stricter: f32,
+    /// The others it knows.
+    pub others: Vec<Known>,
 }
+
+/// Someone else it knows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Known {
+    pub id: u64,
+    pub print: Print,
+    /// What they say is for it too.
+    pub heard: bool,
+    /// What their voice is known by is told of what they say.
+    pub learns: bool,
+}
+
+impl Yours {
+    /// Who else it sounds like the most, and how much.
+    fn closest(&self, print: &Print) -> Option<(&Known, f32)> {
+        let all = self.others.iter().map(|known| (known, known.print.like(print)));
+        all.max_by(|(_, one), (_, other)| one.total_cmp(other))
+    }
+}
+
+/// How much more alike to someone else it knows than to the user a word has to
+/// be, to be theirs.
+const APART: f32 = 0.1;
 
 /// Who speaks.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -62,6 +88,8 @@ pub enum Is {
     Maybe,
     /// They, as far as it can be told.
     Likely,
+    /// Someone else it knows, by their number.
+    Known(u64),
     Another,
 }
 
@@ -89,6 +117,19 @@ fn who(like: f32, seconds: f32, stricter: f32) -> Is {
         Is::Maybe
     } else {
         Is::Another
+    }
+}
+
+/// The same, among all those it knows.
+fn among(yours: &Yours, print: &Print, seconds: f32) -> Is {
+    let own = yours.print.like(print);
+    let is = who(own, seconds, yours.stricter);
+    let Some((known, like)) = yours.closest(print).filter(|(_, like)| *like > own) else { return is };
+    match who(like, seconds, 0.0) {
+        // From this little, it only isn't the user for sure.
+        Is::Likely if seconds < LEAST.as_secs_f32() => Is::Maybe,
+        Is::Them | Is::Likely => Is::Known(known.id),
+        other => other,
     }
 }
 
@@ -132,12 +173,24 @@ pub(crate) struct Over {
     pub is: Is,
     /// What their voice is known by, if it was looked at.
     pub print: Option<Print>,
+    /// Who else it sounds more like than the user, from however little.
+    pub closer: Option<Closer>,
+}
+
+/// Someone else it knows, and whether it sounds like them much more: if it
+/// doesn't, it only isn't the user's without a doubt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Closer {
+    pub to: u64,
+    pub much: bool,
 }
 
 /// What is being said, as to who says it.
 #[derive(Default)]
 struct Turn {
     is: Is,
+    /// Nobody has to be told from it: they hold the key.
+    held: bool,
     /// It is told that it may well be them from the first look on.
     soon: bool,
     /// The last of it, but for the silences: where each window of it was in
@@ -216,7 +269,7 @@ impl Whose {
     /// of others a little more often: not when that cuts anything off.
     pub fn begins(&mut self, words: &[f32], known: bool, soon: bool) {
         let told = self.yours.is_some() && self.looking.is_some() && !known;
-        self.turn = Turn { is: if told { Is::Maybe } else { Is::Them }, soon, ..Turn::default() };
+        self.turn = Turn { is: if told { Is::Maybe } else { Is::Them }, held: known, soon, ..Turn::default() };
         let before = &words[words.len().saturating_sub(samples(BEFORE))..];
         self.turn.sound = words.len() - before.len();
         for window in before.chunks(WINDOW) {
@@ -240,7 +293,7 @@ impl Whose {
 
     /// It is the user, whoever it seemed to be: they hold their key.
     pub fn is_them(&mut self) {
-        self.turn.is = Is::Them;
+        (self.turn.is, self.turn.held) = (Is::Them, true);
     }
 
     /// Takes in more of what is said, `voiced` when someone speaks in it, and
@@ -264,16 +317,18 @@ impl Whose {
         self.turn.is
     }
 
-    /// Whether it is still to be told who speaks.
+    /// Whether it is still to be told who speaks: someone who is listened to
+    /// too may go on after the user.
     fn compares(&self) -> bool {
-        self.yours.is_some() && self.turn.is != Is::Them
+        let others = |yours: &Yours| yours.others.iter().any(|known| known.heard);
+        !self.turn.held && self.yours.as_ref().is_some_and(|yours| self.turn.is != Is::Them || others(yours))
     }
 
     /// Has the last of it looked at.
     fn looks(&mut self) {
         let most = if !self.compares() {
             self.turn.long - self.turn.looked
-        } else if self.turn.is == Is::Another {
+        } else if matches!(self.turn.is, Is::Another | Is::Them) {
             samples(LAST)
         } else {
             samples(MOST)
@@ -314,10 +369,20 @@ impl Whose {
             }
             if let Some(yours) = &self.yours {
                 let seconds = long as f32 / RATE as f32;
-                self.turn.is = match who(yours.print.like(&print), seconds, yours.stricter) {
+                let of = |id| yours.others.iter().find(|known| known.id == id);
+                let sure = |id| of(id).is_some_and(|known| known.print.like(&print) >= SURE);
+                let heard = |id| of(id).is_some_and(|known| known.heard);
+                self.turn.is = match among(yours, &print, seconds) {
+                    // The user, whoever else is heard after them: but not when
+                    // that one is listened to.
+                    Is::Known(id) if self.turn.is == Is::Them && heard(id) => Is::Known(id),
+                    _ if self.turn.is == Is::Them => Is::Them,
                     // Who speaks after someone else has to be known for sure.
                     Is::Likely if self.turn.is == Is::Another => Is::Another,
+                    Is::Known(id) if self.turn.is == Is::Another && !sure(id) => Is::Another,
                     Is::Likely if seconds < LEAST.as_secs_f32() && !self.turn.soon => Is::Maybe,
+                    // It was told of from more than that.
+                    Is::Maybe if matches!(self.turn.is, Is::Known(_)) => self.turn.is,
                     is => is,
                 };
             }
@@ -335,7 +400,19 @@ impl Whose {
     pub fn ends(&mut self) -> Over {
         self.finds(Some(Instant::now() + AWAITED));
         let turn = std::mem::take(&mut self.turn);
-        Over { is: turn.is, print: Print::of_all(&turn.prints) }
+        let print = Print::of_all(&turn.prints);
+        let compared = self.yours.as_ref().filter(|_| !turn.held).zip(print.as_ref());
+        let closer = compared.and_then(|(yours, print)| {
+            let (known, like) = yours.closest(print)?;
+            let by = like - yours.print.like(print);
+            (by > 0.0).then_some(Closer { to: known.id, much: by >= APART })
+        });
+        Over { is: turn.is, print, closer }
+    }
+
+    /// Someone else it knows.
+    pub fn knows_as(&self, id: u64) -> Option<&Known> {
+        self.yours.as_ref()?.others.iter().find(|known| known.id == id)
     }
 
     /// Nothing is left of what was said.
@@ -394,7 +471,7 @@ mod tests {
     #[test]
     fn who_speaks_after_someone_else_is_known_and_since_when() {
         let mut whose = tried();
-        whose.knows(Some(Yours { print: voice(1, 30.0), stricter: 0.0 }));
+        whose.knows(Some(Yours { print: voice(1, 30.0), stricter: 0.0, others: Vec::new() }));
         whose.begins(&[2.0; WINDOW], false, true);
         assert_eq!(says(&mut whose, 2, 10), Is::Maybe);
         assert_eq!(says(&mut whose, 2, 60), Is::Another);
@@ -405,11 +482,59 @@ mod tests {
         assert_eq!(whose.ends().is, Is::Them);
     }
 
+    /// The user is 1, and it knows 2 and 3.
+    fn with_others() -> Whose {
+        let mut whose = tried();
+        let known = |at: usize| Known { id: at as u64, print: voice(at, 5.0), heard: true, learns: false };
+        whose.knows(Some(Yours { print: voice(1, 30.0), stricter: 0.0, others: vec![known(2), known(3)] }));
+        whose
+    }
+
+    #[test]
+    fn someone_it_knows_is_told_from_the_user_and_from_the_others() {
+        let mut whose = with_others();
+        for (who, is) in [(1, Is::Them), (2, Is::Known(2)), (3, Is::Known(3)), (4, Is::Another)] {
+            whose.begins(&[], false, true);
+            assert_eq!(says(&mut whose, who, 60), is);
+            let over = whose.ends();
+            let closer = matches!(is, Is::Known(_)).then_some(Closer { to: who as u64, much: true });
+            assert_eq!((over.is, over.closer), (is, closer));
+        }
+        // They speak after someone nobody knows.
+        whose.begins(&[], false, true);
+        assert_eq!(says(&mut whose, 4, 60), Is::Another);
+        assert_eq!(says(&mut whose, 3, 60), Is::Known(3));
+        // It was the user, once more is heard.
+        whose.begins(&[], false, true);
+        assert_eq!(says(&mut whose, 2, 40), Is::Known(2));
+        assert_eq!(says(&mut whose, 1, 130), Is::Them);
+        // Someone listened to goes on after them, and anyone else.
+        assert_eq!(says(&mut whose, 4, 130), Is::Them);
+        assert_eq!(says(&mut whose, 2, 130), Is::Known(2));
+        // Whoever holds the key counts as them.
+        whose.begins(&[], true, true);
+        assert_eq!(says(&mut whose, 2, 130), Is::Them);
+        assert_eq!(whose.ends().closer, None);
+    }
+
+    #[test]
+    fn a_word_is_whose_it_sounds_like_the_most() {
+        let mut whose = with_others();
+        for (who, closer) in [(1, None), (2, Some(Closer { to: 2, much: true })), (4, None)] {
+            whose.begins(&[], false, true);
+            says(&mut whose, who, 10);
+            whose.hears(&[0.0; WINDOW], false, true);
+            let over = whose.ends();
+            assert_eq!(over.closer, closer, "{who}");
+            assert!(over.is != Is::Another);
+        }
+    }
+
     #[test]
     fn who_may_well_be_the_user_is_told_from_the_first_look_unless_it_cuts_something_off() {
         for (soon, is) in [(true, Is::Likely), (false, Is::Maybe)] {
             let mut whose = tried();
-            whose.knows(Some(Yours { print: voice(1, 30.0), stricter: 0.0 }));
+            whose.knows(Some(Yours { print: voice(1, 30.0), stricter: 0.0, others: Vec::new() }));
             whose.begins(&[], false, soon);
             // Some of it sounds like them.
             let hears = |whose: &mut Whose, windows: usize| {
@@ -432,7 +557,7 @@ mod tests {
         assert!(over.is == Is::Them && print.like(&voice(2, 1.0)) > 0.99 && print.heard() > 6.0, "{print:?}");
         whose.learns(false);
         whose = tried();
-        whose.knows(Some(Yours { print: voice(1, 30.0), stricter: 0.0 }));
+        whose.knows(Some(Yours { print: voice(1, 30.0), stricter: 0.0, others: Vec::new() }));
         whose.begins(&[2.0; WINDOW], true, true);
         assert_eq!(says(&mut whose, 2, 60), Is::Them);
     }
@@ -441,7 +566,7 @@ mod tests {
     fn a_voice_that_is_known_goes_on_being_learnt() {
         let mut whose = tried();
         whose.learns(true);
-        whose.knows(Some(Yours { print: voice(1, 15.0), stricter: 0.0 }));
+        whose.knows(Some(Yours { print: voice(1, 15.0), stricter: 0.0, others: Vec::new() }));
         whose.begins(&[1.0; WINDOW], false, true);
         assert_eq!(says(&mut whose, 1, 260), Is::Them);
         whose.hears(&[0.0; WINDOW], false, true);

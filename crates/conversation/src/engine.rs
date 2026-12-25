@@ -12,6 +12,7 @@ use crate::{
     settings::{Asks, Pace, Settings, Voice},
     subtitles,
     library::{Entry, Finder, Meant},
+    people::May,
     talk::{Act, Status, Talk, View},
     under_way::{News, Notes, Peek, UnderWay},
     voice::Keeps,
@@ -52,7 +53,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-pub use voices::{Knows, Reads};
+pub use voices::{Knows, Other, Reads};
 
 /// What the window asks for.
 pub enum Command {
@@ -121,6 +122,9 @@ pub enum Command {
     LearnVoice,
     SkipSentence,
     ForgetVoice,
+    /// What someone else it knows may do, by their number, and to forget them.
+    May(u64, May),
+    ForgetSomeone(u64),
     /// What was left alone, as told in [`Shown::news`], was from the user.
     WasMe,
 }
@@ -231,6 +235,9 @@ pub struct Shown {
     pub knows: Knows,
     /// How many times what someone else said was left alone.
     pub left_alone: u64,
+    /// How many times the names in notes that are kept were changed: whoever
+    /// shows them reads them again.
+    pub renamed: u64,
 }
 
 impl Shown {
@@ -551,8 +558,9 @@ struct Running {
     looks: usize,
     /// When it was last looked at as they began to speak.
     began: Option<Instant>,
-    /// What the hearing knows the user is asked.
-    awaits: Option<(String, bool)>,
+    /// What the hearing knows the user is asked, whether an answer is taken at
+    /// once, and whether only they can give it.
+    awaits: Option<(String, bool, bool)>,
     /// How the agent was told to answer.
     told_how: instructions::Told,
     /// The user's hands are watched, for the agent to give way to them.
@@ -568,6 +576,8 @@ struct Running {
     own: own::Own,
     noting: noting::Noting,
     voices: voices::Voices,
+    /// Who else talks to it.
+    guests: guests::Guests,
     /// Whether the agent is there.
     alive: alive::Alive,
     /// How it stands with the microphone.
@@ -593,6 +603,7 @@ impl Running {
         Self {
             noting: noting::Noting::new(own.library.clone()),
             voices: voices::Voices::new(&places, &told),
+            guests: guests::Guests::default(),
             own,
             told,
             shown: Arc::default(),
@@ -700,7 +711,7 @@ impl Running {
             } else {
                 let now = Instant::now();
                 let due = self.talk.due().into_iter().chain(self.own.due()).chain(self.attends_at(now));
-                let due = due.chain(self.voices.due()).min();
+                let due = due.chain(self.voices.due()).chain(self.guests.due()).min();
                 due.map_or(longest, |due| {
                     due.saturating_duration_since(now).min(longest)
                 })
@@ -804,7 +815,7 @@ impl Running {
     /// What the user asks for with `said`, for the doer not to ask them the
     /// same again. Nothing when they want to be asked each time.
     fn request(&self, said: &str) -> Request {
-        if self.settings.asks == Asks::Always {
+        if self.settings.asks == Asks::Always || self.guests.asked() {
             return Request::default();
         }
         let follows = self.talk.follows();
@@ -828,13 +839,17 @@ impl Running {
     }
 
     /// Asks the user, one thing at a time: the others wait for their turn.
-    fn asks(&mut self, question: Question, ask: Ask, now: Instant) -> Vec<Act> {
+    fn asks(&mut self, question: Question, mut ask: Ask, now: Instant) -> Vec<Act> {
         if self.talk.asks() {
             self.waiting.push_back((question, ask));
             return Vec::new();
         }
+        let guests = self.guests.asked();
+        if guests {
+            self.names_guest(&mut ask, false);
+        }
         // They said so already, and are asked nothing.
-        if self.settings.asks != Asks::Always && self.talk.agreed_before(&question, &ask, now) {
+        if self.settings.asks != Asks::Always && !guests && self.talk.agreed_before(&question, &ask, now) {
             log::info!("asked: the user said yes just before");
             self.question = Some((question.clone(), ask));
             return vec![Act::Answer(question, Answer::Allow)];
@@ -846,6 +861,12 @@ impl Running {
     /// The user answered `question`.
     fn answered(&mut self, question: &Question, answer: Answer) {
         let asked = self.question.take_if(|(asked, _)| asked.id == question.id);
+        if self.guests.asked() {
+            if asked.is_some() {
+                self.is_answered_for_guest(answer != Answer::Deny);
+            }
+            return;
+        }
         if let Some((question, ask)) = asked
             && answer != Answer::Deny
             && !acting::is_own(&question)
@@ -861,8 +882,9 @@ impl Running {
             && let Some((question, ask)) = self.waiting.pop_front()
         {
             let own = acting::is_own(&question) || acting::is_sure(&question);
-            let acts = if !own && self.allows(&ask) {
-                vec![Act::Answer(question, Answer::Allow)]
+            let settled = if own { None } else { self.settles(&ask) };
+            let acts = if let Some(answer) = settled {
+                vec![Act::Answer(question, answer)]
             } else {
                 self.asks(question, ask, now)
             };
@@ -871,12 +893,15 @@ impl Running {
     }
 
     /// The user asks for something else, or for more of the same.
-    fn begins(&mut self, said: &str) {
+    fn begins(&mut self, said: &str, adds: bool) {
         let follows = self.talk.follows();
         let goes_on = follows.cut || follows.question.is_some();
-        self.consent.begins(said, goes_on);
-        self.request = self.request(said);
-        self.asks_from_now_on(said);
+        self.is_for(said, adds || follows.cut);
+        // Someone else's words allow nothing, and are no part of the user's.
+        let said = crate::guests::users(said);
+        self.consent.begins(&said, goes_on && !self.guests.asked());
+        self.request = self.request(&said);
+        self.asks_from_now_on(&said);
     }
 
     /// Drops what is being done on the screen.
@@ -910,7 +935,7 @@ impl Running {
                 Pace::Usual => doer::Pace::Usual,
                 Pace::Fast => doer::Pace::Fast,
             },
-            asks: self.settings.asks != Asks::Never,
+            asks: self.settings.asks != Asks::Never || self.guests.asked(),
             sharpness: match self.settings.agent() {
                 AgentKind::ClaudeCode => Sharpness::FINE,
                 _ => Sharpness::USUAL,
@@ -1203,6 +1228,7 @@ impl Running {
             // Kept until it is taken up: this program may stop before.
             resumes: self.past.clone(),
             before: self.before(),
+            gate: self.gate(),
             ..self.setup(instructions::for_agent(&self.settings, self.acting()))
         };
         self.told_how.starts(&self.settings, self.acting());
@@ -1240,14 +1266,18 @@ impl Running {
     /// Has a short answer heard as soon as it is over, while the user is asked
     /// something.
     fn tell_asked(&mut self) {
-        let awaits = self.talk.awaits();
+        // What only the user can say yes to: when it knows someone else, that
+        // one's yes is told from theirs.
+        let theirs = !self.voices.people().is_empty();
+        let awaits = self.talk.awaits().map(|(asked, at_once)| (asked, at_once, theirs));
         if awaits == self.awaits {
             return;
         }
         self.awaits.clone_from(&awaits);
-        self.hear(Listen::Asked(awaits.map(|(asked, at_once)| hearing::Asked {
+        self.hear(Listen::Asked(awaits.map(|(asked, at_once, theirs)| hearing::Asked {
             answers: Arc::new(move |said| approval::answers(said, &asked).is_some()),
             silence: if at_once { AT_ONCE } else { Duration::MAX },
+            theirs,
         })));
     }
 
@@ -1255,16 +1285,21 @@ impl Running {
         let now = Instant::now();
         let acts = match input {
             Input::Command(command) => self.command(command, now),
-            Input::Heard(Heard::Another { text, print }) => {
-                self.leaves_alone(text, print, now);
-                Vec::new()
-            }
+            Input::Heard(Heard::Another { text, print, who }) => self.leaves_alone(text, print, who, now),
             Input::Heard(Heard::Voice(print)) => {
                 self.learns_from(print);
                 Vec::new()
             }
             Input::Heard(heard) => {
                 self.attending.heard(&heard, now);
+                if let Heard::Said { text, .. } = &heard {
+                    self.is_for_it(text);
+                }
+                match &heard {
+                    Heard::Started => self.voices.by = None,
+                    Heard::By(id) => self.voices.by = Some(*id),
+                    _ => {}
+                }
                 // The user is let speak before anything else is done.
                 let hold = match heard {
                     Heard::Started => Some(true),
@@ -1289,7 +1324,11 @@ impl Running {
                     self.began = Some(now);
                 }
                 self.tell_reached();
+                let by = if let Heard::By(id) = &heard { Some(*id) } else { None };
                 let acts = self.talk.heard(heard, now);
+                if let Some(id) = by {
+                    self.is_by(id);
+                }
                 if ahead {
                     self.looks_ahead();
                 }
@@ -1502,8 +1541,8 @@ impl Running {
             }
             Event::AskedBehind(question, ask) => return self.sent_asks(question.clone(), ask.clone()),
             Event::Asked(question, ask) if self.talk.listens() => {
-                if self.allows(ask) {
-                    return vec![Act::Answer(question.clone(), Answer::Allow)];
+                if let Some(answer) = self.settles(ask) {
+                    return vec![Act::Answer(question.clone(), answer)];
                 }
                 return self.asks(question.clone(), ask.clone(), now);
             }
@@ -1554,24 +1593,30 @@ impl Running {
                     acts.extend(self.talk.agent(Event::Said(said), now));
                 }
                 Part::Do(Step::Own(step)) => {
-                    log::debug!("own: {}", Step::Own(step.clone()).told());
-                    acts.extend(self.does(step, now));
+                    let step = Step::Own(step);
+                    log::debug!("own: {}", step.told());
+                    match (self.is_not_theirs(&step), step) {
+                        (Some(why), _) => self.own.told.push(why),
+                        (None, Step::Own(step)) => acts.extend(self.does(step, now)),
+                        _ => {}
+                    }
                 }
                 Part::Do(step) => {
                     log::debug!("screen: {}", step.told());
-                    let step = match self.does_notes(step, now) {
-                        Ok(asks) => {
-                            acts.extend(asks);
-                            continue;
-                        }
-                        Err(step) => step,
-                    };
+                    if let Some(why) = self.is_not_theirs(&step) {
+                        self.own.told.push(why);
+                        continue;
+                    }
+                    let Err(step) = self.does_notes(step) else { continue };
                     // What was written before it is said while it is done.
                     acts.extend(self.talk.goes_on());
-                    self.steps += 1;
                     self.talk.at_steps(true);
-                    if let Some(doer) = &self.doer {
-                        doer.step(step);
+                    let first = self.asks_first(&step);
+                    for step in first.into_iter().chain([step]) {
+                        self.steps += 1;
+                        if let Some(doer) = &self.doer {
+                            doer.step(step);
+                        }
                     }
                 }
             }
@@ -1659,7 +1704,16 @@ impl Running {
                 Vec::new()
             }
             Of::Asks(question) => {
-                let (question, ask) = acting::asked(question, language);
+                let (question, ask) = match self.asked_for_guest(&question) {
+                    Some(Err(answer)) => {
+                        if let Some(doer) = &self.doer {
+                            doer.answer(answer);
+                        }
+                        return Vec::new();
+                    }
+                    Some(Ok(asked)) => asked,
+                    None => acting::asked(question, language),
+                };
                 self.asks(question, ask, now)
             }
             // Of steps that were stopped since.
@@ -1671,6 +1725,7 @@ impl Running {
             }
             Of::Finished(outcome) => {
                 self.finishing = false;
+                self.steps_are_over();
                 self.talk.at_steps(false);
                 if let Some(doer) = &self.doer {
                     doer.takes_up();
@@ -1684,20 +1739,24 @@ impl Running {
                     return acts;
                 }
                 if let Some((told, view)) = outcome.next {
+                    self.tells_the_yes(true);
                     let told = format!("{}{told}", self.came_of_own());
                     self.next.room = view.quiet;
                     // What the user said meanwhile comes with it.
                     let said = self.talk.joins(now);
                     if let Some(said) = &said {
-                        self.begins(said);
+                        self.begins(said, true);
                         if let Some(doer) = &self.doer {
-                            doer.join(self.request(said));
+                            doer.join(self.request.clone());
                         }
+                    }
+                    if !self.sees_for_them() {
+                        return self.send(acting::outcome_unseen(told, said.as_deref()));
                     }
                     self.gives(Some(&view));
                     return self.send(acting::outcome(told, view, said.as_deref()));
                 }
-                if let Some(message) = self.tells_own() {
+                if let Some(message) = self.tells_own().or_else(|| self.tells_the_yes(false)) {
                     return self.send(message);
                 }
                 if outcome.lost {
@@ -1776,6 +1835,7 @@ impl Running {
     fn forgets(&mut self) {
         self.told_how.forgets();
         self.own.forgets();
+        self.guests.forgets();
         self.noting.forgotten();
         if let Some(doer) = &self.doer {
             doer.forgotten();
@@ -1816,9 +1876,10 @@ impl Running {
                 first.push_str(&format!("{changed}\n\n"));
             }
             first.push_str(&self.noting.told());
+            first.push_str(&self.tells_of_guests());
             if !first.is_empty() {
                 // With the screen, the user's words are told from the rest.
-                let nobody = message.said.is_empty() || self.talk.follows().woken;
+                let nobody = message.said.is_empty() || self.talk.follows().woken || self.guests.asked();
                 let says = if acts || nobody { "" } else { "The user says: " };
                 message.text = format!("{first}{says}{}", message.text);
             }
@@ -1966,7 +2027,10 @@ impl Running {
                 self.peeks(id);
                 Vec::new()
             }
-            Command::TakeNotes => self.takes_notes(now),
+            Command::TakeNotes => {
+                self.takes_notes();
+                Vec::new()
+            }
             Command::Jot(text) => {
                 self.jots(&text);
                 Vec::new()
@@ -1985,6 +2049,14 @@ impl Running {
             }
             Command::ForgetVoice => {
                 self.forgets_voice();
+                Vec::new()
+            }
+            Command::May(id, may) => {
+                self.people_are(|people| people.may(id, may));
+                Vec::new()
+            }
+            Command::ForgetSomeone(id) => {
+                self.forgets_someone(id);
                 Vec::new()
             }
             Command::WasMe => self.was_me(false, now),
@@ -2090,10 +2162,13 @@ impl Running {
                 Vec::new()
             }
             Command::Sound(sound) => {
-                self.hear(Listen::Sound(Clean {
-                    voice: sound.clone(),
-                    words: sound,
-                }));
+                let sound = Clean { voice: sound.clone(), words: sound };
+                // As the microphone's does, while the user reads.
+                let reads = self.reads.lock().unwrap_or_else(|error| error.into_inner()).clone();
+                match reads {
+                    Some(reads) => drop(reads.send(sound)),
+                    None => self.hear(Listen::Sound(sound)),
+                }
                 Vec::new()
             }
         }
@@ -2213,11 +2288,11 @@ impl Running {
         let Some(said) = self.talk.steers(now) else {
             return Vec::new();
         };
-        self.begins(&said);
+        self.begins(&said, true);
         let steered = self
             .session
             .as_mut()
-            .map_or(Ok(false), |session| session.steer(acting::meanwhile(&said), said.clone()));
+            .map_or(Ok(false), |session| session.steer(acting::meanwhile(&said), crate::guests::whole(&said)));
         match steered {
             Ok(true) => Vec::new(),
             Ok(false) => self.talk.cuts(said, now),
@@ -2240,12 +2315,21 @@ impl Running {
                     self.question = None;
                     self.waiting.clear();
                     // What nobody said allows nothing.
-                    if !self.talk.follows().woken {
-                        self.begins(&text);
+                    if self.talk.follows().woken {
+                        self.is_for_nobody();
+                    } else {
+                        self.begins(&text, false);
                     }
                     self.puts_off_held(Instant::now());
                     self.knows_aside();
                     match &self.doer {
+                        Some(doer) if self.acting() && self.session.is_some() && self.guests.asked() => {
+                            doer.begin(self.request.clone());
+                            self.watching = true;
+                            let before = acting::before(self.talk.follows());
+                            let acts = self.send(acting::unseen(&text, &before));
+                            self.act(acts);
+                        }
                         Some(doer) if self.acting() && self.session.is_some() => {
                             // Given once the screen is seen.
                             doer.begin(self.request.clone());
@@ -2261,9 +2345,11 @@ impl Running {
                             } else {
                                 String::new()
                             };
+                            let guests = self.guests.asked();
+                            let told = if guests { crate::guests::told(&text) } else { text.clone() };
                             let acts = self.send(Message {
-                                text: format!("{before}{text}"),
-                                said: text,
+                                text: format!("{before}{told}"),
+                                said: crate::guests::whole(&text),
                                 picture: None,
                             });
                             self.act(acts);
@@ -2332,11 +2418,6 @@ impl Running {
                     self.asks_next(Instant::now());
                     Ok(())
                 }
-                Act::Answer(question, answer) if acting::is_for_notes(&question) => {
-                    self.may_take_notes(answer != Answer::Deny, Instant::now());
-                    self.asks_next(Instant::now());
-                    Ok(())
-                }
                 Act::Answer(question, answer) if acting::is_to_hear(&question) => {
                     self.may_be_heard(answer != Answer::Deny, Instant::now());
                     self.asks_next(Instant::now());
@@ -2347,7 +2428,18 @@ impl Running {
                     self.asks_next(Instant::now());
                     Ok(())
                 }
+                Act::Answer(question, answer) if acting::is_to_let_in(&question) => {
+                    self.may_come_in(answer != Answer::Deny, Instant::now());
+                    self.asks_next(Instant::now());
+                    Ok(())
+                }
+                Act::Answer(question, answer) if acting::is_of_names(&question) => {
+                    self.may_name(answer != Answer::Deny);
+                    self.asks_next(Instant::now());
+                    Ok(())
+                }
                 Act::Answer(question, answer) if acting::is_own(&question) => {
+                    self.is_answered_for_guest(answer != Answer::Deny);
                     self.is_allowed(answer != Answer::Deny);
                     if let Some(doer) = &self.doer {
                         doer.answer(answer != Answer::Deny);
@@ -2410,8 +2502,16 @@ impl Running {
                     Ok(())
                 }
                 Act::Notes(takes) => {
-                    let acts = if takes { self.takes_notes(Instant::now()) } else { self.ends_the_notes() };
-                    self.act(acts);
+                    if takes {
+                        self.takes_notes();
+                    } else {
+                        let acts = self.ends_the_notes();
+                        self.act(acts);
+                    }
+                    Ok(())
+                }
+                Act::OfVoices(said) => {
+                    self.says_of_voices(said, Instant::now());
                     Ok(())
                 }
                 Act::Writes(writes) => {
@@ -2636,9 +2736,11 @@ mod alive;
 mod allowing;
 mod attending;
 mod aside;
+mod guests;
 mod voices;
 mod lesson;
 mod noting;
+mod room;
 mod own;
 
 #[cfg(test)]

@@ -52,10 +52,9 @@ impl Tried {
         self.attends(0.);
     }
 
-    /// Notes are taken from now on: the others know.
+    /// Notes are taken from now on.
     fn takes_notes(&mut self) {
         self.running.noting.library = Library::of(self.folder.path());
-        self.running.settings.told_others = true;
         self.is_told(Command::TakeNotes);
         assert!(self.running.noting.takes());
     }
@@ -273,22 +272,24 @@ fn asked_to_wait_for_its_key_it_has_one_and_nothing_else_is_heard() {
 }
 
 #[test]
-fn while_notes_are_taken_it_is_as_quiet_as_in_a_call() {
+fn while_notes_are_taken_in_a_room_it_answers_to_its_name_and_in_a_call_it_is_quiet() {
     let (mut tried, listen) = heard_by(Listens::Always, answers);
     tried.is_told(Command::Settings(Box::new(Settings { writes: false, ..Settings::default() })));
     tried.hears("What is on today?");
     assert!(tried.running.talk.reads && tried.given().1.contains("read aloud to the user"));
-    // A lecture, or a video: there is no call.
+    // Around a table, or at a lecture: there is no call.
     tried.takes_notes();
-    assert!(tried.running.next.muted && !tried.running.talk.reads);
-    assert_eq!(told(&listen, Told::default()).deaf, Some(true));
+    assert!(!tried.running.next.muted && tried.running.next.dozes && !tried.running.talk.reads);
+    let is = told(&listen, Told::default());
+    assert!(is.deaf != Some(true) && is.called.is_some());
     tried.running.show();
     assert!(tried.running.next.is_among_others());
     tried.hears("What does he mean?");
     assert!(tried.given().1.contains("read, not heard"));
-    // A call that comes meanwhile changes nothing of it.
+    // A call that comes meanwhile has it quiet.
     tried.is_in_a_call(true);
     assert!(tried.running.next.muted);
+    assert_eq!(told(&listen, is).deaf, Some(true));
     tried.is_in_a_call(false);
     assert!(!tried.running.noting.takes() && !tried.running.next.muted && tried.running.talk.reads);
 }

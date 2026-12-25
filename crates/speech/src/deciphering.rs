@@ -70,6 +70,43 @@ pub struct Understood {
     pub sure: f32,
 }
 
+/// A word, and from when to when it is said, in seconds.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Word {
+    pub text: String,
+    pub from: f32,
+    pub to: f32,
+}
+
+/// How long the last sound of a word is taken to last.
+const SOUND: f32 = 0.16;
+
+/// The words among `tokens`, each said at the time it has. One begins where
+/// there is a space; what ends a sentence is of the word before.
+fn words(tokens: &[String], times: &[f32]) -> Vec<Word> {
+    let mut words: Vec<Word> = Vec::new();
+    for (n, token) in tokens.iter().enumerate() {
+        let at = times.get(n).copied().unwrap_or_default();
+        match words.last_mut() {
+            Some(word) if !token.starts_with(' ') => {
+                word.text.push_str(token);
+                if token.chars().any(char::is_alphanumeric) {
+                    word.to = at + SOUND;
+                }
+            }
+            before => {
+                // Two words don't overlap.
+                if let Some(before) = before {
+                    before.to = before.to.min(at).max(before.from);
+                }
+                words.push(Word { text: token.trim_start().into(), from: at, to: at + SOUND });
+            }
+        }
+    }
+    words.retain(|word| !word.text.is_empty());
+    words
+}
+
 /// The end of something said before, heard again with what is brief: it
 /// tells which language is spoken, and how.
 #[derive(Clone, Debug, PartialEq)]
@@ -215,6 +252,12 @@ impl Recogniser {
     /// The words in `sound`, at [`RATE`].
     pub fn decipher(&self, sound: &[f32]) -> String {
         self.understand(sound, None).text
+    }
+
+    /// The words in `sound`, and when each is said.
+    pub fn words(&self, sound: &[f32]) -> Vec<Word> {
+        let Some(result) = self.hear(sound) else { return Vec::new() };
+        words(&result.tokens, result.timestamps.as_deref().unwrap_or_default())
     }
 
     /// What is said in `sound`, after `earlier` when it is given.
@@ -642,6 +685,17 @@ mod tests {
     use super::*;
 
     const SECOND: usize = RATE as usize;
+
+    #[test]
+    fn a_word_is_said_from_its_first_sound_to_its_last() {
+        let tokens = [" The", " chair", "s", ".", " Yes"].map(String::from);
+        let words = super::words(&tokens, &[0.4, 0.6, 1.2, 1.3, 1.3]);
+        let texts: Vec<&str> = words.iter().map(|word| word.text.as_str()).collect();
+        assert_eq!(texts, ["The", "chairs.", "Yes"]);
+        assert_eq!((words[1].from, words[1].to, words[2].from), (0.6, 1.3, 1.3));
+        // Without their times, there are still words.
+        assert_eq!(super::words(&tokens, &[]).len(), 3);
+    }
 
     /// Each second of sound is a word: the number its samples are.
     fn words() -> Deciphering {

@@ -66,6 +66,10 @@ pub(super) enum Back {
     Goes(Option<String>, bool),
     /// What was known of their voice, if it was.
     Voice(Option<Box<crate::voice::Voice>>),
+    /// Who else it knew, and listened to.
+    People(Box<crate::people::People>),
+    /// Who was known, and the notes, before others were given a name.
+    Names(Box<super::room::Names>),
 }
 
 pub(super) struct Own {
@@ -742,6 +746,8 @@ impl Running {
             }
             Back::Remembers(lines) => self.corrects(&lines),
             Back::Voice(before) => self.voice_was(before.map(|voice| *voice)),
+            Back::People(before) => self.people_were(*before),
+            Back::Names(before) => self.names_were(*before),
             Back::Replaced(replaced) => {
                 if let Some(doer) = &self.doer {
                     doer.put_back(replaced);

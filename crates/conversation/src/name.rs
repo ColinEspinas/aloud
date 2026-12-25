@@ -154,6 +154,13 @@ impl Sound {
     }
 }
 
+/// Whether one of these names may have been heard for the other: "Lena" for
+/// Lina.
+pub fn sound_alike(one: &str, other: &str) -> bool {
+    let (one, other) = (Sound::of(one), Sound::of(other));
+    one != Sound::of("") && (one.may_be(&other) || other.may_be(&one))
+}
+
 /// A word that was heard, and whether a mark parts it from the next.
 struct Word<'a> {
     text: &'a str,

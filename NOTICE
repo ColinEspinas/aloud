@@ -83,6 +83,11 @@ LibriSpeech and of the AMI Meeting Corpus, all under CC BY 4.0
 https://www.openslr.org/94 and https://groups.inf.ed.ac.uk/ami/corpus/. Each is
 that of 50 people or more, and no recording is part of this repository.
 
+Segmentation 3.0, Copyright (c) 2022 CNRS, made for pyannote.audio, tells when
+each of several people speaks, for the notes of a meeting. It is MIT licensed:
+https://huggingface.co/pyannote/segmentation-3.0. It is downloaded as exported
+to ONNX by the authors of sherpa-onnx, the first time notes are taken.
+
 Supertonic 3, Copyright (c) 2026 Supertone Inc., says the answers. Its weights
 are under the BigScience Open RAIL-M license, whose use restrictions
 (paragraph 5 and Attachment A) apply to everyone who uses them: among others,

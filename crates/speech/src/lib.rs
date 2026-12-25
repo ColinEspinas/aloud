@@ -12,6 +12,7 @@
 //! - [`deciphering`] finds the words in it, while the user speaks;
 //! - [`prints`] is what a voice is known by, and [`whose`] tells the user's
 //!   from the others' with it, as they speak;
+//! - [`apart`] tells who says what in a sound that has several people in it;
 //! - [`learning`] learns the user's from sentences they read aloud;
 //! - [`ending`] tells a sentence from the beginning of one, for the user not
 //!   to be cut while they look for a word;
@@ -28,6 +29,7 @@
 #![cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 
 mod ahead;
+pub mod apart;
 pub mod audio;
 pub mod calls;
 pub mod computer;

@@ -89,6 +89,12 @@ impl Print {
         Self::new(numbers.collect(), self.heard + other.heard).unwrap_or_else(|| self.clone())
     }
 
+    /// The same, as if it were made from `heard` seconds.
+    #[cfg(test)]
+    pub(crate) fn lasting(&self, heard: f32) -> Self {
+        Self { numbers: self.numbers.clone(), heard }
+    }
+
     pub fn to_bytes(&self) -> Vec<u8> {
         [self.heard].iter().chain(&self.numbers).flat_map(|number| number.to_le_bytes()).collect()
     }

@@ -2,7 +2,7 @@
 //! its two answers are the first line, always in the same place, and what
 //! there is to read before answering unfolds under it.
 
-use super::{Pill, bar, card::Pops, first, learns, one::tall};
+use super::{Pill, bar, card::Pops, learns, one::tall};
 use crate::{legible, words};
 use agents::{Answer, Ask};
 use conversation::{Command, Settings, engine::Shown, talk::QUESTION, under_way::Peek};
@@ -27,23 +27,25 @@ const MOST: usize = 20_000;
 const UNREAD: Duration = Duration::from_millis(400);
 
 /// What is given with a question whose answers have other words: a window is to
-/// be brought to the front, or notes to be taken for the first time.
+/// be brought to the front.
 const FRONT: &str = "front";
-const NOTES: &str = "notes";
 /// The user's voice may be learnt: what downloads meanwhile is under it.
 const LEARNS: &str = "learns";
 /// What it is for, which the words said out loud end with.
 const WHY: &str = "why";
+/// What someone else said, that it is about; and who asks for it, when that
+/// isn't the user.
+const SAID: &str = "said";
+const FOR: &str = "for";
+/// Who is asked about, with the words that say it was them.
+const WHO: &str = "who";
+/// The room for a name before these words, and for a long one.
+const NAMED: (f32, f32) = (44., 92.);
 
 /// The picture of the window it is about, at the most.
 pub const PICTURE: (f32, f32) = (bar::ONE - bar::TO_WORDS - AFTER, 132.);
 /// What is left at the right of what there is to read.
 const AFTER: f32 = 10.;
-
-/// Whether it is asked if notes may be taken.
-pub fn is_for_notes(shown: &Shown) -> bool {
-    shown.view.asked.as_ref().is_some_and(|(ask, _)| ask.input.get(NOTES).is_some())
-}
 
 /// What the tool is given that the user is to read: the command as it will
 /// be run, or what it is about.
@@ -109,6 +111,28 @@ fn deletes(line: &str) -> bool {
     })
 }
 
+/// Why someone may be called that: what they were asked by name, and what they
+/// answered.
+#[derive(Clone, Debug, PartialEq)]
+struct Clue {
+    name: String,
+    said: String,
+}
+
+/// Those of what is asked, when it is about who spoke.
+fn clues(input: &Value, language: Language) -> Vec<Clue> {
+    let quoted = |words: &str| match language {
+        Language::English => format!("“{words}”"),
+        Language::French => format!("«\u{a0}{words}\u{a0}»"),
+    };
+    let of = |one: &Value| {
+        let given = |name: &str| one.get(name).and_then(Value::as_str).map(str::trim).filter(|words| !words.is_empty());
+        let said: Vec<String> = [given("asked"), given("said")].into_iter().flatten().map(quoted).collect();
+        Some(Clue { name: given("name")?.into(), said: said.join(" ") })
+    };
+    input.get(WHO).and_then(Value::as_array).into_iter().flatten().filter_map(of).collect()
+}
+
 /// What is asked.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Approval {
@@ -116,6 +140,7 @@ pub struct Approval {
     /// A sentence about it.
     text: Option<String>,
     detail: Option<String>,
+    clues: Vec<Clue>,
     /// It can't be undone.
     gone: bool,
     /// It can be allowed for good.
@@ -142,13 +167,20 @@ impl Approval {
     /// too, which its two buttons say to the others.
     pub fn read(&self, language: Language) -> String {
         let gone = self.gone.then(|| cant_be_undone(language));
-        let parts = [Some(self.title.as_str()), self.text.as_deref(), self.detail.as_deref(), gone, Some(&self.who)];
-        parts.into_iter().flatten().collect::<Vec<_>>().join("\n")
+        let clues: Vec<String> = self.clues.iter().map(|clue| format!("{}: {}", clue.name, clue.said)).collect();
+        let parts = [Some(self.title.as_str()), self.text.as_deref(), self.detail.as_deref()];
+        let parts = parts.into_iter().chain(clues.iter().map(|clue| Some(clue.as_str()))).chain([gone, Some(&self.who)]);
+        parts.flatten().collect::<Vec<_>>().join("\n")
     }
 
     /// What there is to read before answering.
     fn reads(&self) -> bool {
-        self.text.is_some() || self.detail.is_some() || self.peek.is_some() || self.gone || self.leaves()
+        self.text.is_some()
+            || self.detail.is_some()
+            || !self.clues.is_empty()
+            || self.peek.is_some()
+            || self.gone
+            || self.leaves()
     }
 
     /// Whether there is something else to press than its answers.
@@ -171,14 +203,12 @@ impl Approval {
                 let title = language.pick("Bring the window to the front?", "Mettre la fenêtre devant ?");
                 (title.to_string(), None)
             }
-            (Some(question), _) if ask.input.get(NOTES).is_some() => {
-                let (title, text) = first::says(question, agent, language);
-                (title, Some(text))
-            }
             (Some(question), _) if given(WHY).is_some() => {
                 let why = given(WHY).unwrap_or_default();
                 let title = question.strip_suffix(why).unwrap_or(question);
-                (title.trim_end().to_string(), Some(why.to_string()))
+                let text = given(SAID).map_or(why.to_string(), |said| format!("{said} {why}"));
+                // As a title is written.
+                (title.trim_end().trim_end_matches('.').to_string(), Some(text))
             }
             (Some(question), _) => {
                 (question.to_string(), what.filter(|what| *what != question).map(String::from).or(name))
@@ -192,6 +222,10 @@ impl Approval {
                 let tool = words::tool(&ask.tool);
                 (asked(&tool, language), what.filter(|what| *what != tool).map(String::from).or(name))
             }
+        };
+        let title = match given(FOR) {
+            Some(guest) => format!("{title} {guest}"),
+            None => title,
         };
         let who = match (settings.approves_aloud && !shown.muted, language) {
             (true, Language::English) => format!("{agent} is asking. You can say yes or no."),
@@ -210,6 +244,7 @@ impl Approval {
             title: title.replace(" ?", "\u{a0}?"),
             text,
             detail: detail(&ask.input),
+            clues: clues(&ask.input, language),
             lasting: *lasting,
             waits: front,
             by,
@@ -321,6 +356,17 @@ impl Pill {
             .line_height(px(19.5))
             .when_some(asked.text.clone(), |all, text| {
                 all.child(pops.part(next(), div().text_color(colors.ink_2).child(text)))
+            })
+            .when(!asked.clues.is_empty(), |all| {
+                let longest = asked.clues.iter().map(|clue| clue.name.chars().count()).max().unwrap_or(0);
+                let named = (longest as f32 * 7.5).clamp(NAMED.0, NAMED.1);
+                let clues = asked.clues.iter().map(|clue| {
+                    let name = div().flex_none().w(px(named)).pr(px(tokens::SPACE_1)).truncate();
+                    let name = name.font_weight(FontWeight::MEDIUM).child(clue.name.clone());
+                    let said = div().flex_1().min_w_0().line_clamp(3).text_color(colors.ink_2).child(clue.said.clone());
+                    div().flex().child(name).child(said)
+                });
+                all.child(pops.part(next(), div().flex().flex_col().gap(px(tokens::SPACE_1)).children(clues)))
             })
             .when_some(asked.detail.clone(), |all, detail| {
                 let reading = &self.reading;
@@ -443,6 +489,22 @@ mod tests {
     }
 
     #[test]
+    fn who_calls_and_who_asks_is_said() {
+        let calls = json!({
+            QUESTION: "Lina is calling me. Shall I listen to Lina too?",
+            WHY: "Shall I listen to Lina too?",
+            SAID: "“What time is it?”",
+        });
+        let calls = of(ask(calls), Language::English);
+        assert_eq!(calls.title, "Lina is calling me");
+        assert_eq!(calls.text.as_deref(), Some("“What time is it?” Shall I listen to Lina too?"));
+        let sends = json!({ QUESTION: "Send this to Tom?", FOR: "Lina asks" });
+        assert_eq!(of(ask(sends), Language::English).title, "Send this to Tom? Lina asks");
+        let runs = json!({ "command": "dir", "description": "Lister les fichiers", FOR: "Lina le demande" });
+        assert_eq!(of(ask(runs), Language::French).title, "Lister les fichiers\u{a0}? Lina le demande");
+    }
+
+    #[test]
     fn whatever_is_asked_is_a_question() {
         let run = |what: &str| ask(json!({ "command": "cargo test", "description": what }));
         let edit = Ask { tool: "Write `notes.md`".into(), ..ask(json!({ "file_path": "/home/me/notes.md" })) };
@@ -459,15 +521,27 @@ mod tests {
         // What there is to read is under it.
         let runs = of(run("Run the tests"), Language::English);
         assert_eq!((runs.detail.as_deref(), runs.text), (Some("cargo test"), None));
-        // The rest of what is said out loud too, before notes are taken.
-        let notes = json!({ NOTES: true, QUESTION: "Do the others know? All is written down." });
-        let notes = of(ask(notes), Language::English);
-        assert_eq!(notes.title, "Do the others know?");
-        assert!(notes.text.is_some_and(|text| text.starts_with("All is written down. ")));
-        // And before the system asks for the same.
+        // The rest of what is said out loud too, before the system asks for
+        // the same.
         let needs = json!({ "needs": "screen", WHY: "macOS will reopen Aloud.", QUESTION: "Can I see your screen? macOS will reopen Aloud." });
         let needs = of(ask(needs), Language::English);
         assert_eq!((needs.title.as_str(), needs.text.as_deref()), ("Can I see your screen?", Some("macOS will reopen Aloud.")));
+    }
+
+    #[test]
+    fn who_it_was_is_asked_with_the_words_that_say_so() {
+        let input = json!({ QUESTION: "Was that Lina and Tom?", WHO: [
+            { "name": "Lina", "asked": "Lina, can you order the chairs?", "said": "Yes, today." },
+            // They said it themselves.
+            { "name": "Tom", "asked": "", "said": "This is Tom." },
+        ] });
+        let asks = of(ask(input.clone()), Language::English);
+        assert_eq!(asks.title, "Was that Lina and Tom?");
+        assert!(asks.reads() && !asks.gone && !asks.leaves());
+        let read = asks.read(Language::English);
+        assert!(read.contains("\nLina: “Lina, can you order the chairs?” “Yes, today.”\nTom: “This is Tom.”\n"), "{read}");
+        assert_eq!(of(ask(input), Language::French).clues[1].said, "«\u{a0}This is Tom.\u{a0}»");
+        assert!(clues(&json!({ WHO: "nobody" }), Language::English).is_empty());
     }
 
     #[test]

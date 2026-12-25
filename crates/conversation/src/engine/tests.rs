@@ -14,7 +14,9 @@ mod alive;
 mod allowing;
 mod attending;
 mod aside;
+mod guests;
 mod lesson;
+mod room;
 mod voices;
 mod waiting;
 

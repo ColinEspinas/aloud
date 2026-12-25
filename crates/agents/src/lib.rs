@@ -10,6 +10,7 @@
 //! that answers as the real ones do.
 
 pub mod acp;
+mod gate;
 pub mod install;
 mod life;
 mod memory;
@@ -32,6 +33,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+pub use gate::Gate;
 pub use process::{Heard, Launch, Process, Runner, System};
 pub use said::Said;
 
@@ -278,6 +280,8 @@ pub struct Setup {
     /// What was said before, told with the first message of a new one: this
     /// agent wasn't there, or remembers none of it.
     pub before: String,
+    /// Has it ask before its tools, when it has to.
+    pub gate: Option<Gate>,
 }
 
 /// A conversation to take up again: which one, and what is to be known of it

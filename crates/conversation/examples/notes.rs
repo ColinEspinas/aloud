@@ -2,18 +2,21 @@
 //!
 //! `cargo run -p conversation --example notes -- <agents folder> <empty folder> <said.json> [jotted]...`
 //!
-//! The file is what `speech`'s example `meeting` writes. The agent is the
-//! smallest, in a conversation that nothing shows.
+//! The file is what `speech`'s examples `meeting` and `around` write. With
+//! `+Lina,Tom` among what is jotted down, they are said to be there. The agent
+//! is the smallest, in a conversation that nothing shows, and is refused all
+//! that it asks for.
 
 use agents::{AgentKind, Session, Setup, System};
 use conversation::{
     library::Library,
-    notes::{Taking, making, making::Making},
+    notes::{Taking, making, making::Making, saying::With},
 };
 use futures::{StreamExt as _, executor::block_on};
 use speech::{
     Language,
-    scribe::{Said, Who},
+    prints::Print,
+    scribe::{Said, Voice, Who},
 };
 use std::time::{Duration, Instant};
 
@@ -29,14 +32,27 @@ fn main() {
     for one in &said {
         let at = |name: &str| Duration::from_secs_f64(one[name].as_f64().expect("a time"));
         let who = if one["source"] == "You" { Who::You } else { Who::Others };
+        // What `around` hears is near the microphone.
+        let who = if one["source"].is_null() { Who::You } else { who };
         let text = one["text"].as_str().expect("words").into();
-        taking.says(Said { who, from: at("from"), to: at("to"), text }).expect("kept");
+        let numbers = one["voice"]["print"].as_array().map(|all| all.iter().filter_map(|of| of.as_f64()));
+        let voice = numbers.and_then(|numbers| {
+            let bytes: Vec<u8> = numbers.flat_map(|number| (number as f32).to_le_bytes()).collect();
+            Some(Voice { id: one["voice"]["id"].as_u64()? as u32, print: Print::from_bytes(&bytes)? })
+        });
+        taking.says(Said { who, from: at("from"), to: at("to"), text, voice }).expect("kept");
     }
     for one in jotted {
-        taking.jots(one).expect("kept");
+        match one.strip_prefix('+') {
+            Some(names) => {
+                let names = names.split(',').map(String::from).collect();
+                taking.with(With { names, many: None });
+            }
+            None => taking.jots(one).expect("kept"),
+        }
     }
     let lines = taking.lines().count();
-    let taken = taking.ends().expect("something was said");
+    let mut taken = taking.ends().expect("something was said");
 
     agents::installed_in(installed.into());
     let kind = AgentKind::ClaudeCode;
@@ -61,6 +77,12 @@ fn main() {
     println!("== {file}: {} said, {lines} lines, {:.1?}", said.len(), asked.elapsed());
     match made {
         Ok(notes) => {
+            for one in &notes.voices {
+                println!("told: {one:?}");
+            }
+            for one in taken.finds(&notes.voices) {
+                println!("kept: {one:?}");
+            }
             let place = taken.place();
             taken.noted(notes).expect("kept");
             println!("{}", std::fs::read_to_string(place.join("notes.md")).expect("the notes"));
