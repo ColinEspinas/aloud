@@ -25,6 +25,7 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$program" "$app/Contents/MacOS/aloud"
 cp "$root/LICENSE" "$root/NOTICE" "$app/Contents/Resources/"
+cp "$root/licenses/Apache-2.0.txt" "$app/Contents/Resources/LICENSE-Apache-2.0.txt"
 # What makes the voices of a graphics card goes with it when it was built, with
 # scripts/build-natural-macos.sh: without it they are not offered. Beside the
 # program, where only programs may be: its licenses are with the others.
@@ -46,6 +47,8 @@ for side in 16 32 128 256 512; do
 done
 iconutil -c icns "$icons" -o "$app/Contents/Resources/Aloud.icns"
 rm -rf "$(dirname "$icons")"
+# It is in the menu bar, and in the Dock only while one of its windows is
+# opened: it says so itself then (LSUIElement).
 # Without a word on the microphone, macOS ends an application that opens it.
 # Before 14.2 it wouldn't start: what opens the microphone (cpal) asks the
 # system for a call that isn't there (AudioHardwareCreateProcessTap).
@@ -79,6 +82,8 @@ cat > "$app/Contents/Info.plist" <<EOF
         <string>en</string>
         <string>fr</string>
     </array>
+    <key>LSUIElement</key>
+    <true/>
     <key>LSMinimumSystemVersion</key>
     <string>14.2</string>
     <key>NSHighResolutionCapable</key>

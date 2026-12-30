@@ -433,8 +433,7 @@ impl Home {
         }
     }
 
-    /// The user started the application again, or pressed its picture in the
-    /// Dock: a pill that was put away comes back, one that is there takes the
+    /// The user started the application again: a pill that was put away comes back, one that is there takes the
     /// keyboard. That is how it is reached without a mouse.
     pub fn is_called(&mut self, cx: &mut Context<Self>) {
         if self.hidden || self.leaves.is_some() {

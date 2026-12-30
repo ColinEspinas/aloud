@@ -16,6 +16,8 @@ mod ball;
 mod choice;
 mod dot;
 mod home;
+#[cfg(any(windows, target_os = "macos"))]
+mod icon;
 mod legible;
 #[cfg(target_os = "macos")]
 mod menus;
@@ -176,6 +178,9 @@ fn main() -> ExitCode {
         resumes: after("--resume").and_then(|session| session.into_os_string().into_string().ok()),
     };
     let application = gpui_platform::application().with_assets(fndn::Assets);
+    // Its picture is only in the Dock while a window is opened.
+    #[cfg(target_os = "macos")]
+    let application = application.with_windowing(gpui::WindowingRequest::Headless);
     #[cfg(target_os = "macos")]
     menus::bring_back(&application);
     application.run(move |cx| {
@@ -209,6 +214,8 @@ fn begin(start: &Start, settings: Settings, cx: &mut App) {
         Ok(home) => {
             #[cfg(target_os = "macos")]
             menus::whole(&home, cx);
+            #[cfg(any(windows, target_os = "macos"))]
+            icon::show(&home, cx);
             overlay::open(&home, cx);
             pill::open(home, cx);
         }

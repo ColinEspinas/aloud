@@ -186,8 +186,9 @@ install the agent, to sign in to it, and to download the speech models (about
 600 MB). Then talk to it: "open Notepad and write hello", "where do I turn on dark
 mode?". Click the pill to write instead. Hold the right Ctrl key (the right Option
 key on a Mac) to talk when it isn't listening, and press it once for quiet. Drag
-the ball to any edge of a screen. The settings, and Quit, are behind the gear at
-the foot of its card.
+the ball to any edge of a screen. The rest is behind its icon, by the clock on
+Windows, among the hidden ones until you take it out, and in the menu bar on a
+Mac: it opens the window with your conversations, notes and settings, and quits.
 
 It really clicks and types on your computer: seeing and acting can be turned off
 in the settings. `cargo run --release -p aloud -- --profile <folder>` runs a
@@ -226,6 +227,8 @@ asks for everything again.
 | see more in the log, with what is said and done | set `ALOUD_LOG=debug` |
 | build what makes the voices of a graphics card, for the package | `scripts\build-natural.cmd`, `sh scripts/build-natural-macos.sh` on a Mac |
 | package it for Windows, into `dist/Aloud` | `scripts/package-windows.ps1` |
+| make an installer of that | `cargo install cargo-packager --locked`, then `scripts/installer-windows.ps1` |
+| draw its icons | `cargo run --release -p companion --example icons -- assets` |
 | package it for macOS, into `dist/Aloud-macos-*.dmg` | `sh scripts/package-macos.sh` |
 
 Settings, models, agents and `log.txt` are in `%LOCALAPPDATA%\Aloud` on Windows

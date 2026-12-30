@@ -111,10 +111,22 @@ pub fn escape_twice(language: Language) -> &'static str {
 
 /// How the pill comes back, when no key brings it.
 pub fn comes_back(language: Language) -> &'static str {
-    language.pick(
-        "The pill goes away. Start Aloud again to bring it back.",
-        "La pastille s'en va. Lancez Aloud à nouveau pour la retrouver.",
-    )
+    if cfg!(windows) {
+        language.pick(
+            "The pill goes away. Right-click Aloud's icon by the clock to bring it back.",
+            "La pastille s'en va. Un clic droit sur l'icône d'Aloud, près de l'horloge, la ramène.",
+        )
+    } else if cfg!(target_os = "macos") {
+        language.pick(
+            "The pill goes away. Aloud's icon in the menu bar brings it back.",
+            "La pastille s'en va. L'icône d'Aloud dans la barre des menus la ramène.",
+        )
+    } else {
+        language.pick(
+            "The pill goes away. Start Aloud again to bring it back.",
+            "La pastille s'en va. Lancez Aloud à nouveau pour la retrouver.",
+        )
+    }
 }
 
 /// Brings what it is about to the front.

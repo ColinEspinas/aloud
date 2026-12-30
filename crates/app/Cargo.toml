@@ -39,6 +39,7 @@ windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
@@ -59,3 +60,34 @@ keyring = { version = "3.6", default-features = false, features = ["sync-secret-
 
 [lints]
 workspace = true
+
+# What the Windows installer is made from, by cargo-packager
+# (scripts/installer-windows.ps1): the folder scripts/package-windows.ps1
+# gathers. packaging/installer.nsi is the installer itself. The version is
+# the crate's.
+[package.metadata.packager]
+product-name = "Aloud"
+identifier = "com.colinespinas.aloud"
+publisher = "Aloud"
+description = "Talk with an agent that sees your screen and acts on it."
+homepage = "https://github.com/ColinEspinas/aloud"
+out-dir = "../../dist"
+binaries-dir = "../../dist/Aloud"
+icons = ["../../assets/icon.ico"]
+formats = ["nsis"]
+resources = [
+  "../../dist/Aloud/*.dll",
+  "../../dist/Aloud/LICENSE",
+  "../../dist/Aloud/LICENSE-Apache-2.0.txt",
+  "../../dist/Aloud/NOTICE",
+]
+
+[[package.metadata.packager.binaries]]
+path = "aloud"
+main = true
+
+[package.metadata.packager.nsis]
+installer-mode = "currentUser"
+installer-icon = "../../assets/icon.ico"
+template = "../../packaging/installer.nsi"
+appdata-paths = ["$LOCALAPPDATA/Aloud"]

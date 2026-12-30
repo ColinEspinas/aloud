@@ -104,6 +104,8 @@ pub fn open(language: Language, begins: Option<Begins>, cx: &mut App) {
         window_min_size: Some(size(px(440.), px(420.))),
         ..Default::default()
     };
+    #[cfg(target_os = "macos")]
+    crate::menus::opens(cx);
     let opening = cx.open_window(options, move |window, cx| {
         if !running {
             // Nothing else is open: with it goes the application.
@@ -115,9 +117,17 @@ pub fn open(language: Language, begins: Option<Begins>, cx: &mut App) {
         cx.new(|cx| Permissions::new(language, begins, window, cx))
     });
     cx.spawn(async move |cx| match opening.await {
-        Ok(_) => cx.update(|cx| cx.activate(true)),
+        Ok(window) => cx.update(|cx| {
+            #[cfg(target_os = "macos")]
+            crate::menus::opened(Some(window.window_id()), cx);
+            #[cfg(not(target_os = "macos"))]
+            let _ = window;
+            cx.activate(true);
+        }),
         Err(error) => {
             log::error!("the window of the permissions couldn't be opened: {error:#}");
+            #[cfg(target_os = "macos")]
+            cx.update(|cx| crate::menus::opened(None, cx));
             if !running {
                 cx.update(|cx| native::ends("the window of the permissions couldn't be opened", cx));
             }

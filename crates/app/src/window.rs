@@ -108,6 +108,8 @@ pub fn open(home: &Entity<Home>, page: Page, cx: &mut App) {
         page => Some(page),
     };
     let (home, page) = (home.clone(), page.unwrap_or(Page::Left));
+    #[cfg(target_os = "macos")]
+    crate::menus::opens(cx);
     let opening = cx.open_window(options, move |window, cx| {
         cx.new(|cx| {
             let mut main = Main::new(home, page, window, cx);
@@ -121,10 +123,16 @@ pub fn open(home: &Entity<Home>, page: Page, cx: &mut App) {
         // From the pill, which leaves the program the user is in the active
         // one, it would come behind it on macOS.
         Ok(window) => cx.update(|cx| {
+            #[cfg(target_os = "macos")]
+            crate::menus::opened(Some(window.window_id()), cx);
             cx.set_global(Opened(window));
             cx.activate(true);
         }),
-        Err(error) => log::warn!("window: it couldn't be opened: {error}"),
+        Err(error) => {
+            log::warn!("window: it couldn't be opened: {error}");
+            #[cfg(target_os = "macos")]
+            cx.update(|cx| crate::menus::opened(None, cx));
+        }
     })
     .detach();
 }

@@ -26,12 +26,13 @@ if (Test-Path $To) { Remove-Item -Recurse -Force $To }
 New-Item -ItemType Directory -Force $To | Out-Null
 foreach ($file in $files) { Copy-Item (Join-Path $From $file) $To }
 foreach ($file in "LICENSE", "NOTICE") { Copy-Item $file $To }
+Copy-Item "licenses/Apache-2.0.txt" (Join-Path $To "LICENSE-Apache-2.0.txt")
 if (Test-Path (Join-Path $Natural "tts-server.exe")) {
     Copy-Item -Recurse $Natural (Join-Path $To "natural")
 } else {
     "without the voices of a graphics card: ${Natural} isn't built"
 }
-& (Join-Path $PSScriptRoot "name-windows-program.ps1") -Program (Join-Path $To "aloud.exe") -Name "Aloud" -Version $version
+& (Join-Path $PSScriptRoot "name-windows-program.ps1") -Program (Join-Path $To "aloud.exe") -Name "Aloud" -Version $version -Icon "assets/icon.ico"
 
 $size = (Get-ChildItem -Recurse $To | Measure-Object -Property Length -Sum).Sum
 "packaged {0} ({1:N0} MB)" -f $To, ($size / 1MB)
