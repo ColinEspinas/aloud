@@ -15,7 +15,7 @@ $ErrorActionPreference = "Stop"
 $root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 Set-Location $root
 if (-not (Test-Path "dist/Aloud/aloud.exe")) { throw "missing dist/Aloud: gather it first, with scripts/package-windows.ps1" }
-if (Test-Path "dist/Aloud/natural") { "the installer goes without the voices of a graphics card, which dist/Aloud has" }
+if (-not (Test-Path "dist/Aloud/natural")) { throw "missing dist/Aloud/natural, which every installer has: build it first, with scripts/build-natural.cmd, then gather dist/Aloud again" }
 Get-ChildItem dist -Filter "*-setup.exe" -ErrorAction SilentlyContinue | Remove-Item
 cargo packager --packages aloud
 if ($LASTEXITCODE -ne 0) { throw "cargo-packager failed" }

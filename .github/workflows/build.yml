@@ -3,7 +3,8 @@
 # result of each run as a download: a folder to unzip on Windows, a disk image
 # on macOS. A tag that names a version (v0.1.0), the one Cargo.toml has, also
 # publishes a release: an installer, the folder and the disk image, downloaded
-# without signing in.
+# without signing in, and what the versions installed already update themselves
+# from. See docs/releasing.md.
 #
 # To make one: change the version in Cargo.toml, push it to main, and once it
 # has passed there, push its tag (git tag v0.1.0, git push origin v0.1.0).
@@ -75,6 +76,21 @@ jobs:
       - name: Test
         if: steps.tested.outputs.passed != 'true'
         run: cargo test --release --workspace --no-fail-fast
+      # Built once for each version of it: the package takes it from there. On a
+      # short path: see the script.
+      - name: Find the program of the natural voices
+        id: natural
+        uses: actions/cache@v4
+        with:
+          path: dist/natural
+          key: natural-windows-${{ hashFiles('scripts/build-natural.cmd', 'scripts/vulkan-windows.ps1', 'scripts/natural-licenses.ps1') }}
+      - name: Build the program of the natural voices
+        if: steps.natural.outputs.cache-hit != 'true'
+        run: |
+          scripts/vulkan-windows.ps1 -To C:\vulkan
+          $env:VULKAN_SDK = "C:\vulkan"
+          cmd /c "scripts\build-natural.cmd C:\n"
+          if ($LASTEXITCODE -ne 0) { throw "it couldn't be built" }
       - name: Package
         run: scripts/package-windows.ps1
       - uses: actions/upload-artifact@v4
@@ -142,12 +158,35 @@ jobs:
       - name: Build the program of the natural voices
         if: steps.natural.outputs.cache-hit != 'true'
         run: sh scripts/build-natural-macos.sh
+      # The same for every version: macOS then takes a new one for the same
+      # application, and doesn't ask again for what was allowed. Not for what
+      # others propose, which has no secrets.
+      - name: Fetch what signs it
+        if: github.event_name == 'push'
+        env:
+          MAC_IDENTITY: ${{ secrets.MAC_IDENTITY }}
+          MAC_IDENTITY_PASSWORD: ${{ secrets.MAC_IDENTITY_PASSWORD }}
+        run: |
+          if [ -z "$MAC_IDENTITY" ]; then echo "MAC_IDENTITY isn't set: it is signed by nobody"; exit 0; fi
+          keychain="$RUNNER_TEMP/signs.keychain-db"
+          once="$(openssl rand -hex 16)"
+          printf '%s' "$MAC_IDENTITY" | base64 --decode > "$RUNNER_TEMP/identity.p12"
+          security create-keychain -p "$once" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$once" "$keychain"
+          security import "$RUNNER_TEMP/identity.p12" -k "$keychain" -P "$MAC_IDENTITY_PASSWORD" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/identity.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$once" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" "$HOME/Library/Keychains/login.keychain-db"
+          echo "ALOUD_SIGN_AS=Aloud release" >> "$GITHUB_ENV"
       - name: Package
         run: sh scripts/package-macos.sh
       - uses: actions/upload-artifact@v4
         with:
           name: Aloud-macos-arm64
-          path: dist/Aloud-macos-arm64.dmg
+          path: |
+            dist/Aloud-macos-arm64.dmg
+            dist/Aloud-macos-arm64.zip
           if-no-files-found: error
       # On the screen of the machine that builds it: what the tests can't say
       # is whether macOS does what it is asked.
@@ -217,6 +256,10 @@ jobs:
           path: source
       - name: Pack the Windows folder
         run: zip -qr Aloud-windows-x64.zip Aloud
+      - name: Say what it is, and sign it
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: sh source/scripts/release-manifest.sh "$GITHUB_REF_NAME" "$GITHUB_REPOSITORY" .
       # The programs are not signed by a known developer: the release notes say
       # how to open them the first time.
       - name: Publish
@@ -225,7 +268,8 @@ jobs:
         run: >
           gh release create "$GITHUB_REF_NAME"
           Aloud-windows-x64-setup.exe Aloud-windows-x64.zip
-          Aloud-macos-arm64.dmg
+          Aloud-macos-arm64.dmg Aloud-macos-arm64.zip
+          aloud-release.json aloud-release.json.sig
           --repo "$GITHUB_REPOSITORY"
           --title "Aloud $GITHUB_REF_NAME"
           --notes-file source/docs/release-notes.md

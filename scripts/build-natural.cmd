@@ -3,9 +3,10 @@ rem Builds the program that makes the voices of a graphics card, qwentts.cpp,
 rem into dist\natural, with the libraries it needs. For Vulkan: it runs on the
 rem cards of every maker, and is fifty times smaller than for CUDA, as fast.
 rem
-rem Needs git, Visual Studio 2022 with C++ and CMake, and the Vulkan SDK, whose
-rem folder is in VULKAN_SDK. The folder to build in is to have a short path: the
-rem compiler stops at 250 characters, and a hundred and fifty are used below it.
+rem Needs git, Visual Studio 2022 or later with C++ and CMake, and the Vulkan SDK,
+rem whose folder is in VULKAN_SDK (scripts\vulkan-windows.ps1 brings it). The
+rem folder to build in is to have a short path: the compiler stops at 250
+rem characters, and a hundred and fifty are used below it.
 rem
 rem   scripts\build-natural.cmd [<folder to build in>]
 setlocal
@@ -27,7 +28,12 @@ cmake --build "%WORK%\build" --target tts-server || exit /b 1
 set TO=%ROOT%\dist\natural
 if not exist "%TO%" mkdir "%TO%"
 for %%f in (tts-server.exe ggml.dll ggml-base.dll ggml-cpu.dll ggml-vulkan.dll) do copy /y "%WORK%\build\%%f" "%TO%" >nul || exit /b 1
-for %%f in (msvcp140 vcruntime140 vcruntime140_1) do copy /y "%VCToolsRedistDir%x64\Microsoft.VC143.CRT\%%f.dll" "%TO%" >nul || exit /b 1
-copy /y "%VCToolsRedistDir%x64\Microsoft.VC143.OpenMP\vcomp140.dll" "%TO%" >nul || exit /b 1
+rem Its folders have the number of the compiler in their names.
+for /d %%d in ("%VCToolsRedistDir%x64\Microsoft.VC*.CRT") do set CRT=%%d
+for /d %%d in ("%VCToolsRedistDir%x64\Microsoft.VC*.OpenMP") do set OPENMP=%%d
+for %%f in (msvcp140 vcruntime140 vcruntime140_1) do copy /y "%CRT%\%%f.dll" "%TO%" >nul || exit /b 1
+copy /y "%OPENMP%\vcomp140.dll" "%TO%" >nul || exit /b 1
+rem It says how it is used when it is started with nothing.
+"%TO%\tts-server.exe" 2>&1 | findstr /b "Usage:" >nul || (echo it doesn't start & exit /b 1)
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0natural-licenses.ps1" -Source "%WORK%\source" -To "%TO%\LICENSES.txt" || exit /b 1
 echo built %TO%

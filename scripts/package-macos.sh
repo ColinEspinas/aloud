@@ -1,7 +1,8 @@
 #!/bin/sh
 # Makes the application and the disk image people download, on a Mac, from
 # what `cargo build --release` left: dist/Aloud.app and
-# dist/Aloud-macos-<arch>.dmg.
+# dist/Aloud-macos-<arch>.dmg. The .zip beside it has the application alone: it
+# is what those installed already update themselves from.
 #
 #   scripts/package-macos.sh
 #
@@ -135,4 +136,5 @@ until hdiutil create -volname "Aloud" -srcfolder "$staging" -ov -format UDZO "$i
     attempt=$((attempt + 1))
     sleep 5
 done
-echo "made $image ($(du -sh "$image" | cut -f1))"
+ditto -c -k --keepParent "$app" "${image%.dmg}.zip"
+echo "made $image ($(du -sh "$image" | cut -f1)), and its .zip"

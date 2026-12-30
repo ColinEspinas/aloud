@@ -12,10 +12,10 @@ On its first start, it offers to install the agent, to sign in to it, and to
 download the speech models (about 600 MB). Claude's side needs
 [Node.js](https://nodejs.org) 22 or later.
 
-**Updating.** Quit Aloud, from its icon by the clock or in the menu bar, and
-install the new version over the one you have: your settings, conversations and
-models stay. macOS takes each version for another application, and asks again
-for what you had allowed.
+**Updating.** Aloud fetches new versions by itself, and installs them when
+nothing is going on: your settings, conversations and models stay. You can turn
+that off in the settings.
 
-The more natural voices, made by a graphics card, are in the Mac's version. On
-Windows, they come with a version you build yourself.
+**The more natural voices** need a graphics card with 6 GB of memory (Windows) or
+an Apple chip and 16 GB of memory (Mac). Choose them among the voices, in the
+settings.
