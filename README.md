@@ -11,6 +11,7 @@
 </p>
 
 <p align="center">
+  <a href="#download">Download</a> ·
   <a href="#what-it-does">What it does</a> ·
   <a href="#build-and-run-it">Build and run it</a> ·
   <a href="#on-a-mac">On a Mac</a> ·
@@ -24,6 +25,18 @@ version.*
 <sub>In these pictures, the pill, the orb, the window, the pointer and the drawings
 are Aloud's own. What is around them and in them is made up, and the waits are
 shortened.</sub>
+
+## Download
+
+- **Windows 10 and 11**: [the installer](https://github.com/ColinEspinas/aloud/releases/latest/download/Aloud-windows-x64-setup.exe),
+  for you alone, with no administrator rights.
+- **macOS 14.2 or later (Apple silicon)**: [the disk image](https://github.com/ColinEspinas/aloud/releases/latest/download/Aloud-macos-arm64.dmg).
+  Drag Aloud to the Applications folder.
+
+You need [Node.js](https://nodejs.org) 22 or later, and an account with the agent
+you choose. Aloud isn't signed by a known developer yet, so Windows and macOS warn
+you the first time: [the release's page](https://github.com/ColinEspinas/aloud/releases/latest)
+says how to open it. It then updates itself.
 
 ## What it does
 

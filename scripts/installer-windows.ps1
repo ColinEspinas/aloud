@@ -17,8 +17,14 @@ Set-Location $root
 if (-not (Test-Path "dist/Aloud/aloud.exe")) { throw "missing dist/Aloud: gather it first, with scripts/package-windows.ps1" }
 if (-not (Test-Path "dist/Aloud/natural")) { throw "missing dist/Aloud/natural, which every installer has: build it first, with scripts/build-natural.cmd, then gather dist/Aloud again" }
 Get-ChildItem dist -Filter "*-setup.exe" -ErrorAction SilentlyContinue | Remove-Item
-cargo packager --packages aloud
-if ($LASTEXITCODE -ne 0) { throw "cargo-packager failed" }
+# It fetches NSIS from GitHub, which doesn't always answer: three tries.
+foreach ($wait in 20, 60, 0) {
+    cargo packager --packages aloud
+    if ($LASTEXITCODE -eq 0) { break }
+    if ($wait -eq 0) { throw "cargo-packager failed" }
+    "cargo-packager failed: again in ${wait} seconds"
+    Start-Sleep -Seconds $wait
+}
 
 $made = Get-ChildItem dist -Filter "*_x64-setup.exe" | Select-Object -First 1
 if (-not $made) { throw "cargo-packager made no installer" }
