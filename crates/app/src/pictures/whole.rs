@@ -222,7 +222,8 @@ pub fn tried(folder: PathBuf) {
             folder: folder.join("profile"),
             trying: true,
             silent: true,
-            resumes: None,
+            was: crate::updating::Was::default(),
+            kept: crate::updating::Kept::of(&folder, true),
         };
         let settings = crate::home::settings(&start.folder);
         crate::home::apply_theme(&settings, cx);

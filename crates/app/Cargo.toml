@@ -30,6 +30,7 @@ screen.workspace = true
 serde_json.workspace = true
 speech.workspace = true
 sys-locale = "0.3"
+updater.workspace = true
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
 ttf-parser = "0.25"
 
@@ -58,6 +59,9 @@ keyring = { version = "3.6", default-features = false, features = ["windows-nati
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring = { version = "3.6", default-features = false, features = ["sync-secret-service", "crypto-rust"] }
 
+[dev-dependencies]
+tempfile = "3"
+
 [lints]
 workspace = true
 
@@ -80,6 +84,7 @@ resources = [
   "../../dist/Aloud/LICENSE",
   "../../dist/Aloud/LICENSE-Apache-2.0.txt",
   "../../dist/Aloud/NOTICE",
+  { src = "../../dist/Aloud/natural", target = "natural" },
 ]
 
 [[package.metadata.packager.binaries]]

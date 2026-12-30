@@ -754,6 +754,7 @@ impl Pill {
         ball.has(show.dot, now);
         ball.says.clone_from(&show.says);
         drop(ball);
+        home.pill_waits.set(self.writing || show.waits());
         let changed = show != self.show;
         if home.shown.left_alone != self.left_alone {
             self.left_alone = home.shown.left_alone;

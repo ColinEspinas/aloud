@@ -6,11 +6,12 @@ use crate::{
     choice::Choice,
     native,
     secret::Secret,
-    words,
+    updating::{self, Kept, Updating, Was},
+    window, words,
 };
 use conversation::{
-    Command, Engine, Settings,
-    engine::{Places, Shown},
+    Command, Engine, Settings, Status,
+    engine::{Agent, Places, Shown},
     own,
     settings::Place,
 };
@@ -23,7 +24,7 @@ use screen::{
 };
 use speech::{Language, models::Model};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
@@ -40,8 +41,10 @@ pub struct Start {
     pub trying: bool,
     /// With neither microphone nor speakers.
     pub silent: bool,
-    /// The conversation to go on with, by the id the agent gave it.
-    pub resumes: Option<String>,
+    /// How it was, when it starts itself again.
+    pub was: Was,
+    /// What it takes to update it.
+    pub kept: Kept,
 }
 
 pub struct Home {
@@ -88,6 +91,14 @@ pub struct Home {
     pub folder_gone: bool,
     /// How many conversations the user began after the first.
     pub begun: u32,
+    /// How it is with new versions, and what looks for them.
+    pub update: updating::Status,
+    updating: Option<Updating>,
+    /// The pill has something for the user to read or answer, or they write in
+    /// it.
+    pub pill_waits: Cell<bool>,
+    /// When something last went on.
+    went_on: Instant,
 }
 
 /// The settings kept in `folder`, or those of a first start.
@@ -123,6 +134,9 @@ pub fn apply_theme(settings: &Settings, cx: &mut App) {
 
 const SETTINGS: &str = "settings.json";
 
+/// How often it is looked whether nothing goes on.
+const LOOKS: Duration = Duration::from_secs(30);
+
 /// What a second copy leaves in the folder for the first one to show itself.
 pub const DOOR: &str = "show";
 
@@ -139,14 +153,19 @@ impl Home {
         let secret = Secret::key(!start.trying);
         let key = secret.read();
         let (changed, mut changes) = unbounded();
+        let begins = Settings {
+            // One that was put away hears nothing.
+            starts_muted: start.was.away || start.was.muted.unwrap_or(settings.starts_muted),
+            ..settings.clone()
+        };
         let engine = Engine::start(
-            settings.clone(),
+            begins,
             key.clone(),
             Places {
                 home: start.folder.clone(),
                 models: start.folder.join("models"),
                 agents: start.folder.join("agents"),
-                resumes: start.resumes.clone(),
+                resumes: start.was.session.clone(),
                 voice: (!start.trying).then(|| Arc::new(Secret::voice()) as Arc<_>),
                 languages: languages(),
             },
@@ -162,7 +181,32 @@ impl Home {
                 let _ = pressed.unbounded_send(press);
             })
         });
+        let (found, mut finds) = unbounded();
+        let (update, updating) = start.kept.clone().looks(settings.updates, move |status| {
+            let _ = found.unbounded_send(status);
+        });
         let home = cx.new(|cx: &mut Context<Self>| {
+            cx.spawn(async move |home, cx| {
+                while let Some(status) = finds.next().await {
+                    let told = home.update(cx, |home: &mut Self, cx| {
+                        home.update = status;
+                        cx.notify();
+                    });
+                    if told.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+            cx.spawn(async move |home, cx| {
+                loop {
+                    cx.background_executor().timer(LOOKS).await;
+                    if home.update(cx, |home: &mut Self, cx| home.may_update(cx)).is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
             cx.spawn(async move |home, cx| {
                 while changes.next().await.is_some() {
                     // However many there were, they are shown once.
@@ -172,6 +216,9 @@ impl Home {
                             home.shown = engine.shown();
                             if home.shown.starts_again {
                                 native::starts_again(cx);
+                            }
+                            if home.goes_on().is_some() {
+                                home.went_on = Instant::now();
                             }
                             home.follow_what_was_said(cx);
                             home.follow_what_came(cx);
@@ -212,7 +259,11 @@ impl Home {
                 })
                 .detach();
             }
-            Self::with(settings, Some(engine), secret, key, file, watching)
+            let mut home = Self::with(settings, Some(engine), secret, key, file, watching);
+            (home.update, home.updating) = (update, updating);
+            (home.hidden, home.listened) = (start.was.away, start.was.muted != Some(true));
+            home.news.extend(start.kept.before.map(|_| words::updated(home.language())));
+            home
         });
         // One left while nothing ran would be answered for no one.
         let _ = std::fs::remove_file(start.folder.join(DOOR));
@@ -255,6 +306,10 @@ impl Home {
             called: false,
             folder_gone: false,
             begun: 0,
+            update: updating::Status::default(),
+            updating: None,
+            pill_waits: Cell::default(),
+            went_on: Instant::now(),
         }
     }
 
@@ -320,6 +375,56 @@ impl Home {
         self.pointer
             .filter(|(_, told)| now.saturating_duration_since(*told) < FRESH)
             .map(|(at, _)| at)
+    }
+
+    /// What goes on that starting again would cut short, if anything does.
+    fn goes_on(&self) -> Option<&'static str> {
+        let shown = &self.shown;
+        let waits = matches!(shown.view.status, Status::Starting | Status::Listening | Status::Muted);
+        let all = [
+            (!waits, "the conversation"),
+            (self.held || shown.held, "the key is held"),
+            (self.pill_waits.get(), "the pill has something to read or answer"),
+            (shown.in_call, "a call"),
+            (shown.notes.is_some(), "notes"),
+            (!shown.under_way.is_empty(), "something under way"),
+            (matches!(shown.agent, Agent::Installing(_) | Agent::SigningIn), "the agent is got ready"),
+            (shown.downloading.is_some() || shown.getting.is_some(), "a download"),
+        ];
+        all.into_iter().find_map(|(does, what)| does.then_some(what))
+    }
+
+    /// Has the version that is ready take the place of this one, once nothing
+    /// has gone on for a while and no window is opened.
+    fn may_update(&mut self, cx: &mut Context<Self>) {
+        let ready = matches!(self.update, updating::Status::Ready(_));
+        if let Some(what) = self.goes_on().or_else(|| window::is_open(cx).then_some("the window is opened")) {
+            self.went_on = Instant::now();
+            if ready {
+                log::debug!("updates: not now: {what}");
+            }
+        }
+        if ready && self.settings.updates && self.went_on.elapsed() >= updating::QUIET {
+            log::info!("updates: nothing goes on");
+            self.updates_now(cx);
+        }
+    }
+
+    /// Starts again as it is, for the version that is ready to be installed.
+    pub fn updates_now(&mut self, cx: &mut Context<Self>) {
+        let was = Was {
+            session: self.shown.goes_on.as_ref().and_then(|_| conversation::session(&self.folder().join("agents"))),
+            muted: Some(if self.hidden { !self.listened } else { self.shown.muted }),
+            away: self.hidden,
+        };
+        native::starts_again_with(was.told(std::env::args_os().skip(1)), cx);
+    }
+
+    /// Looks for a new version now.
+    pub fn looks_for_updates(&self) {
+        if let Some(updating) = &self.updating {
+            updating.look();
+        }
     }
 
     pub fn toggle_microphone(&mut self) {
@@ -457,6 +562,9 @@ impl Home {
         }
         if before.key != self.settings.key {
             self.watch_key();
+        }
+        if let Some(updating) = self.updating.as_ref().filter(|_| before.updates != self.settings.updates) {
+            updating.is_on(self.settings.updates);
         }
         self.ball.borrow_mut().orb.is_made_of(self.settings.orb);
         self.tell(Command::Settings(Box::new(self.settings.clone())));

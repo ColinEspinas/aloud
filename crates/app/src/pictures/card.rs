@@ -461,6 +461,7 @@ impl Goes {
             one("refused", refused),
             one("writes the notes", written),
             one("ready", self.tells(self.says("The notes are ready", "Les notes sont prêtes"), Then::Open)),
+            one("updated", self.tells(&crate::words::updated(self.0.0), Then::Nothing)),
             one("will tell", self.tells(self.says("I'll tell you", "Je vous préviens"), Then::Nothing)),
             one("export", self.tells(self.says("The export is over", "L'export est terminé"), Then::ShowMe)),
             one("remembers", self.tells(self.says("I'll remember", "Je m'en souviendrai"), Then::Undo)),

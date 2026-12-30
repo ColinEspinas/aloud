@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/agents", "crates/app", "crates/companion", "crates/conversation", "crates/fndn", "crates/screen", "crates/speech"]
+members = ["crates/agents", "crates/app", "crates/companion", "crates/conversation", "crates/fndn", "crates/screen", "crates/speech", "crates/updater"]
 
 [workspace.package]
 version = "0.1.0"
@@ -16,6 +16,7 @@ speech = { path = "crates/speech" }
 conversation = { path = "crates/conversation" }
 agents = { path = "crates/agents" }
 screen = { path = "crates/screen" }
+updater = { path = "crates/updater" }
 
 anyhow = "1"
 futures = "0.3"

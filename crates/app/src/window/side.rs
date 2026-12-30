@@ -6,7 +6,7 @@ use super::{
     field::{self, boxed},
     when,
 };
-use crate::home::Home;
+use crate::{home::Home, updating::Status};
 use conversation::{
     Command,
     library::{Entry, Finder, Library, Of},
@@ -761,6 +761,30 @@ impl Side {
             .into_any_element()
     }
 
+    /// The version that is ready, and what has it take the place of this one.
+    fn update(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let home = self.home.read(cx);
+        let Status::Ready(version) = home.update else { return None };
+        let l = home.language();
+        let home = self.home.clone();
+        let restart = Button::new("restart-to-update")
+            .label(l.pick("Restart", "Redémarrer"))
+            .size(ButtonSize::Sm)
+            .on_click(move |_, _, cx| home.update(cx, Home::updates_now));
+        let row = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(tokens::SPACE_2))
+            .mt(px(tokens::SPACE_1))
+            .h(px(40.))
+            .pl(px(10.))
+            .child(leads(IconName::ArrowUp, cx))
+            .child(div().flex_1().min_w_0().truncate().child(format!("Version {version}")))
+            .child(restart);
+        Some(row.into_any_element())
+    }
+
     fn settings(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let l = self.home.read(cx).language();
         let colors = cx.theme().colors();
@@ -831,6 +855,7 @@ impl Render for Side {
             .child(self.search(window, cx))
             .children(self.under_way(window, cx))
             .child(self.earlier(window, cx))
+            .children(self.update(cx))
             .child(self.settings(window, cx))
     }
 }

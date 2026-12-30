@@ -258,7 +258,8 @@ pub fn tried(folder: PathBuf) {
                 folder: folder.clone(),
                 trying: true,
                 silent: true,
-                resumes: None,
+                was: crate::updating::Was::default(),
+                kept: crate::updating::Kept::of(&folder, true),
             };
             let home = match Home::open(&start, Settings::default(), cx) {
                 Ok(home) => home,

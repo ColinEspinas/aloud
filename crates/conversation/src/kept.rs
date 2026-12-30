@@ -24,6 +24,13 @@ pub fn read(file: &Path, session: String) -> Past {
         .unwrap_or_else(|| session.into())
 }
 
+/// The last conversation there was, by the id its agent gave it, with what is
+/// kept in the folder of the `agents`.
+pub fn last(agents: &Path) -> Option<String> {
+    let past: Past = serde_json::from_slice(&std::fs::read(file(agents)).ok()?).ok()?;
+    Some(past.session)
+}
+
 /// Keeps it in `file`, in one step.
 pub fn write(file: &Path, past: &Past) -> io::Result<()> {
     if let Some(folder) = file.parent() {
@@ -47,6 +54,7 @@ mod tests {
             .expect("a conversation");
         write(&file, &kept).expect("written");
         assert_eq!(read(&file, "s1".into()), kept);
+        assert_eq!(last(&folder.path().join("agents")).as_deref(), Some("s1"));
         assert_eq!(read(&file, "s2".into()), String::from("s2").into());
         std::fs::write(&file, "{").expect("written");
         assert_eq!(read(&file, "s1".into()), String::from("s1").into());

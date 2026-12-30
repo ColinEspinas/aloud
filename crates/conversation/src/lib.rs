@@ -31,5 +31,6 @@ pub mod voice;
 pub mod writing;
 
 pub use engine::{Command, Engine};
+pub use kept::last as session;
 pub use settings::Settings;
 pub use talk::{Line, Status, View};

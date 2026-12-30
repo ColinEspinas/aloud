@@ -165,6 +165,17 @@ pub struct Show {
 }
 
 impl Show {
+    /// Whether something of it is there for the user to read or answer, and
+    /// would be lost to them if it went away. What is left to set up would be
+    /// there again.
+    pub fn waits(&self) -> bool {
+        let lost = |end: &End| {
+            matches!(end, End::ShowMe(_) | End::Undo(_) | End::WasMe(_) | End::Open | End::TakeNotes | End::DoIt(_))
+        };
+        let card = self.card.as_ref().is_some_and(|card| !matches!(card, Card::Step(_)));
+        card || self.asks || self.ends.iter().any(lost)
+    }
+
     /// What a screen reader finds in the pill, and whether it says it as it
     /// comes: what waits for the user, or went wrong. What is heard, or said
     /// by the voice, isn't said a second time.
@@ -1013,6 +1024,17 @@ mod tests {
         let now = Instant::now();
         past.follows(&seen, now);
         past.shows(&seen, now)
+    }
+
+    #[test]
+    fn it_isn_t_taken_away_from_who_has_to_read_or_answer_it() {
+        let with = |ends: &[End]| Show { ends: ends.to_vec(), ..Show::default() };
+        assert!(!Show::default().waits());
+        // What stays there until something is done isn't lost.
+        assert!(!with(&[End::Retry, End::Microphone]).waits());
+        assert!(with(&[End::Microphone, End::Undo(3)]).waits() && with(&[End::ShowMe(1)]).waits());
+        assert!(Show { asks: true, ..Show::default() }.waits());
+        assert!(Show { card: Some(Card::Answer("Done.".into())), ..Show::default() }.waits());
     }
 
     #[test]

@@ -1,0 +1,23 @@
+[package]
+name = "updater"
+description = "What a release says of itself, and putting its version in the place of the one installed"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The signature of a release and the digest of its package, checked in Rust.
+ed25519-dalek = "3"
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.11"
+# Unpacks a version on Windows.
+zip = { version = "9", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

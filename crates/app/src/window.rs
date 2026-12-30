@@ -49,6 +49,12 @@ struct Opened(WindowHandle<Main>);
 
 impl Global for Opened {}
 
+/// Whether it is opened.
+pub fn is_open(cx: &mut App) -> bool {
+    let opened = cx.try_global::<Opened>().map(|opened| opened.0);
+    opened.is_some_and(|window| window.update(cx, |_, _, _| ()).is_ok())
+}
+
 /// The one that is open.
 #[cfg(feature = "pictures")]
 pub fn opened(cx: &App) -> Option<WindowHandle<Main>> {
@@ -147,7 +153,7 @@ enum Beside {
 }
 
 pub struct Main {
-    home: Entity<Home>,
+    pub home: Entity<Home>,
     page: Page,
     beside: Beside,
     side: Entity<Side>,

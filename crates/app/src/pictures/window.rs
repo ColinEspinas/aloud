@@ -368,6 +368,10 @@ pub async fn all(folder: &Path, cx: &mut AsyncApp) -> anyhow::Result<()> {
         ),
         ("agent-fr", French, Light, TALL, Look::Dialog(Which::Agent)),
         ("voices-en", English, Light, TALL, Look::Voices),
+        ("update-side-en", English, Light, USUAL, entry(OPENING)),
+        ("update-side-fr-dark", French, Dark, USUAL, entry(OPENING)),
+        ("update-settings-en", English, Light, TALL, Look::More(3000.)),
+        ("update-settings-fr-dark", French, Dark, TALL, Look::More(3000.)),
         ("yours-en", English, Light, USUAL, Look::Yours(true)),
         ("yours-fr-dark", French, Dark, USUAL, Look::Yours(false)),
         ("empty-en", English, Light, USUAL, Look::Empty),
@@ -533,6 +537,10 @@ async fn one(
         Look::Finds(_) | Look::Unfolded | Look::Empty => Page::Left,
     };
     let hands = Hands::open(&kept, settings, shown, page, size, cx).await?;
+    if name.contains("update") {
+        let version = updater::Version::read("0.2.0").expect("a version");
+        hands.has(crate::updating::Status::Ready(version), cx)?;
+    }
     #[cfg(windows)]
     if let Some(percent) = name
         .split('-')
@@ -631,6 +639,15 @@ impl Hands {
             window.resize(gpui::size(px(size.0), px(size.1)))
         })?;
         Ok(Self { window })
+    }
+
+    /// It is how it is with new versions.
+    fn has(&self, update: crate::updating::Status, cx: &mut AsyncApp) -> anyhow::Result<()> {
+        self.window.update(cx, |main, _, cx| main.home.update(cx, |home, cx| {
+            home.update = update;
+            cx.notify();
+        }))?;
+        Ok(())
     }
 
     /// Time passes, and the window is drawn all along: a hidden one isn't by

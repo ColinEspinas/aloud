@@ -13,6 +13,7 @@ mod system;
 use crate::{
     home::Home,
     native,
+    updating::Status,
     window::{self, Page},
 };
 use futures::{StreamExt as _, channel::mpsc::unbounded};
@@ -26,6 +27,8 @@ pub enum Asked {
     /// The pill, which was put away.
     Pill,
     Settings,
+    /// To start again, with the new version.
+    Updates,
     Quits,
 }
 
@@ -35,11 +38,13 @@ struct Says {
     language: Language,
     /// The pill is put away.
     hidden: bool,
+    /// A new version is ready.
+    ready: bool,
 }
 
 impl Says {
     fn of(home: &Home) -> Self {
-        Self { language: home.language(), hidden: home.hidden }
+        Self { language: home.language(), hidden: home.hidden, ready: matches!(home.update, Status::Ready(_)) }
     }
 
     /// Its menu, from the top: `None` is a line between two parts.
@@ -51,6 +56,9 @@ impl Says {
         }
         menu.push(Some((Asked::Settings, l.pick("Settings…", "Réglages…"))));
         menu.push(None);
+        if self.ready {
+            menu.push(Some((Asked::Updates, l.pick("Restart to update", "Redémarrer pour mettre à jour"))));
+        }
         menu.push(Some((Asked::Quits, l.pick("Quit", "Quitter"))));
         menu
     }
@@ -86,6 +94,7 @@ pub fn show(home: &Entity<Home>, cx: &mut App) {
                 Asked::Opens => window::open(&home, Page::Left, cx),
                 Asked::Pill => home.update(cx, Home::come_back),
                 Asked::Settings => window::open(&home, Page::Settings, cx),
+                Asked::Updates => home.update(cx, Home::updates_now),
                 Asked::Quits => native::ends("its icon", cx),
             });
         }
@@ -98,11 +107,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_pill_is_only_offered_once_it_was_put_away() {
-        let menu = |hidden| Says { language: Language::French, hidden }.menu();
-        let asked = |hidden| menu(hidden).into_iter().map(|line| line.map(|(asked, _)| asked)).collect::<Vec<_>>();
+    fn the_pill_and_a_new_version_are_only_offered_once_there_is_one() {
+        let menu = |hidden, ready| Says { language: Language::French, hidden, ready }.menu();
+        let asked = |hidden, ready| -> Vec<_> {
+            menu(hidden, ready).into_iter().map(|line| line.map(|(asked, _)| asked)).collect()
+        };
         let (first, last) = (Some(Asked::Opens), Some(Asked::Quits));
-        assert_eq!(asked(false), [first, Some(Asked::Settings), None, last]);
-        assert_eq!(asked(true), [first, Some(Asked::Pill), Some(Asked::Settings), None, last]);
+        assert_eq!(asked(false, false), [first, Some(Asked::Settings), None, last]);
+        assert_eq!(asked(true, false), [first, Some(Asked::Pill), Some(Asked::Settings), None, last]);
+        assert_eq!(asked(false, true), [first, Some(Asked::Settings), None, Some(Asked::Updates), last]);
     }
 }

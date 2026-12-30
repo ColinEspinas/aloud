@@ -262,15 +262,14 @@ open dist/Aloud.app
 
 The one made on GitHub isn't signed with an Apple Developer ID yet. The first
 time, macOS refuses to open it: allow it in System Settings › Privacy &
-Security › Open Anyway. macOS takes each new one for another application, and
-asks for everything again.
+Security › Open Anyway.
 
 | To | Run |
 | --- | --- |
 | test everything | `cargo test --workspace` |
 | start it with neither microphone nor speakers | add `--silent` after `--profile <folder>` |
 | see more in the log, with what is said and done | set `ALOUD_LOG=debug` |
-| build what makes the voices of a graphics card, for the package | `scripts\build-natural.cmd`, `sh scripts/build-natural-macos.sh` on a Mac |
+| build what makes the voices of a graphics card, for the package | `scripts\build-natural.cmd`, with the Vulkan SDK (`scripts/vulkan-windows.ps1` brings it), `sh scripts/build-natural-macos.sh` on a Mac |
 | package it for Windows, into `dist/Aloud` | `scripts/package-windows.ps1` |
 | make an installer of that | `cargo install cargo-packager --locked`, then `scripts/installer-windows.ps1` |
 | draw its icons | `cargo run --release -p companion --example icons -- assets` |
@@ -280,6 +279,10 @@ Settings, models, agents and `log.txt` are in `%LOCALAPPDATA%\Aloud` on Windows
 and `~/Library/Application Support/Aloud` on macOS. The ElevenLabs key, and the
 one that the print of your voice is written with, are kept by the system's own
 keychain.
+
+The versions made on GitHub update themselves: new ones are fetched from there,
+checked, and installed when nothing is going on. The settings turn that off.
+[Releasing](docs/releasing.md) says how.
 
 ## How it is made
 
@@ -294,6 +297,7 @@ It is written in Rust with [GPUI](https://www.gpui.rs) and
 | `conversation` | the rules of the conversation (`talk.rs`, with no sound, network or clock of its own), and the engine that carries them out |
 | `fndn` | the design system |
 | `companion` | the ball that lives in the pill: how it moves, and its picture |
+| `updater` | what puts a new version in the place of the one there is |
 | `app` | the pill, what is drawn over the screen, and the window |
 
 The examples of `speech` and `conversation` check what tests can't, with real

@@ -9,7 +9,7 @@ mod voices;
 
 use crate::{
     home::Home,
-    permissions, pill,
+    permissions, pill, updating,
     window::field::{self, boxed},
     words,
 };
@@ -945,7 +945,7 @@ impl Preferences {
 
     fn itself(&self, cx: &mut Context<Self>) -> AnyElement {
         let home = self.home.read(cx);
-        let l = home.language();
+        let (l, updates) = (home.language(), home.settings.updates);
         let is = pill::place(&home.settings);
         let place = self.select(
             "place",
@@ -970,12 +970,49 @@ impl Preferences {
                     move |_, _, cx| home.update(cx, |home, cx| home.begins(cx))
                 }),
             ),
+            self.version(cx),
+            SettingRow::new(
+                l.pick("Update by itself", "Mise à jour automatique"),
+                l.pick(
+                    "New versions are fetched from GitHub, and installed when nothing goes on. The conversation is taken up again.",
+                    "Les nouvelles versions sont prises sur GitHub, et installées quand rien n'est en cours. La conversation reprend ensuite.",
+                ),
+                self.switch("updates", updates, cx, |settings, on| settings.updates = on),
+            ),
             SettingRow::named(
                 words::NAME,
                 small("quit", l.pick("Quit", "Quitter")).on_click(|_, _, cx| crate::native::ends("the settings", cx)),
             ),
         ];
         rows_of(Card::new(), rows)
+    }
+}
+
+impl Preferences {
+    /// Which version it is, how it is with the next, and what can be done now.
+    fn version(&self, cx: &mut Context<Self>) -> SettingRow {
+        let home = self.home.read(cx);
+        let (l, is) = (home.language(), &home.update);
+        let notes = updating::notes(is);
+        let new = small("what-is-new", l.pick("What's new", "Nouveautés"))
+            .variant(ButtonVariant::Ghost)
+            .on_click(move |_, _, cx| cx.open_url(&notes));
+        let ready = matches!(is, updating::Status::Ready(_));
+        let home = self.home.clone();
+        let act = if ready {
+            small("restart-to-update", l.pick("Restart", "Redémarrer"))
+                .on_click(move |_, _, cx| home.update(cx, Home::updates_now))
+        } else {
+            small("look-for-updates", l.pick("Look now", "Chercher"))
+                .disabled(!is.may_look())
+                .on_click(move |_, _, cx| home.read(cx).looks_for_updates())
+        };
+        let can = !matches!(is, updating::Status::Cannot(_));
+        SettingRow::new(
+            format!("Version {}", env!("CARGO_PKG_VERSION")),
+            is.says(self.home.read(cx).settings.updates, l),
+            div().flex().flex_none().gap(px(tokens::SPACE_2)).when(can, |both| both.child(new).child(act)),
+        )
     }
 }
 

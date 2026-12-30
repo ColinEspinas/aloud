@@ -3,7 +3,9 @@
 //! needs a yes.
 //!
 //! `--profile <folder>` runs a copy for trying, which keeps everything in
-//! that folder, and `--silent` one with neither microphone nor speakers.
+//! that folder, and `--silent` one with neither microphone nor speakers. It
+//! starts itself again with `--resume`, `--muted` or `--listening`, and
+//! `--away`, as it was.
 
 // The systems whose turn comes later don't use all of it.
 #![cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
@@ -32,6 +34,7 @@ mod pictures;
 mod preferences;
 mod saying;
 mod secret;
+mod updating;
 mod window;
 mod words;
 
@@ -155,7 +158,7 @@ fn main() -> ExitCode {
     // Held for as long as it runs: two would answer each other.
     let held = fs::create_dir_all(&folder)
         .and_then(|()| fs::File::create(folder.join("lock")))
-        .map(|lock| lock.try_lock().map(|()| lock));
+        .map(updating::holds);
     let _lock = match held {
         Ok(Ok(lock)) => lock,
         Ok(Err(_)) => {
@@ -171,11 +174,21 @@ fn main() -> ExitCode {
         }
     };
     keep_log(&folder);
+    let Some(kept) = updating::begins(&folder, trying) else {
+        log::info!("updates: the new version takes its place");
+        return ExitCode::SUCCESS;
+    };
+    let told = |name: &str| std::env::args().any(|argument| argument == name);
     let start = Start {
         folder,
         trying,
-        silent: std::env::args().any(|argument| argument == "--silent"),
-        resumes: after("--resume").and_then(|session| session.into_os_string().into_string().ok()),
+        silent: told("--silent"),
+        was: updating::Was {
+            session: after("--resume").and_then(|session| session.into_os_string().into_string().ok()),
+            muted: if told("--listening") { Some(false) } else { told("--muted").then_some(true) },
+            away: told("--away"),
+        },
+        kept,
     };
     let application = gpui_platform::application().with_assets(fndn::Assets);
     // Its picture is only in the Dock while a window is opened.
@@ -269,7 +282,7 @@ fn started_well(arguments: impl Iterator<Item = String>, tried_out: bool) -> Res
     let (mut arguments, mut profile) = (arguments, false);
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
-            "--silent" => {}
+            "--silent" | "--muted" | "--listening" | "--away" => {}
             // Finder starts an application with one of these.
             finder if finder.starts_with("-psn_") => {}
             "--profile" | "--resume" => {
@@ -304,7 +317,7 @@ mod tests {
             started_well(arguments.iter().map(ToString::to_string), tried_out).is_ok()
         };
         assert!(starts(&[], false) && starts(&["-psn_0_1"], false) && starts(&["--resume", "a"], false));
-        assert!(starts(&["--profile", "try", "--silent"], true));
+        assert!(starts(&["--profile", "try", "--silent"], true) && starts(&["--resume", "a", "--muted", "--away"], false));
         for wrong in [&["--help"][..], &["help"], &["--profile"], &["--profile", "--silent"], &["--card"]] {
             assert!(!starts(wrong, false), "{wrong:?}");
         }

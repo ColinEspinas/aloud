@@ -56,10 +56,12 @@ pub fn ends(asked: &str, cx: &App) {
 
 /// Ends the application and starts it again, as it was started.
 pub fn starts_again(cx: &mut App) {
-    let arguments: Vec<_> = std::env::args_os()
-        .skip(1)
-        .filter(|argument| !argument.to_string_lossy().starts_with("-psn_"))
-        .collect();
+    starts_again_with(std::env::args_os().skip(1).collect(), cx);
+}
+
+/// The same, with these `arguments`.
+pub fn starts_again_with(mut arguments: Vec<std::ffi::OsString>, cx: &mut App) {
+    arguments.retain(|argument| !argument.to_string_lossy().starts_with("-psn_"));
     // GPUI has macOS open it, which opens a program that is in no application
     // in a new terminal: what is allowed is then asked of that one.
     #[cfg(target_os = "macos")]

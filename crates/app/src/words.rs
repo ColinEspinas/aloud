@@ -110,6 +110,15 @@ pub fn escape_twice(language: Language) -> &'static str {
 }
 
 /// How the pill comes back, when no key brings it.
+/// It is another version than the last time.
+pub fn updated(language: Language) -> String {
+    let version = env!("CARGO_PKG_VERSION");
+    match language {
+        Language::English => format!("Updated to version {version}"),
+        Language::French => format!("Mis à jour en version {version}"),
+    }
+}
+
 pub fn comes_back(language: Language) -> &'static str {
     if cfg!(windows) {
         language.pick(

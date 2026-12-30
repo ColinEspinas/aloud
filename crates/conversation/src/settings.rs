@@ -206,6 +206,8 @@ pub struct Settings {
     pub left_alone: u8,
     /// `light`, `dark`, or the system's.
     pub theme: String,
+    /// New versions are fetched, and take the place of this one, by themselves.
+    pub updates: bool,
 }
 
 impl Default for Settings {
@@ -250,6 +252,7 @@ impl Default for Settings {
             learns: Offered::default(),
             left_alone: 0,
             theme: "system".into(),
+            updates: true,
         }
     }
 }
