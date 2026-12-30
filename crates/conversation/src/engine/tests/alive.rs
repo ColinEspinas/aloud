@@ -23,6 +23,11 @@ fn passes(tried: &mut Tried, long: u64) {
     tried.lives(move |_| Instant::now() > end);
 }
 
+/// Nobody says anything for long enough to be told something.
+fn falls_silent(tried: &mut Tried) {
+    tried.lives(|running| running.is_calm(Instant::now()));
+}
+
 fn asks_time(line: &Value) -> bool {
     line["method"] == "session/prompt" && told(line).contains("time")
 }
@@ -120,7 +125,7 @@ fn what_it_was_asked_before_a_sleep_is_asked_again() {
 fn what_it_goes_on_with_by_itself_is_told_once_nobody_speaks() {
     let mut tried = Tried::new(|_, line| prompted(line, || whole(line)));
     tried.says("Build it.");
-    passes(&mut tried, 1000);
+    falls_silent(&mut tried);
     // At once in a silence.
     by_itself(&mut tried, vec![writes("It is"), writes(" built.")]);
     assert!(tried.running.talk.listens());
@@ -157,7 +162,7 @@ fn what_they_ask_comes_before_what_it_said_by_itself() {
 fn what_they_say_while_it_goes_on_by_itself_is_answered_at_once() {
     let mut tried = Tried::new(|_, line| prompted(line, || whole(line)));
     tried.says("Build it.");
-    passes(&mut tried, 1000);
+    falls_silent(&mut tried);
     // It uses a tool, that isn't stopped.
     let tool = json!({ "sessionUpdate": "tool_call", "toolCallId": "t", "title": "cat", "kind": "execute", "status": "pending" });
     by_itself(&mut tried, vec![update("s1", tool)]);
@@ -167,7 +172,7 @@ fn what_they_say_while_it_goes_on_by_itself_is_answered_at_once() {
     assert_eq!(tried.lines(By::Agent), ["All right.", "All right."]);
     assert!(!tried.running.talk.works());
     // It only talks: it is cut off.
-    passes(&mut tried, 1000);
+    falls_silent(&mut tried);
     by_itself(&mut tried, vec![writes("It is built, and")]);
     tried.says("And in Rome?");
     assert_eq!(tried.asked(1)[4..], ["session/cancel", "session/prompt"]);
@@ -178,7 +183,7 @@ fn what_they_say_while_it_goes_on_by_itself_is_answered_at_once() {
 fn a_program_that_ends_while_it_goes_on_by_itself_leaves_nothing_under_way() {
     let mut tried = Tried::new(|_, line| prompted(line, || whole(line)));
     tried.says("Build it.");
-    passes(&mut tried, 1000);
+    falls_silent(&mut tried);
     by_itself(&mut tried, vec![writes("It is")]);
     let run = tried.running.runs;
     tried.running.take(Input::Agent(run, Said_::Ended(String::new())));

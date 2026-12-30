@@ -12,8 +12,8 @@ const NEAR: i32 = 8;
 const PRESSED: Duration = Duration::from_millis(if cfg!(test) { 60 } else { 450 });
 /// They are done writing once they wrote nothing for this long, or once they
 /// only went where it is written for that long.
-const WRITTEN: Duration = Duration::from_millis(if cfg!(test) { 150 } else { 2500 });
-const ENTERED: Duration = Duration::from_millis(if cfg!(test) { 400 } else { 6000 });
+const WRITTEN: Duration = Duration::from_millis(if cfg!(test) { 600 } else { 2500 });
+const ENTERED: Duration = Duration::from_millis(if cfg!(test) { 1200 } else { 6000 });
 /// What is shown may come a moment after the step before, and be out of sight
 /// for this long.
 const COMES: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 2500 });

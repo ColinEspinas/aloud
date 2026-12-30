@@ -1490,13 +1490,14 @@ fn a_field_is_done_once_they_wrote_in_it() {
     writes();
     tried.shown();
     tried.clicks(450, 10);
+    let mut last = Instant::now();
     for _ in 0..4 {
         std::thread::sleep(Duration::from_millis(60));
+        last = Instant::now();
         tried.keys();
     }
-    let ended = Instant::now();
     assert_eq!(tried.shown().0.text, "Click Save");
-    assert!(ended.elapsed() >= Duration::from_millis(140), "{:?}", ended.elapsed());
+    assert!(last.elapsed() >= Duration::from_millis(550), "{:?}", last.elapsed());
     // Still writing there says nothing of the next.
     tried.keys();
     tried.clicks(50, 10);
