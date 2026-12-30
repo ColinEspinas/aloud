@@ -462,12 +462,20 @@ impl Home {
     /// Whether the answers are written now: among others too, who would hear
     /// them.
     pub fn is_written(&self) -> bool {
-        self.settings.writes || self.shown.is_among_others()
+        self.settings.writes || self.shown.is_written()
+    }
+
+    /// Whether its button is on: whoever has no microphone reads the answers
+    /// whatever it says.
+    pub fn is_set_to_write(&self) -> bool {
+        self.settings.writes || self.shown.is_written() && !self.shown.by_hand
     }
 
     /// Answers in writing from now on, or aloud. A pill put away stays so.
     pub fn writes(&mut self, writes: bool, cx: &mut Context<Self>) {
         self.change(|settings| settings.writes = writes, cx);
+        // It may be set to speak already, and write for others not to hear it.
+        self.tell(Command::Writes(writes));
     }
 
     /// The user may change a setting by saying it: these follow.

@@ -262,6 +262,7 @@ pub struct Past {
     pleased: Option<Instant>,
     tidies: Option<Instant>,
     writes: Option<bool>,
+    aloud: bool,
     changed: Option<(Changed, Instant)>,
     begun: u32,
     /// What was asked for at the first start and is under way, and why it
@@ -402,9 +403,13 @@ impl Past {
         self.saying.clone_from(&seen.shown.saying);
         self.tidies = tidies(seen.shown).then(|| self.tidies.unwrap_or(now));
 
+        // In a call it is asked to be heard, or to write again, with no setting
+        // changed. That it is over isn't told.
+        let asked = std::mem::replace(&mut self.aloud, seen.shown.aloud) != seen.shown.aloud;
         if self
             .writes
             .is_some_and(|writes| writes != seen.settings.writes)
+            || asked && seen.shown.is_among_others()
         {
             self.changed = Some((Changed::Answers, now + CHANGED));
         }
@@ -612,7 +617,7 @@ impl Past {
     /// The answer to read, when there is one.
     fn answer(&self, seen: &Seen) -> Option<String> {
         // It is written on the screen itself.
-        let silent = seen.settings.writes || seen.shown.is_among_others();
+        let silent = seen.settings.writes || seen.shown.is_written();
         if silent && crate::native::WRITES_ON_SCREEN {
             return None;
         }
@@ -824,7 +829,9 @@ impl Past {
             Status::Listening | Status::Muted => {
                 if let Some((changed, _)) = self.changed {
                     plain(match changed {
-                        Changed::Answers => words::answers(seen.settings.writes, language),
+                        Changed::Answers => {
+                            words::answers(seen.settings.writes || seen.shown.is_written(), language)
+                        }
                         Changed::Conversation => words::begun(language),
                     })
                 } else if let Some((said, _)) = &self.said {
@@ -1166,6 +1173,24 @@ mod tests {
         assert!(card(0, false) && card(7, true) && card(9, true));
         assert!(card(11, false));
         assert!(!card(13, false) && !card(14, false));
+    }
+
+    #[test]
+    fn asked_to_be_heard_during_a_call_it_says_so_and_not_that_the_call_is_over() {
+        let (start, settings) = (Instant::now(), Settings::default());
+        let mut past = Past::default();
+        let mut says = |second: u64, in_call: bool, aloud: bool| {
+            let shown = Shown { in_call, aloud, ..shown(Status::Listening, Vec::new()) };
+            let (seen, now) = (seen(&shown, &settings), start + Duration::from_secs(second));
+            past.follows(&seen, now);
+            past.words(&seen, now).0.text
+        };
+        assert_eq!(says(0, true, false), "");
+        assert_eq!(says(20, true, true), words::answers(false, Language::English));
+        assert_eq!(says(40, true, true), "");
+        assert_eq!(says(60, true, false), words::answers(true, Language::English));
+        assert_eq!(says(80, true, true), words::answers(false, Language::English));
+        assert_eq!(says(100, false, false), "");
     }
 
     #[test]

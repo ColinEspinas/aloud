@@ -152,9 +152,20 @@ impl Running {
         self.next.muted || self.settings.listens == Listens::Held
     }
 
-    /// Whether it answers in writing.
+    /// Whether it answers in writing. Among others it does by itself, unless
+    /// the user asked to hear it since they are there.
     pub(super) fn writes(&self) -> bool {
-        self.settings.writes || self.is_among_others() || self.is_by_hand()
+        self.settings.writes || self.is_among_others() && !self.next.aloud || self.is_by_hand()
+    }
+
+    /// The user wants to hear its answers, whoever else does, or no longer. It
+    /// is for as long as others are there: with none, the settings say it.
+    pub(super) fn is_heard_by_all(&mut self, aloud: bool) {
+        self.next.aloud = aloud && self.is_among_others();
+        self.tell_reached();
+        let switched = self.talk.writes(self.writes());
+        self.act(switched);
+        self.settle();
     }
 
     /// The settings the agent is to answer by.
@@ -222,6 +233,7 @@ impl Running {
     /// user chooses otherwise. What it does goes on.
     fn others_come_or_go(&mut self) {
         self.attending.among_others = self.is_among_others();
+        self.next.aloud &= self.attending.among_others;
         self.attending.in_a_room = self.is_in_a_room();
         let was_in_a_call = std::mem::replace(&mut self.attending.in_a_call, self.next.in_call);
         self.tell_reached();

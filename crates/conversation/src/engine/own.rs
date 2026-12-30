@@ -57,8 +57,9 @@ const UNDONE: &str = "The user undid what was last changed of the settings.";
 
 /// What takes back what was told last.
 pub(super) enum Back {
-    /// The settings that were changed, as they were.
-    Settings(Map<String, Value>),
+    /// The settings that were changed, as they were, and whether it was heard
+    /// though others are there, when that changed.
+    Settings(Map<String, Value>, Option<bool>),
     Remembers(Vec<String>),
     /// What the user had selected, and what was written over it.
     Replaced(doer::Replaced),
@@ -622,10 +623,12 @@ impl Running {
             usual: &audio::usual,
         };
         if name.is_empty() {
-            self.own.told.push(own::listed(&self.settings, &there));
+            self.own.told.push(own::listed(&self.answers(), &there));
             return Vec::new();
         }
-        let put = match own::put(&self.settings, name, asked, &there) {
+        // In a call it writes though it is set to speak: it isn't that already.
+        let as_it_is = |not| if name == own::ANSWERS && self.is_among_others() { own::put(&self.answers(), name, asked, &there) } else { Err(not) };
+        let put = match own::put(&self.settings, name, asked, &there).or_else(as_it_is) {
             Ok(put) => put,
             Err(Not(why)) => {
                 // Said first: a list of what there is reads like a success.
@@ -635,7 +638,14 @@ impl Running {
         };
         let values = own::changes(&self.settings, &put.settings);
         let Some(lowers) = own::lowers(&self.settings, &put.settings) else {
+            let was_aloud = self.next.aloud;
             self.sets(values, put.news);
+            if name == own::ANSWERS {
+                self.is_heard_by_all(!put.settings.writes);
+                if let Some((_, Back::Settings(_, aloud))) = &mut self.own.back {
+                    aloud.get_or_insert(was_aloud);
+                }
+            }
             return Vec::new();
         };
         if !lowers.is_asked_by(self.consent.said().iter()) {
@@ -664,11 +674,12 @@ impl Running {
             self.own.later = Some((values, news));
             return;
         }
-        let mut before = self.has_set(&values);
+        let (mut before, mut aloud) = (self.has_set(&values), None);
         self.own.together += 1;
         let more = match self.own.back.take() {
-            Some((_, Back::Settings(first))) if self.own.together > 1 => {
+            Some((_, Back::Settings(first, first_aloud))) if self.own.together > 1 => {
                 before.extend(first);
+                aloud = first_aloud;
                 true
             }
             _ => false,
@@ -680,7 +691,7 @@ impl Running {
             self.own.together = 1;
             news
         };
-        self.tells(news, Some(Back::Settings(before)));
+        self.tells(news, Some(Back::Settings(before, aloud)));
     }
 
     /// Changes these settings, here and in the window: the values there were.
@@ -701,11 +712,12 @@ impl Running {
         self.next.set.drain(..old);
     }
 
-    /// The user said to answer in writing, or aloud.
-    pub(super) fn has_switched(&mut self, writes: bool) {
+    /// The user said to answer in writing, or aloud. `before` is whether the
+    /// setting was to write, and whether it was heard though others are there.
+    pub(super) fn has_switched(&mut self, writes: bool, before: (bool, bool)) {
         let values = |writes: bool| Map::from_iter([("writes".to_string(), Value::from(writes))]);
         self.tells_settings(values(writes));
-        self.tells(own::answers(writes, self.words()), Some(Back::Settings(values(!writes))));
+        self.tells(own::answers(writes, self.words()), Some(Back::Settings(values(before.0), Some(before.1))));
     }
 
     /// They are asked before everything once they say so, whatever the agent
@@ -761,8 +773,11 @@ impl Running {
         };
         self.is_told();
         match back {
-            Back::Settings(values) => {
+            Back::Settings(values, aloud) => {
                 self.has_set(&values);
+                if let Some(aloud) = aloud {
+                    self.is_heard_by_all(aloud);
+                }
                 self.own.since.push(UNDONE);
             }
             Back::Remembers(lines) => self.corrects(&lines),

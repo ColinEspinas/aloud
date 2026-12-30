@@ -68,9 +68,12 @@ const PAUSES: [u64; 3] = [300, 400, 900];
 const LONGEST_NAME: usize = 24;
 const LONGEST_STYLE: usize = 200;
 
+/// The one that says whether it answers aloud or in writing.
+pub const ANSWERS: &str = "answers";
+
 const CHOICES: &[Choice] = &[
     Choice {
-        name: "answers",
+        name: ANSWERS,
         called: ["Answers", "Réponses"],
         values: &[("spoken", ["aloud", "à voix haute"]), ("written", ["in writing", "par écrit"])],
         is: |settings| usize::from(settings.writes),

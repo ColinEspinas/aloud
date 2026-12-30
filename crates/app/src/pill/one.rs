@@ -730,7 +730,7 @@ impl Pill {
         let colors = theme.colors();
         let home = self.home.read(cx);
         let language = home.language();
-        let (muted, writes) = (home.shown.muted, home.settings.writes);
+        let (muted, writes) = (home.shown.muted, home.is_set_to_write());
         let key = home.one_key();
         // While notes are taken the user is heard, even when it isn't for it:
         // in a call, it isn't unless they want it to be.

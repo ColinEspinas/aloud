@@ -278,6 +278,129 @@ fn in_a_call_it_is_quiet_and_writes_and_comes_back() {
     assert!(!tried.running.next.muted && tried.running.talk.reads);
 }
 
+/// A conversation whose voice is only written down: what it is given to say.
+fn spoken_by(prompted: impl FnMut(usize, &Value) -> Vec<Does> + 'static) -> (Tried, Receiver<Say>) {
+    let (mut tried, _) = heard_by(Listens::Always, prompted);
+    let (say, said) = channel();
+    tried.running.local = Some(say);
+    tried.is_told(Command::Settings(Box::new(Settings { writes: false, ..Settings::default() })));
+    tried.hears("Good morning.");
+    assert!(is_said(&said));
+    (tried, said)
+}
+
+fn is_said(said: &Receiver<Say>) -> bool {
+    said.try_iter().filter(|say| matches!(say, Say::Piece { .. })).count() > 0
+}
+
+/// An agent that has its answers spoken, or written, when it is asked to in
+/// words of the user's own.
+fn switches() -> impl FnMut(usize, &Value) -> Vec<Does> + 'static {
+    super::own::keeping(|told| {
+        let said = told.rsplit('\n').next().unwrap_or_default();
+        match said {
+            said if said.contains("hear you") => "Here I am.\n/setting answers spoken".into(),
+            said if said.contains("hush") => "All right.\n/setting answers written".into(),
+            _ => "It is noon.".into(),
+        }
+    })
+}
+
+#[test]
+fn asked_for_aloud_during_a_call_its_answers_are_heard_until_it_ends() {
+    type Way<'a> = (&'a str, &'a dyn Fn(&mut Tried));
+    let settings = |writes| Command::Settings(Box::new(Settings { writes, ..Settings::default() }));
+    let ways: [Way; 4] = [
+        ("in words of their own", &|tried| tried.hears("I would like to hear you now.")),
+        ("in so many words", &|tried| tried.hears("Answer out loud.")),
+        ("with its button", &|tried| tried.is_told(Command::Writes(false))),
+        ("in the settings", &|tried| {
+            tried.is_told(settings(true));
+            tried.is_told(settings(false));
+        }),
+    ];
+    for (way, asks) in ways {
+        let (mut tried, said) = spoken_by(switches());
+        tried.is_in_a_call(true);
+        tried.hears("What time is it?");
+        assert!(!is_said(&said) && tried.given().1.contains("read, not heard"), "{way}: the others would hear it");
+        asks(&mut tried);
+        said.try_iter().for_each(drop);
+        // Whatever else happens meanwhile.
+        for again in 0..2 {
+            tried.attends(1.);
+            tried.is_told(settings(false));
+            tried.hears("And now?");
+            assert!(is_said(&said), "{way}, {again}");
+            assert_eq!(tried.given().1.contains("read aloud to the user"), again == 0, "{way}: it is told once");
+        }
+        assert!(!tried.running.settings.writes && tried.running.next.aloud);
+        // It was for that call: the next one has it write again.
+        tried.is_in_a_call(false);
+        tried.hears("And now?");
+        assert!(is_said(&said), "{way}: nobody else is there any more");
+        tried.is_in_a_call(true);
+        tried.hears("And now?");
+        assert!(!is_said(&said) && !tried.running.next.aloud, "{way}: this is another call");
+    }
+}
+
+#[test]
+fn asked_for_aloud_during_a_call_it_writes_again_when_they_say_so_or_take_it_back() {
+    let (mut tried, said) = spoken_by(switches());
+    tried.is_in_a_call(true);
+    for asks in ["I would like to hear you now.", "Answer out loud."] {
+        tried.hears(asks);
+        assert!(tried.running.next.aloud, "{asks}");
+        let id = tried.running.next.news.as_ref().expect("it is told").id;
+        tried.is_told(Command::Undo(id));
+        said.try_iter().for_each(drop);
+        tried.hears("What time is it?");
+        assert!(!is_said(&said) && !tried.running.next.aloud, "{asks}");
+        assert!(!tried.running.settings.writes, "{asks}: once it is over, it answers as before");
+    }
+    tried.hears("I would like to hear you now.");
+    tried.hears("Now hush, please.");
+    said.try_iter().for_each(drop);
+    tried.hears("What time is it?");
+    assert!(!is_said(&said) && tried.running.settings.writes);
+}
+
+#[test]
+fn asked_during_a_call_how_it_is_set_the_agent_knows_that_it_writes() {
+    let (mut tried, _said) = spoken_by(super::own::keeping(|told| {
+        let said = told.rsplit('\n').next().unwrap_or_default();
+        if said.contains("set") { "Let me see.\n/setting".into() } else { "All right.".into() }
+    }));
+    let told = |tried: &mut Tried| {
+        tried.hears("How are you set?");
+        let told = tried.given().1;
+        told.lines().find(|line| line.contains("answers")).unwrap_or(&told).to_string()
+    };
+    let alone = told(&mut tried);
+    tried.is_in_a_call(true);
+    let in_a_call = told(&mut tried);
+    tried.is_told(Command::Writes(false));
+    assert_ne!(alone, in_a_call);
+    assert_eq!(told(&mut tried), alone);
+}
+
+#[test]
+fn asked_for_aloud_while_notes_are_taken_its_answers_are_heard_until_they_end() {
+    let (mut tried, said) = spoken_by(switches());
+    tried.takes_notes();
+    tried.hears("Answer out loud.");
+    said.try_iter().for_each(drop);
+    tried.hears("What time is it?");
+    assert!(is_said(&said) && tried.running.next.aloud);
+    // The call they are in from then on is no reason to be quiet again.
+    tried.is_in_a_call(true);
+    tried.hears("And now?");
+    assert!(is_said(&said));
+    tried.is_in_a_call(false);
+    assert!(!tried.running.noting.takes() && !tried.running.next.aloud && tried.running.talk.reads);
+}
+
 /// An agent that does what it is asked of how it listens.
 fn sets() -> impl FnMut(usize, &Value) -> Vec<Does> + 'static {
     super::own::keeping(|told| {

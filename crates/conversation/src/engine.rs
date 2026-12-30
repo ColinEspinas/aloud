@@ -62,6 +62,9 @@ pub enum Command {
     Stop,
     Answer(Answer),
     Mute(bool),
+    /// Answers in writing from now on, or aloud: to be heard by others too,
+    /// when they are there.
+    Writes(bool),
     Settings(Box<Settings>),
     /// The key of ElevenLabs. Empty when there is none.
     Key(String),
@@ -222,6 +225,9 @@ pub struct Shown {
     pub remembers: Arc<[String]>,
     /// The user is in a call: it keeps quiet, and may offer to take notes.
     pub in_call: bool,
+    /// The user asked to hear its answers since others are there: it does as
+    /// they say until these leave.
+    pub aloud: bool,
     /// The key is held: what is said goes as it is let go of.
     pub held: bool,
     /// It hears nothing that is for it until it is called by its name, or its
@@ -245,6 +251,12 @@ impl Shown {
     /// not to be heard by them nor written down. So it is for who writes to it.
     pub fn is_among_others(&self) -> bool {
         self.in_call || self.notes.is_some() || self.by_hand
+    }
+
+    /// Whether it writes for that, whatever the settings say: not when the user
+    /// asked to hear it all the same.
+    pub fn is_written(&self) -> bool {
+        self.by_hand || self.is_among_others() && !self.aloud
     }
 }
 
@@ -2009,6 +2021,10 @@ impl Running {
                 self.mutes(muted);
                 Vec::new()
             }
+            Command::Writes(writes) => {
+                self.is_heard_by_all(!writes);
+                Vec::new()
+            }
             Command::Offers(offers) => {
                 self.talk.offers(offers);
                 Vec::new()
@@ -2216,6 +2232,9 @@ impl Running {
     fn change(&mut self, settings: Settings) -> Vec<Act> {
         let before = std::mem::replace(&mut self.settings, settings);
         self.tell_reached();
+        if before.writes != self.settings.writes {
+            self.is_heard_by_all(!self.settings.writes);
+        }
         let switched = self.talk.writes(self.writes());
         self.act(switched);
         self.settle();
@@ -2522,8 +2541,9 @@ impl Running {
                     Ok(())
                 }
                 Act::Writes(writes) => {
-                    self.settings.writes = writes;
-                    self.has_switched(writes);
+                    let before = (std::mem::replace(&mut self.settings.writes, writes), self.next.aloud);
+                    self.is_heard_by_all(!writes);
+                    self.has_switched(writes, before);
                     self.next.missing = self.missing();
                     if !writes && self.local.is_none() || self.settings.who() == Voice::Natural {
                         self.start_voices();
