@@ -131,12 +131,13 @@ impl Sound {
         }
     }
 
-    /// The same without its last consonant, when it ends with one and has
-    /// another.
+    /// The same without its last consonant, when it ends with one and there is
+    /// enough left to tell it by: "Allo" is, what is left of "Bob" is any "beau".
     fn unended(&self) -> Option<Self> {
         let [consonants @ .., _] = &self.consonants[..] else { return None };
         let [vowels @ .., last] = &self.vowels[..] else { return None };
-        (last.is_empty() && !consonants.is_empty())
+        let told = !consonants.is_empty() && vowels.iter().filter(|vowels| !vowels.is_empty()).count() > 1;
+        (last.is_empty() && told)
             .then(|| Self { consonants: consonants.to_vec(), vowels: vowels.to_vec() })
     }
 
@@ -390,6 +391,7 @@ mod tests {
         // One that ends with a vowel is all there, and so is a short one.
         assert!(!nearly("Léa", "Les amis, ouvrez-le vite."));
         assert!(!nearly("Al", "À la une ce soir."));
+        assert!(!nearly("Bob", "Beau travail, tout le monde."));
     }
 
     #[test]
@@ -411,6 +413,9 @@ mod tests {
             ("Léa", "Là, ouvre-le.", None),
             ("Max", "Max ouvre-le.", Some("ouvre-le.")),
             ("Max", "Mais ouvre-le.", None),
+            ("Bob", "Bob arrête.", Some("arrête.")),
+            ("Bob", "Bon, on y va demain.", None),
+            ("Bob", "Bobby is coming at noon.", None),
             ("Claude", "Cloud, open it.", Some("open it.")),
             ("Mon ami", "Mon ami, ouvre-le.", Some("ouvre-le.")),
             ("Mon ami", "Mon amie ouvre-le.", Some("ouvre-le.")),
