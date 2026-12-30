@@ -21,8 +21,9 @@ A small pill stays over your other windows. It listens, presses, types and draws
 for you, and answers out loud. *Aloud is a working name, and this is an early
 version.*
 
-<sub>In these pictures, the pill, the orb, the pointer and the drawings are Aloud's
-own. The desktop around them is made up, and the waits are shortened.</sub>
+<sub>In these pictures, the pill, the orb, the window, the pointer and the drawings
+are Aloud's own. What is around them and in them is made up, and the waits are
+shortened.</sub>
 
 ## What it does
 
@@ -55,6 +56,13 @@ leaves you your mouse, your keyboard and the window you are in. "Tell me when th
 export is over", and it keeps an eye on it. What is under way is behind the ball,
 where you look at it or stop it.
 
+<picture>
+  <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="assets/readme/behind-dark.webp">
+  <source media="(prefers-reduced-motion: reduce)" srcset="assets/readme/behind-light.webp">
+  <source media="(prefers-color-scheme: dark)" srcset="assets/readme/behind-moves-dark.webp">
+  <img alt="A mail is being written. Told “Fill that form in while I finish my mail”, Aloud fills the form in the window behind, then tells that it is filled in." src="assets/readme/behind-moves-light.webp" width="100%">
+</picture>
+
 ### It takes notes
 
 "Take notes", in a call, a lecture or a video: what you and the others say is
@@ -67,6 +75,11 @@ Lina and Tom?" Nobody's voice is learnt without your yes. Call it by its name to
 ask it something: it answers in writing. With four people around a table,
 it is right about who said what more than eight times in ten, and less when
 someone is far from the microphone.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/readme/notes-dark.webp">
+  <img alt="The notes of a meeting in Aloud's window: a summary, what was decided, what is to be done and by whom, and what the user wrote." src="assets/readme/notes-light.webp" width="100%">
+</picture>
 
 ### It asks when it matters
 
@@ -112,6 +125,11 @@ alone what others say around you. When it isn't sure, it counts it as yours, and
 the key you hold works for anyone. "That was me", "that wasn't me", "forget my
 voice" are enough to put it right.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/readme/yours-dark.webp">
+  <img alt="While it downloads, Aloud shows the first of three sentences to read aloud: “On Sunday we walked along the river, and the children counted eleven boats.”" src="assets/readme/yours-light.webp" width="100%">
+</picture>
+
 ### It knows when you talk to someone else
 
 To a friend beside you, on the phone, in a call or to yourself: it answers nothing,
@@ -119,6 +137,13 @@ does nothing, and leaves it out of the conversation. It goes by what is said, an
 can be wrong. What you type, and what you say with the key held, is always for it.
 If you would rather call it each time, have it listen "When I say “Aloud”", in the
 settings: it then answers to its name only.
+
+<picture>
+  <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="assets/readme/aside-dark.webp">
+  <source media="(prefers-reduced-motion: reduce)" srcset="assets/readme/aside-light.webp">
+  <source media="(prefers-color-scheme: dark)" srcset="assets/readme/aside-moves-dark.webp">
+  <img alt="“Shall we eat at one?”, said to Tom: Aloud answers nothing. “Aloud, when is my next meeting?”: it answers “At half past two, with Lina.”" src="assets/readme/aside-moves-light.webp" width="100%">
+</picture>
 
 ### A friend can talk to it too
 
@@ -128,17 +153,32 @@ are answered as you are, but what is yours stays so: before it looks at your
 calendar, your files or your screen for them, it asks you. With Claude, nothing
 is opened for them until you say yes; other agents are only told to ask.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/readme/friend-dark.webp">
+  <img alt="Over a window of photos, Aloud asks: “Someone else is calling me. ‘Can you send me the third one?’ Shall I listen to them too?”, with No and Yes." src="assets/readme/friend-light.webp" width="100%">
+</picture>
+
 ### Nothing to learn by heart
 
 You talk: that is all there is to it. "Speak slower", "remember that I use
 Firefox", "don't look at this", "go on with yesterday's". One key, if you want
 one: hold it to talk, press it once for quiet. In a call, it goes quiet by itself.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/readme/words-dark.webp">
+  <img alt="Four things said, and what Aloud answers, each with a way to undo it. “Speak slower”: “Speed: slower”. “Remember that I use Firefox”: “I'll remember”. “Don't look at this”: “I don't look at My bank any more”. “Go on with yesterday's”: “The invoices of May”." src="assets/readme/words-light.webp" width="100%">
+</picture>
+
 ### Any agent
 
 It speaks the [Agent Client Protocol](https://agentclientprotocol.com): made with
 Claude first, with Codex, Gemini CLI and OpenCode in the same settings, not much
 tried yet. Each uses the account you sign in to it with.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/readme/agent-dark.webp">
+  <img alt="The choice of an agent in Aloud's settings: Claude, Gemini CLI, opencode and Codex." src="assets/readme/agent-light.webp" width="100%">
+</picture>
 
 ### Your voice stays here
 
@@ -153,6 +193,11 @@ a file that only your computer can read, sent nowhere. The sound isn't kept. It
 isn't a lock: a recording, or a voice close to yours, can pass, so what it asks
 before acting never relies on it. The same is kept of someone you let in, and
 forgotten within the day if they have no name.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/readme/stays-dark.webp">
+  <img alt="On your computer: what you say, turned into words; the print of your voice; conversations and notes; what it remembers. To the agent you chose: words as text, and pictures of your screen while it works on it. To ElevenLabs, only if you choose it: its answers." src="assets/readme/stays-light.webp" width="100%">
+</picture>
 
 ## Where it works
 
