@@ -625,6 +625,17 @@ fn with_form(said: &'static str) -> (Tried, Arc<Form>) {
 }
 
 #[test]
+fn the_agent_is_told_that_they_are_in_a_call_while_they_are() {
+    let (mut tried, _form) = with_form("Ten to nine.");
+    for (at, in_call) in [true, false].into_iter().enumerate() {
+        tried.running.next.in_call = in_call;
+        tried.says("What time is it?");
+        tried.lives(|running| running.talk.view().lines.iter().filter(|line| line.by == By::Agent).count() == at + 1);
+        assert_eq!(tried.given().1.contains("The user is in a call"), in_call);
+    }
+}
+
+#[test]
 fn what_they_say_after_type_is_written_at_their_cursor_without_the_agent() {
     let (mut tried, form) = with_form("");
     form.press(Point { x: 30, y: 30 }, Button::Left, 1, &[]).expect("pressed");

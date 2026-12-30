@@ -45,6 +45,7 @@ const BACK: &str = "The earlier conversation the user speaks of below is this on
 const HERE: &str = "You are in it: the earlier conversation is this one, what was said above. Answer the user from that, without a word about looking for it.";
 /// Before what came of its own steps.
 const CAME: &str = "This is from the application, about your steps. The user doesn't see it.";
+const TO_YOU: &str = "The user said that to you, and to nobody else: answer it.";
 const NOT_ASKED: &str = "Not remembered: only what the user asks you to remember is. If it is worth it, ask them first.";
 const SECRET: &str = "Not remembered: a password, a card's number or a code never is. Tell the user.";
 const FULL: &str = "Not remembered: there is no room left. The user can take some away, in the settings window or by telling you to forget it.";
@@ -191,6 +192,12 @@ impl Own {
         self.remembered.clear();
     }
 
+    /// What is written down of the conversation going on.
+    #[cfg(test)]
+    pub fn kept(&self) -> String {
+        std::fs::read_to_string(self.record.place().join("said.txt")).expect("it is kept")
+    }
+
     #[cfg(test)]
     pub fn make_old(&mut self) {
         self.old = Some(Instant::now());
@@ -262,13 +269,13 @@ impl Running {
     /// up to date.
     pub(super) fn records(&mut self) {
         let (said, going) = self.talk.to_keep();
-        let long = going.as_ref().map_or(0, |going| going.text.len());
-        let more = going.is_some() && long != self.own.going;
+        let long = going.iter().map(|going| going.text.len()).sum();
+        let more = long != self.own.going;
         let soon = self.own.written.is_some_and(|written| written.elapsed() < OFTEN);
         self.own.owes = said.is_empty() && more && soon;
         if !said.is_empty() || more && !soon {
             (self.own.written, self.own.going) = (Some(Instant::now()), long);
-            let written = self.own.record.says(said, going.as_slice());
+            let written = self.own.record.says(said, &going);
             self.tells_trouble(written);
         }
         let record = &self.own.record;
@@ -491,6 +498,7 @@ impl Running {
     /// Does what the agent asks of the application.
     pub(super) fn does(&mut self, step: Step, now: Instant) -> Vec<Act> {
         match step {
+            Step::Aside => self.leaves_it_to_them(),
             Step::Remember(text) => self.remembers_it(&text),
             Step::Forget(text) => self.forgets_it(&text),
             Step::Setting(name, asked) => return self.puts_setting(&name, &asked, now),
@@ -498,6 +506,19 @@ impl Running {
             step => self.does_aside(step),
         }
         Vec::new()
+    }
+
+    /// What it was just told was said to someone else, as the agent tells.
+    fn leaves_it_to_them(&mut self) {
+        if !self.talk.was_aside() {
+            self.own.told.push(TO_YOU.into());
+            return;
+        }
+        log::info!("heard: it was said to someone else");
+        // It allows nothing, of what it goes on with either.
+        if !self.talk.follows().cut {
+            self.is_for_nobody();
+        }
     }
 
     /// Whether the user asked for it, in words that `ask` for just that, or by

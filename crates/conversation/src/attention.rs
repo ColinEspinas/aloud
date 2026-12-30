@@ -1,65 +1,76 @@
 //! Whether what is said near it is for it, when it is to be called by its
-//! name: called, it stays awake as long as a conversation goes on, then
-//! dozes. No sound and no clock of its own.
+//! name: it is each time, and only what it asks is answered without. Called
+//! by its name alone, it waits for what they want. No sound and no clock of its
+//! own.
 
 use crate::talk::worded;
 use speech::hearing::Heard;
 use std::time::{Duration, Instant};
 
-/// How long it stays awake for more, once they or it said something.
-const AWAKE: Duration = Duration::from_secs(8);
-/// The same once it asked them something: they may think.
+/// How long it waits for what they want, once they said its name alone.
+const CALLED: Duration = Duration::from_secs(8);
+/// How long for the answer to what it asked them: they may think.
 const ASKED: Duration = Duration::from_secs(20);
 /// How long its own voice may still be in the microphone.
 const ECHO: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Default)]
 pub struct Attention {
+    /// It goes by its name.
+    named: bool,
     /// Until when it needs no name.
     until: Option<Instant>,
-    /// They are speaking to it, and whether they called it to.
-    heard: Option<bool>,
-    /// It is answering or at work, and it asks them something.
-    busy: bool,
+    /// They are speaking to it.
+    heard: bool,
+    /// They said its name, and what they want comes with it or after.
+    called: bool,
+    /// It asks them something.
     asks: bool,
     /// Until when its name may be heard from its own voice.
     own: Option<Instant>,
-    /// Others are in the room, and talk to one another.
-    among: bool,
 }
 
 impl Attention {
-    /// Whether others are in the room: once it has answered, what is said next
-    /// is for them. Only its name alone, or a question of its own, keeps it
-    /// awake.
-    pub fn among(&mut self, others: bool) {
-        if others && !self.among {
-            self.until = None;
+    /// Whether it goes by its name from now on. What was said before was said
+    /// to it without.
+    pub fn is_named(&mut self, named: bool) {
+        if named && !self.named {
+            (self.until, self.called) = (None, false);
         }
-        self.among = others;
+        self.named = named;
     }
 
     /// Takes in what was heard: nothing is told of what isn't for it.
     pub fn heard(&mut self, heard: &Heard, now: Instant) {
         match heard {
-            Heard::Started => self.heard = Some(!self.is_awake(now)),
-            // Its name alone wakes it, a noise doesn't keep it awake.
+            Heard::Started => {
+                self.called |= !self.is_awake(now);
+                self.heard = true;
+            }
             Heard::Said { text, .. } => {
-                let called = self.heard.take().unwrap_or_default();
-                if called && !(self.among && worded(text)) || worded(text) && !self.among {
-                    self.stays(AWAKE, now);
+                self.heard = false;
+                if worded(text) {
+                    // What they say next may be for someone else.
+                    self.until = None;
+                } else if self.called {
+                    self.stays(CALLED, now);
                 }
             }
             _ => {}
         }
     }
 
-    /// Takes in whether it is `busy`, and whether it `asks` them something.
-    pub fn goes(&mut self, busy: bool, asks: bool, now: Instant) {
-        if asks && !self.asks || self.busy && !busy && (asks || !self.among) {
-            self.stays(if asks { ASKED } else { AWAKE }, now);
+    /// Whether what they just said came with its name, or after it alone.
+    pub fn was_called(&mut self) -> bool {
+        std::mem::take(&mut self.called) && self.named
+    }
+
+    /// Takes in whether it `asks` them something.
+    pub fn goes(&mut self, asks: bool, now: Instant) {
+        if asks && !self.asks {
+            self.called = false;
+            self.stays(ASKED, now);
         }
-        self.busy = busy;
         self.asks = asks;
     }
 
@@ -75,7 +86,7 @@ impl Attention {
 
     /// Whether they need not say its name.
     pub fn is_awake(&self, now: Instant) -> bool {
-        self.heard.is_some() || self.until.is_some_and(|until| now < until)
+        self.heard || self.until.is_some_and(|until| now < until)
     }
 
     /// When it dozes, if nothing more is said.
@@ -92,6 +103,12 @@ impl Attention {
 mod tests {
     use super::*;
 
+    fn named() -> (Attention, Instant) {
+        let mut attention = Attention::default();
+        attention.is_named(true);
+        (attention, Instant::now())
+    }
+
     fn said(text: &str) -> Heard {
         Heard::Said { text: text.into(), deciphered_in: Duration::ZERO }
     }
@@ -101,73 +118,71 @@ mod tests {
     }
 
     #[test]
-    fn called_it_stays_awake_for_what_follows_then_dozes() {
-        let (mut attention, now) = (Attention::default(), Instant::now());
+    fn it_is_called_each_time() {
+        let (mut attention, now) = named();
         assert!(!attention.is_awake(now));
         attention.heard(&Heard::Started, now);
         // However long they speak.
         assert!(attention.is_awake(after(now, 60.)));
         attention.heard(&said("Open it."), after(now, 60.));
-        attention.goes(true, false, after(now, 60.));
-        assert!(attention.is_awake(after(now, 67.)));
-        // It answers at length: who speaks over it says its name.
-        assert!(!attention.is_awake(after(now, 69.)));
-        attention.goes(false, false, after(now, 90.));
-        assert_eq!(attention.due(after(now, 90.)), Some(after(now, 98.)));
-        assert!(attention.is_awake(after(now, 97.)));
-        assert!(!attention.is_awake(after(now, 98.)));
-        assert_eq!(attention.due(after(now, 98.)), None);
+        assert!(attention.was_called());
+        assert!(!attention.is_awake(after(now, 60.)), "what they say next is for the others");
+        attention.goes(false, after(now, 63.));
+        assert!(!attention.is_awake(after(now, 63.)));
+        assert_eq!(attention.due(after(now, 63.)), None);
     }
 
     #[test]
-    fn its_name_alone_wakes_it_and_a_noise_doesnt_keep_it_awake() {
-        let (mut attention, now) = (Attention::default(), Instant::now());
+    fn called_by_its_name_alone_it_waits_for_what_they_want() {
+        let (mut attention, now) = named();
         attention.heard(&Heard::Started, now);
         attention.heard(&said(""), now);
         assert!(attention.is_awake(after(now, 7.)));
-        // A cough while it is awake.
-        attention.heard(&Heard::Started, after(now, 7.));
-        attention.heard(&said(""), after(now, 7.5));
+        assert_eq!(attention.due(now), Some(after(now, 8.)));
         assert!(!attention.is_awake(after(now, 8.)));
+        attention.heard(&Heard::Started, after(now, 7.));
+        attention.heard(&said("Open it."), after(now, 9.));
+        assert!(attention.was_called() && !attention.was_called());
+        assert!(!attention.is_awake(after(now, 9.)));
     }
 
     #[test]
     fn who_is_asked_something_has_time_to_answer() {
-        let (mut attention, now) = (Attention::default(), Instant::now());
-        // A question before a step, in the middle of its work.
-        attention.goes(true, false, now);
-        attention.goes(true, true, after(now, 40.));
-        assert!(attention.is_awake(after(now, 59.)));
-        assert!(!attention.is_awake(after(now, 61.)));
-        // One that ends what it says.
-        attention.goes(false, true, after(now, 100.));
-        assert!(attention.is_awake(after(now, 119.)));
+        let (mut attention, now) = named();
+        attention.goes(true, now);
+        assert!(attention.is_awake(after(now, 19.)) && !attention.is_awake(after(now, 20.)));
+        // A cough leaves them as long.
+        attention.heard(&Heard::Started, after(now, 5.));
+        attention.heard(&said(""), after(now, 6.));
+        assert!(attention.is_awake(after(now, 19.)) && !attention.is_awake(after(now, 20.)));
+        // They said something, and not its name: the next isn't for it.
+        attention.heard(&Heard::Started, after(now, 7.));
+        attention.heard(&said("The blue one."), after(now, 8.));
+        assert!(!attention.was_called() && !attention.is_awake(after(now, 8.)));
+        // The question is still there, and wakes it no more.
+        attention.goes(true, after(now, 9.));
+        assert!(!attention.is_awake(after(now, 9.)));
+        attention.goes(false, after(now, 10.));
+        attention.goes(true, after(now, 11.));
+        assert!(attention.is_awake(after(now, 30.)));
     }
 
     #[test]
-    fn among_others_it_is_called_each_time() {
+    fn what_was_said_before_it_went_by_its_name_doesnt_keep_it_awake() {
         let (mut attention, now) = (Attention::default(), Instant::now());
-        attention.heard(&said("Take notes."), now);
-        attention.among(true);
-        assert!(!attention.is_awake(now), "what they say next is for the others");
+        attention.goes(true, now);
         attention.heard(&Heard::Started, now);
-        assert!(attention.is_awake(now));
-        attention.heard(&said("What did Lina say?"), after(now, 2.));
-        attention.goes(true, false, after(now, 2.));
-        attention.goes(false, false, after(now, 5.));
-        assert!(!attention.is_awake(after(now, 5.)));
-        // Called by its name alone, it waits for what they want.
-        attention.heard(&Heard::Started, after(now, 10.));
-        attention.heard(&said(""), after(now, 11.));
-        assert!(attention.is_awake(after(now, 18.)) && !attention.is_awake(after(now, 19.)));
-        // And for the answer to what it asks.
-        attention.goes(false, true, after(now, 30.));
-        assert!(attention.is_awake(after(now, 49.)));
+        attention.heard(&said(""), now);
+        assert!(!attention.was_called(), "it had no need to be");
+        attention.is_named(true);
+        assert!(!attention.is_awake(now));
+        attention.goes(true, now);
+        assert!(!attention.is_awake(now));
     }
 
     #[test]
     fn its_own_voice_doesnt_call_it() {
-        let (mut attention, now) = (Attention::default(), Instant::now());
+        let (mut attention, now) = named();
         assert!(!attention.may_be_its_voice(now));
         attention.says_its_name(now);
         assert!(attention.may_be_its_voice(after(now, 0.9)));

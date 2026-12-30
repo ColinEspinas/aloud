@@ -21,6 +21,8 @@ pub struct Record {
     kept: bool,
     /// How much of `said.txt` is of lines that won't change.
     whole: u64,
+    /// After them, there are some that may.
+    more: bool,
     /// What the disk refused, for the next time.
     waits: Vec<Said>,
     /// The user said something in it.
@@ -40,6 +42,7 @@ impl Library {
             known: Known::default(),
             kept: false,
             whole: 0,
+            more: false,
             waits: Vec::new(),
             asked: false,
             answered: false,
@@ -56,6 +59,7 @@ impl Library {
             known: self.known(id),
             kept: true,
             whole: 0,
+            more: false,
             waits: Vec::new(),
             asked: true,
             answered: true,
@@ -102,9 +106,9 @@ impl Record {
     }
 
     /// Adds `said`, and after it what is `going`: that is written again each
-    /// time, until it is given as said.
+    /// time, until it is given as said, or no longer given.
     pub fn says(&mut self, said: Vec<Said>, going: &[Said]) -> io::Result<()> {
-        if said.is_empty() && going.is_empty() && self.waits.is_empty() {
+        if said.is_empty() && going.is_empty() && self.waits.is_empty() && !self.more {
             return Ok(());
         }
         for said in &said {
@@ -123,6 +127,7 @@ impl Record {
         }
         let news = !said.is_empty();
         self.waits.extend(said);
+        self.more = !going.is_empty();
         let whole: String = self.waits.iter().map(lines::write).collect();
         let going: String = going.iter().map(lines::write).collect();
         self.is_kept()?;

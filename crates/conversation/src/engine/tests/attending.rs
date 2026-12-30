@@ -151,7 +151,7 @@ fn when_only_the_key_has_it_listen_a_press_stops_it_and_mutes_nothing() {
 }
 
 #[test]
-fn by_its_name_it_dozes_until_it_is_called_and_after() {
+fn by_its_name_it_dozes_until_it_is_called_each_time() {
     let (mut tried, listen) = heard_by(Listens::Named, answers);
     let is = told(&listen, Told::default());
     let called = is.called.clone().expect("it dozes");
@@ -159,8 +159,15 @@ fn by_its_name_it_dozes_until_it_is_called_and_after() {
     assert_eq!(called("Allowed, what time is it?").as_deref(), Some("what time is it?"));
     assert_eq!(called("What time is it?"), None);
     assert_eq!(called("Stop."), None, "there is nothing to stop");
-    // The hearing tells only of what follows the name.
+    // The hearing tells only of what follows the name: the agent knows of it.
     tried.hears("What time is it?");
+    assert!(tried.given().1.ends_with("Aloud, What time is it?"));
+    assert_eq!(tried.lines(By::User), ["What time is it?"]);
+    assert!(tried.running.next.dozes, "what they say next may be for someone else");
+    let is = told(&listen, is);
+    assert!(is.called.is_some());
+    // Its name alone has it wait for what they want.
+    tried.hears("");
     let is = told(&listen, is);
     assert!(is.called.is_none() && !tried.running.next.dozes);
     tried.attends(7.);
@@ -168,8 +175,63 @@ fn by_its_name_it_dozes_until_it_is_called_and_after() {
     let due = tried.running.attends_at(Instant::now()).expect("it will doze");
     assert!(due > Instant::now() + Duration::from_secs(6));
     tried.attends(9.);
-    assert!(tried.running.next.dozes);
-    assert!(told(&listen, is).called.is_some());
+    assert!(tried.running.next.dozes && told(&listen, is).called.is_some());
+}
+
+#[test]
+fn a_name_whose_end_isn_t_heard_wakes_it_and_the_agent_sees_it() {
+    let (mut tried, listen) = heard_by(Listens::Named, answers);
+    let called = told(&listen, Told::default()).called.expect("it dozes");
+    assert_eq!(called("Allo, quelle heure est-il ?").as_deref(), Some("Allo, quelle heure est-il ?"));
+    tried.hears("Allo, quelle heure est-il ?");
+    assert!(tried.given().1.ends_with("Allo, quelle heure est-il ?") && !tried.given().1.contains("Aloud, Allo"));
+    // Where notes are taken, it is a word like any other.
+    tried.takes_notes();
+    assert_eq!(called("Allo, quelle heure est-il ?"), None);
+    assert!(called("Aloud, quelle heure est-il ?").is_some());
+}
+
+/// An agent that takes what is said of a `friend` for someone else's.
+fn tells_apart() -> impl FnMut(usize, &Value) -> Vec<Does> + 'static {
+    super::own::keeping(|told| {
+        let said = told.rsplit('\n').next().unwrap_or_default();
+        if said.contains("my friend") { "/aside".into() } else { "All right.".into() }
+    })
+}
+
+#[test]
+fn what_is_said_to_someone_else_leaves_nothing() {
+    let (mut tried, _listen) = heard_by(Listens::Always, tells_apart());
+    tried.hears("What time is it?");
+    let before = tried.running.talk.view().lines;
+    tried.hears("You see, my friend, it talks.");
+    assert!(tried.given().1.ends_with("You see, my friend, it talks."), "the agent knows of it");
+    assert_eq!(tried.running.talk.view().lines, before);
+    assert!(!tried.running.talk.works() && tried.running.talk.view().written.is_none_or(|written| !written.going));
+    tried.hears("And in Rome?");
+    // Nor in what is kept: it was only written there until the agent told.
+    tried.running.records();
+    let kept = tried.running.own.kept();
+    assert_eq!(kept.lines().count(), 4, "{kept}");
+    assert!(kept.contains("And in Rome?") && !kept.contains("my friend"), "{kept}");
+}
+
+#[test]
+fn what_is_written_to_it_or_said_with_its_key_is_for_nobody_else() {
+    for key in [true, false] {
+        let (mut tried, _listen) = heard_by(Listens::Always, tells_apart());
+        if key {
+            tried.is_told(Command::Pressing(true));
+            tried.is_told(Command::Held(true));
+            tried.is_told(Command::Held(false));
+            tried.hears("Write to my friend.");
+        } else {
+            tried.says("Write to my friend.");
+        }
+        assert_eq!(tried.lines(By::User), ["Write to my friend."], "{key}");
+        assert!(tried.given().1.contains("to nobody else: answer it."), "{key}: {}", tried.given().1);
+        assert_eq!(tried.lines(By::Agent), ["All right."], "{key}");
+    }
 }
 
 #[test]
@@ -236,10 +298,7 @@ fn asked_to_wait_for_its_name_it_does_once_it_is_done_talking() {
     tried.hears("Only listen when I say your name.");
     assert_eq!(tried.running.settings.listens, Listens::Named);
     let is = told(&listen, Told::default());
-    assert!(is.called.is_none() && !tried.running.next.dozes, "they may still go on");
-    tried.attends(9.);
     assert!(tried.running.next.dozes);
-    let is = told(&listen, is);
     let called = is.called.as_ref().expect("its name is waited for");
     assert_eq!((called("What a day."), called("Aloud, hello.").as_deref()), (None, Some("hello.")));
     // Its answer to the question whether it may is heard without its name.

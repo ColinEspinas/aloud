@@ -41,6 +41,11 @@ fn a_conversation_is_kept_as_it_goes() {
     let text = || std::fs::read_to_string(record_file(&library)).expect("kept");
     assert_eq!(text(), "2026-12-23 11:46:00  You: Go through the invoices of May.\n2026-12-23 11:47:00  Aloud: There are\n");
     answer.text = "There are twelve.\nThe last one is late: 40 €.".into();
+    // What is no longer given, as it was for someone else, is no longer there.
+    let to_them = said(Who::User, at(23, 11, 46), "Lina, are you coming?");
+    record.says(Vec::new(), &[to_them, answer.clone()]).expect("written");
+    record.says(Vec::new(), &[]).expect("written");
+    assert_eq!(text(), "2026-12-23 11:46:00  You: Go through the invoices of May.\n");
     record.says(vec![answer.clone()], &[]).expect("written");
     assert_eq!(
         text(),

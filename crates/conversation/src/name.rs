@@ -5,17 +5,18 @@
 //! sounds, in both languages at once, and only near the start of a sentence.
 
 /// Said to it before its name, and nothing by themselves.
-const CALLS: [&str; 25] = [
+const CALLS: [&str; 40] = [
     "hey", "hi", "hello", "ok", "okay", "oh", "ah", "eh", "hé", "so", "well", "now", "um", "uh", "and",
-    "dis", "dites", "bon", "alors", "euh", "salut", "bonjour", "bonsoir", "et", "donc",
+    "right", "alright", "anyway", "dis", "dites", "moi", "bon", "alors", "euh", "salut", "bonjour", "bonsoir",
+    "et", "donc", "du", "coup", "bah", "ben", "bref", "voilà", "hop", "tiens", "allez", "en", "fait",
 ];
 /// Said before it too, and part of what it is asked.
 const SAID: [&str; 21] = [
     "yes", "yeah", "no", "thanks", "thank", "you", "please", "stop", "wait", "cancel", "but", "oui",
     "ouais", "non", "merci", "arrête", "attends", "annule", "mais", "stoppe", "attendez",
 ];
-/// The most of these there are.
-const BEFORE: usize = 3;
+/// The most of these there are: "euh, du coup, dis-moi".
+const BEFORE: usize = 5;
 
 /// How a word sounds, roughly: its consonants, and the vowels before, between
 /// and after them.
@@ -130,6 +131,15 @@ impl Sound {
         }
     }
 
+    /// The same without its last consonant, when it ends with one and has
+    /// another.
+    fn unended(&self) -> Option<Self> {
+        let [consonants @ .., _] = &self.consonants[..] else { return None };
+        let [vowels @ .., last] = &self.vowels[..] else { return None };
+        (last.is_empty() && !consonants.is_empty())
+            .then(|| Self { consonants: consonants.to_vec(), vowels: vowels.to_vec() })
+    }
+
     /// Whether `heard` may be this one, as it was written by who heard it.
     fn may_be(&self, heard: &Sound) -> bool {
         if self.consonants != heard.consonants {
@@ -204,6 +214,18 @@ impl Name {
             }
         }
         None
+    }
+
+    /// Whether `heard` may begin with it all the same, its last consonant not
+    /// heard, as French has it: "Allo" for Aloud. That is another word too: it is
+    /// only taken with what they want after it.
+    pub fn is_nearly(&self, heard: &str) -> bool {
+        let Some(sound) = self.sound.unended().filter(|_| self.words == 1) else { return false };
+        let words = words(heard);
+        let calls = |word: &Word| CALLS.contains(&word.text.to_lowercase().as_str());
+        let at = words.iter().take(BEFORE).take_while(|word| calls(word)).count();
+        let is = words.get(at).is_some_and(|word| sound.may_be(&Sound::of(word.text)));
+        is && words.len() > at + 2
     }
 
     /// Whether `said` has the name anywhere: the voice says it itself.
@@ -304,6 +326,9 @@ mod tests {
             ("A lud, quelle heure est-il ?", "quelle heure est-il ?"),
             ("Stop, Aloud.", "Stop"),
             ("Non Aloud, pas celui-là.", "Non, pas celui-là."),
+            ("Du coup Aloud, ouvre le fichier.", "ouvre le fichier."),
+            ("Euh, bon, dis-moi Aloud, il est quelle heure ?", "il est quelle heure ?"),
+            ("Right, aloud, open the file.", "open the file."),
         ] {
             assert_eq!(called("Aloud", heard).as_deref(), Some(asked), "{heard}");
         }
@@ -342,6 +367,29 @@ mod tests {
         ] {
             assert_eq!(called("Aloud", heard), None, "{heard}");
         }
+    }
+
+    #[test]
+    fn its_end_may_not_be_heard() {
+        let nearly = |name: &str, heard: &str| Name::new(name).is_nearly(heard);
+        for heard in ["Allo ouvre le fichier.", "Euh, allô, quelle heure est-il ?", "Allow open the file."] {
+            assert!(nearly("Aloud", heard), "{heard}");
+        }
+        for heard in [
+            "Allô ?",
+            "Allo, oui ?",
+            "Hello, open the file.",
+            "Alors, on y va demain.",
+            "Allons au marché demain.",
+            "À la une ce soir.",
+            "Il a dit allô à tout le monde.",
+            "",
+        ] {
+            assert!(!nearly("Aloud", heard), "{heard}");
+        }
+        // One that ends with a vowel is all there, and so is a short one.
+        assert!(!nearly("Léa", "Les amis, ouvrez-le vite."));
+        assert!(!nearly("Al", "À la une ce soir."));
     }
 
     #[test]

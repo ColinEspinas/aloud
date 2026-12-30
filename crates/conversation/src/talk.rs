@@ -98,6 +98,9 @@ pub struct Line {
     pub failed: bool,
     /// Someone else said it, and not the user: what they are called.
     pub who: Option<String>,
+    /// It was said to someone else, as the agent told: it is neither shown nor
+    /// kept.
+    aside: bool,
     /// The tool's call.
     id: String,
     at: SystemTime,
@@ -113,6 +116,7 @@ impl Line {
             going: false,
             failed: false,
             who: None,
+            aside: false,
             id: String::new(),
             at: SystemTime::now(),
             kept: false,
@@ -279,6 +283,13 @@ pub struct Talk {
     pub knows: Vec<String>,
     /// It listens to someone whose name it doesn't know.
     pub nameless: bool,
+    /// The name they said to call it, before what comes: the agent is told
+    /// that they did.
+    pub called: Option<String>,
+    /// The key is held for what comes: it is for nobody else.
+    pub held: bool,
+    /// So was what it was last asked, or it was written.
+    sure: bool,
     /// Who speaks, when it isn't the user.
     by: Option<Guest>,
     /// What someone else said while it was at something of the user's.
@@ -339,6 +350,9 @@ impl Default for Talk {
             refused: false,
             knows: Vec::new(),
             nameless: false,
+            called: None,
+            held: false,
+            sure: false,
             by: None,
             later: None,
         }
@@ -380,7 +394,7 @@ impl Talk {
     pub fn view(&self) -> View {
         View {
             status: self.status(),
-            lines: self.lines.clone(),
+            lines: self.lines.iter().filter(|line| !line.aside).cloned().collect(),
             asked: self
                 .question
                 .as_ref()
@@ -463,9 +477,12 @@ impl Talk {
     }
 
     /// What was said since this was last asked for, to be written down, and
-    /// what the agent is still saying.
-    pub fn to_keep(&mut self) -> (Vec<library::Said>, Option<library::Said>) {
-        let is_said = |line: &Line| matches!(line.by, By::User | By::Agent) && !line.text.trim().is_empty();
+    /// what may still change: what the agent is saying, and what it may tell was
+    /// said to someone else.
+    pub fn to_keep(&mut self) -> (Vec<library::Said>, Vec<library::Said>) {
+        let is_said = |line: &Line| {
+            matches!(line.by, By::User | By::Agent) && !line.aside && !line.text.trim().is_empty()
+        };
         let said = |line: &Line| library::Said {
             at: line.at,
             who: match (line.by, &line.who) {
@@ -478,7 +495,10 @@ impl Talk {
         let end = self.end();
         // Only the last of the agent's can still be added to.
         let going = self.lines[..end].iter().rposition(is_said).filter(|at| self.lines[*at].going);
-        let whole: Vec<library::Said> = self.lines[..going.unwrap_or(end)]
+        let answers = self.listens() || self.next.is_some();
+        let answered = self.lines[..end].iter().rposition(|line| line.by == By::Agent).map_or(0, |at| at + 1);
+        let going = going.unwrap_or(if answers { answered } else { end });
+        let whole: Vec<library::Said> = self.lines[..going]
             .iter_mut()
             .filter(|line| !line.kept && is_said(line))
             .map(|line| {
@@ -486,7 +506,26 @@ impl Talk {
                 said(line)
             })
             .collect();
-        (whole, going.map(|at| said(&self.lines[at])))
+        let going = self.lines[going..end].iter().filter(|line| !line.kept && is_said(line));
+        (whole, going.map(said).collect())
+    }
+
+    /// What it was just told was said to someone else: nothing of it is shown
+    /// any more, nor kept. Whether it may have been.
+    pub fn was_aside(&mut self) -> bool {
+        if self.sure {
+            return false;
+        }
+        let asked = self.asked.as_deref().map(guests::whole).unwrap_or_default();
+        let end = self.end();
+        let since = self.lines[..end].iter().rposition(|line| line.by == By::Agent).map_or(0, |at| at + 1);
+        let last = self.lines[since..end].iter().rposition(|line| line.by == By::User);
+        let said = self.lines[since..].iter_mut().take(last.map_or(0, |at| at + 1)).rev();
+        // One that came before, and was left for this, stays.
+        for line in said.take_while(|line| line.by != By::Tool) {
+            line.aside |= line.by == By::User && asked.contains(line.text.trim());
+        }
+        true
     }
 
     /// Another conversation, whose turns come after those of this one.
@@ -590,6 +629,7 @@ impl Talk {
             }
             Heard::Said { text, .. } => {
                 self.hearing = false;
+                self.sure = std::mem::take(&mut self.held);
                 self.lines.retain(|line| !(line.by == By::User && line.going));
                 let mut acts = if worded(&text) {
                     self.take(text, now)
@@ -719,6 +759,8 @@ impl Talk {
         self.began = Some(now);
         // Someone may be speaking meanwhile.
         let speaks = std::mem::replace(&mut self.by, by);
+        self.called = None;
+        self.sure = true;
         let acts = self.take(text, now);
         self.by = speaks;
         acts
@@ -776,7 +818,7 @@ impl Talk {
 
     /// Takes in a message of the user's.
     fn take(&mut self, text: String, now: Instant) -> Vec<Act> {
-        let by = self.by.take();
+        let (by, called) = (self.by.take(), self.called.take());
         if let Some(guest) = by.as_ref().filter(|guest| !guest.as_user) {
             return self.take_from(guest, text, now);
         }
@@ -889,6 +931,10 @@ impl Talk {
             return Vec::new();
         }
         self.writing.put_away();
+        let text = match called {
+            Some(name) => format!("{name}, {text}"),
+            None => text,
+        };
         if self.compacting.is_some() {
             return self.keep(text, question);
         }

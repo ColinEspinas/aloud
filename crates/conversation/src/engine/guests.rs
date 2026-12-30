@@ -466,7 +466,7 @@ impl Running {
         let is_theirs = match step {
             // What there is to set is no secret.
             Step::Own(Own::Setting(name, _)) => name.is_empty(),
-            Step::Own(Own::Remind(..) | Own::When(_, Once::Say(_))) => true,
+            Step::Own(Own::Aside | Own::Remind(..) | Own::When(_, Once::Say(_))) => true,
             Step::Own(_) | Step::Notes | Step::Jot(_) => false,
             _ => true,
         };

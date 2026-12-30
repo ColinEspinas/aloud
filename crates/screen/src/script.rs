@@ -144,6 +144,8 @@ impl Once {
 /// What the agent asks of the application itself. It can with no screen too.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Own {
+    /// What it was just told was said to someone else: nothing is done of it.
+    Aside,
     /// Keeps this in mind, from one conversation to the next.
     Remember(String),
     /// No longer. "everything" is all there is.
@@ -192,8 +194,8 @@ const VERBS: [&str; 24] = [
 ];
 const ALONE: [&str; 3] = ["clear", "continue", "done"];
 /// Those the application does by itself, with a screen or not.
-const OWN: [&str; 11] = [
-    "remember", "forget", "setting", "settings", "resume", "notes", "jot", "behind", "when", "remind", "end",
+const OWN: [&str; 12] = [
+    "aside", "remember", "forget", "setting", "settings", "resume", "notes", "jot", "behind", "when", "remind", "end",
 ];
 
 /// The names of the steps there are, or of the application's `own` only.
@@ -581,6 +583,7 @@ fn step(verb: &str, rest: &str) -> Result<Step, &'static str> {
         "notes" => Step::Notes,
         "jot" => Step::Jot(words.text().ok_or(A_TEXT)?),
         "done" => Step::Done,
+        "aside" => Step::Own(Own::Aside),
         "remember" => Step::Own(Own::Remember(words.text().ok_or(A_TEXT)?)),
         "forget" => Step::Own(Own::Forget(words.text().ok_or(A_TEXT)?)),
         "setting" | "settings" => {
@@ -826,6 +829,7 @@ impl Step {
             Self::Notes => "/notes".into(),
             Self::Jot(_) => "/jot".into(),
             Self::Done => "/done".into(),
+            Self::Own(Own::Aside) => "/aside".into(),
             Self::Own(Own::Remember(what)) => format!("/remember \"{}\"", short(what)),
             Self::Own(Own::Forget(what)) => format!("/forget \"{}\"", short(what)),
             Self::Own(Own::Setting(name, what)) => format!("/setting {name} {}", short(what)),
@@ -873,8 +877,9 @@ mod tests {
 
     #[test]
     fn what_the_application_itself_does_is_a_step_with_no_screen_too() {
-        let said = "I will.\n/remember \"I use Firefox\"\n/forget everything\n/setting speed slower\n/setting private \"+My bank\"\n/settings\n/resume \"yesterday's\"\n/clear";
+        let said = "I will.\n/aside\n/remember \"I use Firefox\"\n/forget everything\n/setting speed slower\n/setting private \"+My bank\"\n/settings\n/resume \"yesterday's\"\n/clear";
         let own = [
+            Own::Aside,
             Own::Remember("I use Firefox".into()),
             Own::Forget("everything".into()),
             Own::Setting("speed".into(), "slower".into()),

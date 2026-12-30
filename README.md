@@ -112,6 +112,14 @@ alone what others say around you. When it isn't sure, it counts it as yours, and
 the key you hold works for anyone. "That was me", "that wasn't me", "forget my
 voice" are enough to put it right.
 
+### It knows when you talk to someone else
+
+To a friend beside you, on the phone, in a call or to yourself: it answers nothing,
+does nothing, and leaves it out of the conversation. It goes by what is said, and
+can be wrong. What you type, and what you say with the key held, is always for it.
+If you would rather call it each time, have it listen "When I say “Aloud”", in the
+settings: it then answers to its name only.
+
 ### A friend can talk to it too
 
 When someone else calls it by its name, it asks you whether to listen to them.

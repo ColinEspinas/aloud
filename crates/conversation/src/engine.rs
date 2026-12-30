@@ -1294,6 +1294,13 @@ impl Running {
                 self.attending.heard(&heard, now);
                 if let Heard::Said { text, .. } = &heard {
                     self.is_for_it(text);
+                    if crate::talk::worded(text) && self.attending.was_called() {
+                        let name = &self.settings.name;
+                        // One that may be another word is still in it.
+                        let is_in_it = crate::name::Name::new(name).is_nearly(text);
+                        self.talk.called = (!is_in_it).then(|| name.clone());
+                    }
+                    self.talk.held = self.next.held || self.attending.lets_go();
                 }
                 match &heard {
                     Heard::Started => self.voices.by = None,

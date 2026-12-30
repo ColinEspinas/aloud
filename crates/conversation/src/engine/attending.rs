@@ -18,6 +18,8 @@ struct Known {
     stops: AtomicBool,
     /// Its name may be its own voice's.
     own_voice: AtomicBool,
+    /// Notes are taken in the room: a word that may be another is for them.
+    in_a_room: AtomicBool,
 }
 
 #[derive(Default)]
@@ -49,6 +51,16 @@ impl Attending {
     pub fn heard(&mut self, heard: &Heard, now: Instant) {
         self.attention.heard(heard, now);
     }
+
+    /// Whether the key was just let go of: what was said with it still comes.
+    pub fn lets_go(&self) -> bool {
+        self.ends.is_some()
+    }
+
+    /// Whether what they just said came with its name, or after it alone.
+    pub fn was_called(&mut self) -> bool {
+        self.attention.was_called()
+    }
 }
 
 impl Running {
@@ -71,7 +83,8 @@ impl Running {
         let busy = self.talk.works() || self.talk.speaking();
         // What they are shown to do, they may ask about.
         let asks = self.talk.asks() || self.talk.asked_last() || self.talk.is_teaching();
-        is.attention.goes(busy, asks, now);
+        is.attention.is_named(named);
+        is.attention.goes(asks, now);
         if named && self.talk.speaking() {
             let says = Name::new(&self.settings.name).is_in(&self.talk.said().join(" "));
             if says {
@@ -79,6 +92,7 @@ impl Running {
             }
         }
         is.known.stops.store(busy, Ordering::Relaxed);
+        is.known.in_a_room.store(is.in_a_room, Ordering::Relaxed);
         is.known.own_voice.store(is.attention.may_be_its_voice(now), Ordering::Relaxed);
         let dozes = named && !is.attention.is_awake(now);
         if (dozes, asks_who) != (is.dozes, is.asks_who) {
@@ -128,7 +142,8 @@ impl Running {
             if known.stops.load(Ordering::Relaxed) && approval::stops(heard) {
                 return Some(heard.into());
             }
-            name.called(heard).filter(|_| !known.own_voice.load(Ordering::Relaxed))
+            let nearly = || (!known.in_a_room.load(Ordering::Relaxed) && name.is_nearly(heard)).then(|| heard.into());
+            name.called(heard).or_else(nearly).filter(|_| !known.own_voice.load(Ordering::Relaxed))
         }))
     }
 
@@ -208,7 +223,6 @@ impl Running {
     fn others_come_or_go(&mut self) {
         self.attending.among_others = self.is_among_others();
         self.attending.in_a_room = self.is_in_a_room();
-        self.attending.attention.among(self.attending.in_a_room);
         let was_in_a_call = std::mem::replace(&mut self.attending.in_a_call, self.next.in_call);
         self.tell_reached();
         let switched = self.talk.writes(self.writes());

@@ -30,6 +30,8 @@ const STAYS: Duration = Duration::from_secs(12);
 const APART: Duration = Duration::from_secs(4);
 /// The most characters of what came of one that the agent is told.
 const TOLD: usize = 300;
+/// What it is told while they are in a call.
+const IN_A_CALL: &str = "The user is in a call: most of what they say is for the others there.\n";
 
 /// What waits to be told, and what was.
 #[derive(Default)]
@@ -70,7 +72,7 @@ impl Running {
             Own::End(name) => self.ends_named(&name),
             Own::When(awaited, say) => self.tells_when(awaited, say),
             Own::Remind(when, say) => self.reminds(&when, say),
-            Own::Remember(_) | Own::Forget(_) | Own::Setting(..) | Own::Resume(_) => Ok(()),
+            Own::Aside | Own::Remember(_) | Own::Forget(_) | Own::Setting(..) | Own::Resume(_) => Ok(()),
         };
         if let Err(why) = done {
             self.own.told.push(format!("{told} wasn't done: {why}."));
@@ -473,6 +475,9 @@ impl Running {
         }
         if !told.is_empty() {
             told.push_str(".\n");
+        }
+        if self.next.in_call {
+            told.push_str(IN_A_CALL);
         }
         for since in self.aside.since.drain(..) {
             told.push_str(&since);

@@ -153,6 +153,10 @@ const BETWEEN: [&str; 11] = [
 /// play.
 const MEETS: [&str; 5] = ["teams", "zoom", "webex", "facetime", "aomhost"];
 
+/// Programs people talk in for hours: one of them that uses the microphone and
+/// plays something is in a call, since before it was first looked at too.
+const TALKS: [&str; 6] = ["discord", "slack", "skype", "whatsapp", "telegram", "signal"];
+
 fn is_one(program: &str, of: &[&str]) -> bool {
     let program = program.to_lowercase();
     of.iter().any(|one| program.contains(one))
@@ -162,7 +166,8 @@ fn is_one(program: &str, of: &[&str]) -> bool {
 #[derive(Default)]
 struct Judge {
     /// The programs that use the microphone, each since when: none for one
-    /// that did already when it was first looked at, which may well do all day.
+    /// that did already when it was first looked at, which may well do all day,
+    /// unless people talk in it.
     hearing: HashMap<String, Option<Instant>>,
     looked: bool,
     call: Option<Call>,
@@ -177,7 +182,8 @@ impl Judge {
         let hears = |program: &str| uses.iter().any(|it| it.hears && it.program == program);
         self.hearing.retain(|program, _| hears(program));
         for it in uses.iter().filter(|it| it.hears && !is_one(&it.program, &BETWEEN)) {
-            self.hearing.entry(it.program.clone()).or_insert((!first).then_some(now));
+            let talks = is_one(&it.program, &MEETS) || is_one(&it.program, &TALKS);
+            self.hearing.entry(it.program.clone()).or_insert((!first || talks).then_some(now));
         }
         let before = self.call.clone();
         if let Some(call) = &mut self.call {
@@ -334,6 +340,17 @@ mod tests {
         // Once it has let go of it, it is as any other.
         let looks = [(0, there()), (5, vec![]), (6, there()), (9, there())];
         assert_eq!(told(&looks), [(9, call("something.exe", Some(3)))]);
+    }
+
+    #[test]
+    fn a_call_that_began_before_it_was_looked_at_is_one() {
+        for program in ["Discord.exe", "ms-teams.exe", "com.hnc.Discord"] {
+            let talks = || uses(program, true, Some(3));
+            assert_eq!(told(&[(0, talks()), (1, talks()), (2, talks())]), [(2, call(program, Some(3)))]);
+        }
+        // It only has the microphone, and nobody is heard.
+        let hears = || uses("Discord.exe", true, None);
+        assert_eq!(told(&[(0, hears()), (9, hears())]), []);
     }
 
     #[test]

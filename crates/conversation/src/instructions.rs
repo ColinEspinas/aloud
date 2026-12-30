@@ -55,6 +55,21 @@ fn manner(settings: &Settings) -> String {
     format!("\n- {does} {language}, unless the user speaks another language to you.{style}")
 }
 
+/// What it is called, and what it does of what isn't said to it.
+fn hears(settings: &Settings) -> String {
+    format!(
+        "
+- They call you {}, which may be transcribed as another word that sounds like it.{NEAR}",
+        settings.name.trim()
+    )
+}
+
+/// What the user says to others, near it.
+const NEAR: &str = "
+- You hear everything the user says, and much of it isn't said to you: they talk to people beside them, in a call or on the phone, and to themselves. So first of all, tell whom each message is for. It is for you when it has your name to call you, when it asks for something you can do, or when it answers or goes on with what you just said. It isn't when it answers or comments on something you know nothing of, when it speaks of you to others, or when it is only a word to themselves. While they are talking with someone, a short order as \"go on, start it\" is for that person, unless it has your name or only you can do it. When nobody else seems to be there, it is for you. What isn't for you, never answer nor do: write only this line, without a word, a step or a tool, not even to say that you leave them to it:
+/aside
+The user sees nothing of it, and you still know what was said. If it cut you in the middle of something they do want, go on with that after the line.";
+
 /// When the agent asks before a step.
 fn asks(settings: &Settings) -> &'static str {
     match settings.asks {
@@ -77,10 +92,11 @@ fn changed(settings: &Settings, acts: bool) -> String {
         String::new()
     };
     format!(
-        "The user changed how they are answered, and this replaces what you were told of it. From now on: {}{}{}{screen}\nSay nothing of this change.",
+        "The user changed how they are answered, and this replaces what you were told of it. From now on: {}{}{}\n- They call you {}.{screen}\nSay nothing of this change.",
         if settings.writes { WRITTEN } else { HEARD },
         answers(settings),
-        manner(settings)
+        manner(settings),
+        settings.name.trim()
     )
 }
 
@@ -132,10 +148,12 @@ pub fn for_agent(settings: &Settings, acts: bool) -> String {
     format!(
         "{opening}{}
 - Before using tools, say in a few words what you are doing. During long work, say briefly what you found at each important step, not every command.
+{}
 - What the user says is transcribed from speech and may have mistakes: words that sound alike, names of applications, files and code, or a word of another language. Work out what was meant from what is on the screen and what was said before, and act on it. Ask only when a wrong guess would do harm.
 - The user may cut you off. Take what they say next as what matters now, and don't repeat what you already said.
 - What reaches you may stop in the middle of a sentence, or be completed by what the user says next. When it is plainly unfinished, don't act on it: answer with a word or two at most, and wait for the rest. When they add to a request or correct it, take it all as one. Above all, send one complete message, not a first one and then its corrections: while they are still adding to a text, wait for the end before sending it.{}{}{screen}",
         answers(settings),
+        hears(settings).trim_start_matches('\n'),
         manner(settings),
         own::WORDS
     )
@@ -234,6 +252,19 @@ mod tests {
         assert!(told.contains("Speak French"));
         assert!(told.contains("Dry humour."));
         assert!(!told.contains("/click"));
+    }
+
+    #[test]
+    fn it_knows_its_name_and_that_not_all_is_for_it() {
+        let named = Settings {
+            name: " Nova ".into(),
+            ..Settings::default()
+        };
+        for acts in [false, true] {
+            let told = for_agent(&named, acts);
+            assert!(told.contains("They call you Nova,") && told.contains("\n/aside\n"), "{told}");
+            assert!(changed(&named, acts).contains("They call you Nova."));
+        }
     }
 
     #[test]
