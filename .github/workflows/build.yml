@@ -1,11 +1,18 @@
-# Builds the application for each system it runs on, runs the tests there,
-# and keeps the result of each run as a download: a folder to unzip on
-# Windows, a disk image on macOS.
+# Builds the application for each system it runs on, runs the tests there
+# (not again for a version tag on a commit main has passed), and keeps the
+# result of each run as a download: a folder to unzip on Windows, a disk image
+# on macOS. A tag that names a version (v0.1.0), the one Cargo.toml has, also
+# publishes a release: an installer, the folder and the disk image, downloaded
+# without signing in.
+#
+# To make one: change the version in Cargo.toml, push it to main, and once it
+# has passed there, push its tag (git tag v0.1.0, git push origin v0.1.0).
 name: Build
 
 on:
   push:
     branches: ["**"]
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 
@@ -20,13 +27,26 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
+  # What is shipped is optimised as one whole program: smaller and quicker,
+  # and several times longer to build, so for a version tag only. The other
+  # builds have a release build's own settings.
+  CARGO_PROFILE_RELEASE_LTO: ${{ startsWith(github.ref, 'refs/tags/v') && 'fat' || 'false' }}
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ startsWith(github.ref, 'refs/tags/v') && '1' || '16' }}
 
 jobs:
   windows:
     name: Windows (x64)
     runs-on: windows-latest
+    permissions:
+      contents: read
+      # To find the runs of main for the commit a tag is on.
+      actions: read
     steps:
       - uses: actions/checkout@v4
+      - name: Check the version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: sh scripts/check-version.sh "$GITHUB_REF_NAME"
       - name: Install the Rust toolchain
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
@@ -41,7 +61,19 @@ jobs:
           cargo clean --release -p sherpa-onnx-sys
       - name: Build
         run: cargo build --release --workspace
+      # A version tag goes on a commit main has built and tested already: the
+      # tests are not run again for it.
+      - name: Check the commit was tested
+        id: tested
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          passed=$(gh api "repos/${{ github.repository }}/actions/runs?head_sha=${{ github.sha }}&event=push&status=success" --jq '[.workflow_runs[] | select(.head_branch == "main" and .name == "Build")] | length')
+          if [ "$passed" -gt 0 ]; then echo "passed=true" >> "$GITHUB_OUTPUT"; fi
       - name: Test
+        if: steps.tested.outputs.passed != 'true'
         run: cargo test --release --workspace --no-fail-fast
       - name: Package
         run: scripts/package-windows.ps1
@@ -50,12 +82,32 @@ jobs:
           name: Aloud-windows-x64
           path: dist/Aloud
           if-no-files-found: error
+      # The installer people download: the same folder, installed for the user.
+      # Made for version tags only: it is the slowest step.
+      - name: Make the installer
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          cargo install cargo-packager --locked --version 0.11.8
+          scripts/installer-windows.ps1
+      - uses: actions/upload-artifact@v4
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          name: Aloud-windows-x64-setup
+          path: dist/Aloud-windows-x64-setup.exe
+          if-no-files-found: error
 
   macos:
     name: macOS (Apple silicon)
     runs-on: macos-15
+    permissions:
+      contents: read
+      # To find the runs of main for the commit a tag is on.
+      actions: read
     steps:
       - uses: actions/checkout@v4
+      - name: Check the version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: sh scripts/check-version.sh "$GITHUB_REF_NAME"
       - name: Install the Rust toolchain
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
@@ -68,7 +120,17 @@ jobs:
           cargo clean --release -p sherpa-onnx-sys
       - name: Build
         run: cargo build --release --workspace
+      - name: Check the commit was tested
+        id: tested
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          passed=$(gh api "repos/${{ github.repository }}/actions/runs?head_sha=${{ github.sha }}&event=push&status=success" --jq '[.workflow_runs[] | select(.head_branch == "main" and .name == "Build")] | length')
+          if [ "$passed" -gt 0 ]; then echo "passed=true" >> "$GITHUB_OUTPUT"; fi
       - name: Test
+        if: steps.tested.outputs.passed != 'true'
         run: cargo test --release --workspace --no-fail-fast
       # Built once for each version of it: the package takes it from there.
       - name: Find the program of the natural voices
@@ -101,9 +163,10 @@ jobs:
           if-no-files-found: warn
 
   # Not a system the application is made for first: its failure stops
-  # nothing.
+  # nothing, and there is no release for it.
   linux:
     name: Linux (x64)
+    if: "!startsWith(github.ref, 'refs/tags/')"
     runs-on: ubuntu-24.04
     continue-on-error: true
     steps:
@@ -128,3 +191,42 @@ jobs:
         run: cargo build --release --workspace
       - name: Test
         run: cargo test --release --workspace --no-fail-fast
+
+  release:
+    name: Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Aloud-windows-x64
+          path: Aloud
+      - uses: actions/download-artifact@v4
+        with:
+          name: Aloud-windows-x64-setup
+          path: .
+      - uses: actions/download-artifact@v4
+        with:
+          name: Aloud-macos-arm64
+          path: .
+      - uses: actions/checkout@v4
+        with:
+          path: source
+      - name: Pack the Windows folder
+        run: zip -qr Aloud-windows-x64.zip Aloud
+      # The programs are not signed by a known developer: the release notes say
+      # how to open them the first time.
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          gh release create "$GITHUB_REF_NAME"
+          Aloud-windows-x64-setup.exe Aloud-windows-x64.zip
+          Aloud-macos-arm64.dmg
+          --repo "$GITHUB_REPOSITORY"
+          --title "Aloud $GITHUB_REF_NAME"
+          --notes-file source/docs/release-notes.md
+          --generate-notes
