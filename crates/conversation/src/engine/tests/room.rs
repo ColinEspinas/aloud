@@ -272,6 +272,70 @@ fn a_voice_is_given_its_name_by_saying_it_during_or_after() {
     assert_eq!(tried.asked(1).len(), messages + 1);
 }
 
+/// What the user presses in the last notes.
+fn renames(tried: &mut Tried, from: Whose, to: Option<Whose>) {
+    let id = tried.meeting().entry.id;
+    tried.command(Command::Names(id, from, to));
+}
+
+#[test]
+fn once_the_notes_are_over_a_name_is_changed_in_all_of_them_and_the_voice_learnt() {
+    let mut tried = tried();
+    tried.command(Command::TakeNotes);
+    lina_answers(&mut tried);
+    tried.near(TOM, 9, "I ask the town hall about the budget.");
+    tried.near(LINA, 14, "Then I wait for what they say.");
+    tried.is_over();
+    let who = |tried: &Tried| tried.meeting().said.iter().map(|said| Whose::of(&said.who)).collect::<Vec<_>>();
+    let was = who(&tried);
+    assert_eq!(was, [Whose::You, Whose::Maybe("Lina".into()), Whose::Voice(2), Whose::Maybe("Lina".into())]);
+    assert!(tried.they_are_asked().is_some());
+    // Everywhere at once, and what is asked about her has its answer.
+    renames(&mut tried, Whose::Maybe("Lina".into()), Some(named(" nora ")));
+    assert_eq!(who(&tried), [Whose::You, named("Nora"), Whose::Voice(2), named("Nora")]);
+    assert!(tried.meeting().notes.contains("Nora orders them.") && tried.they_are_asked().is_none());
+    assert_eq!(tried.is_told_of(), Some(("I know Nora's voice", Then::Undo)));
+    assert!(tried.knows_someone("Nora") && !tried.knows_someone("Lina"));
+    // It is taken back whole.
+    let id = tried.running.next.news.as_ref().expect("news").id;
+    tried.command(Command::Undo(id));
+    assert_eq!(who(&tried), was);
+    assert!(!tried.knows_someone("Nora"));
+    // A wrong one is put right: what was learnt by it is forgotten.
+    renames(&mut tried, Whose::Voice(2), Some(named("Nora")));
+    renames(&mut tried, named("Nora"), Some(named("Tom")));
+    assert!(tried.knows_someone("Tom") && !tried.knows_someone("Nora"));
+    renames(&mut tried, named("Tom"), None);
+    assert_eq!((who(&tried), tried.is_told_of()), (was, Some(("It wasn't Tom", Then::Undo))));
+    assert!(!tried.knows_someone("Tom"));
+    // Neither a word that is no name, nor the same.
+    let renamed = tried.running.next.renamed;
+    renames(&mut tried, Whose::Voice(2), Some(named(" ? ")));
+    renames(&mut tried, Whose::Voice(2), Some(Whose::Voice(2)));
+    assert_eq!(tried.running.next.renamed, renamed);
+}
+
+#[test]
+fn long_after_a_name_is_still_changed_with_no_voice_to_learn() {
+    let mut tried = tried();
+    tried.command(Command::TakeNotes);
+    lina_answers(&mut tried);
+    tried.is_over();
+    // The application started again since: who was heard there is forgotten.
+    tried.running.noting.room = Default::default();
+    renames(&mut tried, Whose::Maybe("Lina".into()), Some(named("Nora")));
+    assert_eq!(tried.is_told_of(), Some(("It was Nora", Then::Undo)));
+    assert_eq!(tried.meeting().said[1].who, Kept::Other("Nora".into()));
+    assert!(tried.meeting().notes.contains("Nora orders them.") && !tried.knows_someone("Nora"));
+    renames(&mut tried, named("Nora"), None);
+    assert_eq!(tried.meeting().said[1].who, Kept::Other("Voice 1".into()));
+    renames(&mut tried, Whose::Voice(1), Some(Whose::You));
+    assert_eq!((tried.meeting().said[1].who.clone(), tried.is_told_of()), (Kept::User, Some(("Voice 1 is you", Then::Undo))));
+    let id = tried.running.next.news.as_ref().expect("news").id;
+    tried.command(Command::Undo(id));
+    assert_eq!(tried.meeting().said[1].who, Kept::Other("Voice 1".into()));
+}
+
 #[test]
 fn in_a_room_only_its_name_wakes_it_and_it_answers_in_writing() {
     let mut tried = tried();

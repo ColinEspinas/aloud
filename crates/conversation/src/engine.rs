@@ -12,6 +12,7 @@ use crate::{
     settings::{Asks, Pace, Settings, Voice},
     subtitles,
     library::{Entry, Finder, Meant},
+    notes::By,
     people::May,
     talk::{Act, Status, Talk, View},
     under_way::{News, Notes, Peek, UnderWay},
@@ -114,6 +115,9 @@ pub enum Command {
     GoOn(String),
     /// Gives one the title the user wants.
     Rename(String, String),
+    /// In a meeting that is over, by its id, whoever has that name has another:
+    /// with none, it was someone else.
+    Names(String, By, Option<By>),
     /// Deletes one for good, even the one going on.
     Delete(String),
     /// What it remembers, as the user corrected it.
@@ -2093,6 +2097,10 @@ impl Running {
             }
             Command::Rename(id, title) => {
                 self.renames(&id, &title);
+                Vec::new()
+            }
+            Command::Names(id, from, to) => {
+                self.says_who_it_was(&id, &from, to, now);
                 Vec::new()
             }
             Command::Delete(id) => {

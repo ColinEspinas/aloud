@@ -16,7 +16,7 @@ use crate::{
         saying::OfVoices,
         who::Said,
     },
-    people::People,
+    people::{People, called},
     under_way::Then,
 };
 use speech::{Language, prints::Print, scribe::Hears};
@@ -344,7 +344,12 @@ impl Running {
                 self.names_voices(number.into_iter().map(|number| (number, name.clone())).collect());
             }
         }
-        // Some of what they are asked was just answered: only the rest is.
+        self.asks_the_rest(asked, now);
+    }
+
+    /// Some of the names they were `asked` about were just said otherwise: only
+    /// the rest is asked.
+    fn asks_the_rest(&mut self, asked: usize, now: Instant) {
         if let Some(last) = self.noting.room.last.as_mut().filter(|last| last.found.len() < asked)
             && self.talk.question().is_some_and(acting::is_of_names)
         {
@@ -352,6 +357,64 @@ impl Running {
             self.talk.puts_off();
             self.goes_on_in_the_room(now);
         }
+    }
+
+    /// In the meeting `id`, however old, whoever is called `from` is called `to`,
+    /// or is someone else. The names are words: only the voice is forgotten
+    /// after a while, and it is known by its name when it isn't yet.
+    pub(super) fn says_who_it_was(&mut self, id: &str, from: &By, to: Option<By>, now: Instant) {
+        let to = match to {
+            Some(By::Named(name)) => called(&name).map(By::Named),
+            Some(to) => Some(to),
+            None => self.a_number_in(id, from),
+        };
+        // They would be written with the names there were.
+        let Some(to) = to.filter(|to| to != from && !self.noting.is_at(id)) else { return };
+        let mut before = self.names_now();
+        let words = self.words();
+        let last = self.noting.room.last.as_mut().filter(|last| last.id == id);
+        match self.noting.library.calls(id, from, &to, last.as_ref().map_or(words, |last| last.language)) {
+            Ok(was) => before.files.push(was),
+            Err(error) => {
+                log::warn!("notes: a name couldn't be written in them: {error}");
+                return;
+            }
+        }
+        self.next.renamed += 1;
+        let (mut prints, mut asked, mut began) = (Vec::new(), 0, None);
+        if let Some(last) = last {
+            (asked, began) = (last.found.len(), Some(last.began));
+            for voice in last.voices.iter_mut().filter(|voice| voice.by == *from) {
+                voice.by = to.clone();
+                last.found.retain(|one| one.voice != voice.number);
+                prints.extend(voice.print.clone());
+            }
+        }
+        // It was learnt there under the wrong name.
+        if let (By::Named(was), Some(began)) = (from, began)
+            && let Some(id) = self.voices.people().named(was).filter(|one| one.since >= began).map(|one| one.id)
+        {
+            self.forgets_someone(id);
+        }
+        match &to {
+            By::Named(name) if !prints.is_empty() => {
+                let named: Vec<_> = prints.into_iter().map(|print| (name.clone(), print)).collect();
+                self.knows_them(&named, before);
+            }
+            to => self.tells(was(from, to, words), Some(Back::Names(Box::new(before)))),
+        }
+        self.asks_the_rest(asked, now);
+    }
+
+    /// The number of whoever is called `from` in the meeting `id`: the one they
+    /// had, or one that nobody has.
+    fn a_number_in(&self, id: &str, from: &By) -> Option<By> {
+        let last = self.noting.room.last.as_ref().filter(|last| last.id == id);
+        if let Some(voice) = last.and_then(|last| last.voices.iter().find(|voice| voice.by == *from)) {
+            return Some(By::Voice(voice.number));
+        }
+        let said = self.noting.library.read(id)?.said;
+        (1..).map(By::Voice).find(|by| !said.iter().any(|said| said.who == by.who()))
     }
 
     fn names_all(&mut self, live: bool, names: Vec<(u32, String)>) {
@@ -496,6 +559,20 @@ fn is_name(name: &Name, said: &str) -> bool {
     name.called(said).is_some_and(|rest| rest.is_empty())
 }
 
+/// That whoever was called `from` in some notes is `to`.
+fn was(from: &By, to: &By, language: Language) -> String {
+    let (who, is) = (from.shown(language), to.shown(language));
+    match (from, to) {
+        (By::Voice(_), By::You) => language.pick(format!("{who} is you"), format!("{who}, c'est vous")),
+        (By::Voice(_), _) => language.pick(format!("{who} is {is}"), format!("{who}, c'est {is}")),
+        (_, By::You) => language.pick("It was you", "C'était vous").into(),
+        (By::Named(who) | By::Maybe(who), By::Voice(_)) => {
+            language.pick(format!("It wasn't {who}"), format!("Ce n'était pas {who}"))
+        }
+        _ => language.pick(format!("It was {is}"), format!("C'était {is}")),
+    }
+}
+
 /// That the voices of these people are known.
 fn knows(names: &[&str], language: Language) -> String {
     let theirs: Vec<String> = names
@@ -522,6 +599,21 @@ fn is_vowel(letter: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn who_it_was_is_told_in_both_languages() {
+        let named = |name: &str| By::Named(name.into());
+        for (from, to, english, french) in [
+            (By::Voice(1), named("Nora"), "Voice 1 is Nora", "Voix 1, c'est Nora"),
+            (By::Voice(2), By::You, "Voice 2 is you", "Voix 2, c'est vous"),
+            (By::Maybe("Lina".into()), named("Lina"), "It was Lina", "C'était Lina"),
+            (named("Tom"), By::You, "It was you", "C'était vous"),
+            (named("Tom"), By::Voice(3), "It wasn't Tom", "Ce n'était pas Tom"),
+            (By::Others, named("Nora"), "It was Nora", "C'était Nora"),
+        ] {
+            assert_eq!((was(&from, &to, Language::English), was(&from, &to, Language::French)), (english.into(), french.into()));
+        }
+    }
 
     #[test]
     fn whose_voices_are_known_is_told_in_both_languages() {

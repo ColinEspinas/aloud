@@ -8,9 +8,9 @@ use crate::{
     window::{Main, Page},
 };
 use conversation::{
-    Settings,
+    Command, Settings,
     engine::{Agent, Shown},
-    library::{Entry, Of, Who},
+    library::{Entry, Library, Of, Who},
     notes::By,
     settings::Listens,
     under_way::{Notes, Peek, Said, Stands, UnderWay, What},
@@ -423,6 +423,9 @@ pub async fn all(folder: &Path, cx: &mut AsyncApp) -> anyhow::Result<()> {
     if only.as_deref().is_none_or(|only| only == "keys") {
         keys(folder, cx).await?;
     }
+    if only.as_deref().is_none_or(|only| only == "names") {
+        names(folder, cx).await?;
+    }
     if only.as_deref().is_none_or(|only| only == "thousand") {
         a_thousand(folder, cx).await?;
     }
@@ -753,6 +756,42 @@ impl Hands {
         })
     }
 
+    /// Someone's name is being changed.
+    fn names(&self, cx: &mut AsyncApp) -> anyhow::Result<bool> {
+        self.window.update(cx, |main, _, cx| main.entry().is_some_and(|entry| entry.read(cx).is_naming()))
+    }
+
+    fn types_name(&self, name: &str, cx: &mut AsyncApp) -> anyhow::Result<()> {
+        self.window.update(cx, |main, _, cx| {
+            let entry = main.entry().expect("the notes");
+            entry.update(cx, |entry, cx| entry.types_name(name, cx));
+        })
+    }
+
+    /// What the engine was told since.
+    fn told(&self, cx: &mut AsyncApp) -> anyhow::Result<Vec<Command>> {
+        self.window.update(cx, |main, _, cx| main.home.read(cx).told.take())
+    }
+
+    /// It was told of just this name, and does as the engine does.
+    async fn does(
+        &self,
+        kept: &Path,
+        (from, to): (&By, Option<By>),
+        l: Language,
+        cx: &mut AsyncApp,
+    ) -> anyhow::Result<()> {
+        let told = self.told(cx)?;
+        let just = matches!(&told[..], [Command::Names(id, was, is)] if id == OPENING && was == from && *is == to);
+        anyhow::ensure!(just, "it isn't told only that {from:?} is {to:?}: {}", told.len());
+        Library::of(kept).calls(OPENING, from, &to.expect("a name"), l)?;
+        self.window.update(cx, |main, _, cx| main.home.update(cx, |home, cx| {
+            home.shown.renamed += 1;
+            cx.notify();
+        }))?;
+        self.wait(400, cx).await
+    }
+
     async fn shoot(&self, file: &Path, cx: &mut AsyncApp) -> anyhow::Result<()> {
         cx.background_executor().timer(SETTLE).await;
         self.wait(40, cx).await?;
@@ -882,6 +921,81 @@ pub async fn keys(folder: &Path, cx: &mut AsyncApp) -> anyhow::Result<()> {
     sees_all(folder, &kept, cx).await?;
     fs::remove_dir_all(&kept)?;
     log::info!("window: the keys and the pointer go through it");
+    Ok(())
+}
+
+/// Changes who said what in notes that are over, with the pointer then with
+/// the keys, and tells what came of it.
+async fn names(folder: &Path, cx: &mut AsyncApp) -> anyhow::Result<()> {
+    /// Where the names are, and the lines of Tom and of the third voice.
+    const NAME: f32 = 328.;
+    const TOM: f32 = 178.;
+    const THIRD: f32 = 206.;
+    for (l, mode, tag) in [(Language::English, Mode::Light, "en"), (Language::French, Mode::Dark, "fr-dark")] {
+        let kept = kept(folder, "names")?;
+        write_all(&kept, l)?;
+        cx.update(|cx| fndn::Theme::set_mode(mode, cx));
+        let page = Page::Entry(OPENING.into());
+        let hands = Hands::open(&kept, settings(l, mode), shown(l), page, (1060., 512.), cx).await?;
+        hands.wait(700, cx).await?;
+        hands.window.update(cx, |main, _, cx| {
+            main.entry().expect("the notes").update(cx, |entry, cx| entry.still(true, false, cx));
+        })?;
+        hands.wait(400, cx).await?;
+        let shot = |name: &str| folder.join(format!("names-{name}-{tag}.png"));
+        // The user's own name isn't pressed, and Escape changes nothing.
+        hands.click(NAME, 120., cx).await?;
+        anyhow::ensure!(!hands.names(cx)?, "the user is who they are");
+        hands.click(NAME, THIRD, cx).await?;
+        anyhow::ensure!(hands.names(cx)?, "a press asks who it was");
+        hands.shoot(&shot("number"), cx).await?;
+        hands.key("escape", cx).await?;
+        anyhow::ensure!(!hands.names(cx)?, "Escape leaves it");
+        // Nor does a press elsewhere, when nothing was written.
+        hands.click(NAME, TOM, cx).await?;
+        hands.shoot(&shot("maybe"), cx).await?;
+        hands.click(800., 330., cx).await?;
+        anyhow::ensure!(!hands.names(cx)? && hands.told(cx)?.is_empty(), "nothing was said of him");
+        // What was written is kept, and is everywhere.
+        hands.click(NAME, TOM, cx).await?;
+        hands.types_name("Milo", cx)?;
+        hands.key("enter", cx).await?;
+        let (tom, third) = (By::Maybe("Tom".into()), By::Voice(3));
+        let is = |name: &str| Some(By::Named(name.into()));
+        hands.does(&kept, (&tom, is("Milo")), l, cx).await?;
+        hands.click(NAME, THIRD, cx).await?;
+        hands.types_name("Nora", cx)?;
+        hands.click(800., 330., cx).await?;
+        hands.does(&kept, (&third, is("Nora")), l, cx).await?;
+        hands.shoot(&shot("after"), cx).await?;
+        // One of those who were there: the first of them is Lina.
+        hands.click(NAME, THIRD, cx).await?;
+        hands.click(NAME + 30., THIRD + 75., cx).await?;
+        hands.does(&kept, (&By::Named("Nora".into()), is("Lina")), l, cx).await?;
+        // With the keys: from what is read to the names in it, once for each. The
+        // second is Milo.
+        hands.click(800., 330., cx).await?;
+        hands.window.update(cx, |main, window, cx| {
+            main.entry().expect("the notes").update(cx, |entry, cx| entry.takes_keys(window, cx));
+        })?;
+        hands.key("tab", cx).await?;
+        hands.key("tab", cx).await?;
+        hands.shoot(&shot("keys"), cx).await?;
+        hands.key("enter", cx).await?;
+        anyhow::ensure!(hands.names(cx)?, "Enter presses it");
+        // Around the panel and back to the field, then to "Someone else".
+        for key in ["tab", "tab", "tab", "tab", "tab", "enter"] {
+            hands.key(key, cx).await?;
+        }
+        hands.wait(200, cx).await?;
+        hands.shoot(&shot("someone-else"), cx).await?;
+        let told = hands.told(cx)?;
+        let nobody = matches!(&told[..], [Command::Names(_, was, None)] if *was == By::Named("Milo".into()));
+        anyhow::ensure!(nobody, "with the keys, it was someone else than Milo: {}", told.len());
+        hands.closes(cx)?;
+        fs::remove_dir_all(&kept)?;
+    }
+    log::warn!("window: names are changed with the pointer and with the keys");
     Ok(())
 }
 

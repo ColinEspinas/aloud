@@ -218,8 +218,10 @@ impl Library {
         put(&place.join(SAID), said.iter().map(lines::write).collect::<String>().as_bytes())?;
         if let Some(notes) = &before.notes {
             let mut notes = String::from_utf8_lossy(notes).into_owned();
-            // They are in the language of what was said.
-            for from in Language::ALL.map(|language| from.shown(language)) {
+            // They are in the language of what was said. "Others" may be a
+            // word like any other there.
+            let names = Language::ALL.iter().filter(|_| *from != By::Others);
+            for from in names.map(|language| from.shown(*language)) {
                 notes = renamed(&notes, &from, &to.shown(language));
             }
             put(&place.join(NOTES), notes.as_bytes())?;

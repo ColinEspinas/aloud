@@ -49,6 +49,9 @@ pub struct Start {
 
 pub struct Home {
     engine: Option<Engine>,
+    /// What an engine would have been told.
+    #[cfg(feature = "pictures")]
+    pub told: RefCell<Vec<Command>>,
     /// The ball, which the windows draw between them.
     pub ball: Rc<RefCell<Ball>>,
     /// Which seat the ball takes.
@@ -284,6 +287,8 @@ impl Home {
     ) -> Self {
         Self {
             engine,
+            #[cfg(feature = "pictures")]
+            told: RefCell::default(),
             ball: Rc::new(RefCell::new(Ball::new(settings.orb))),
             decides: RefCell::default(),
             written: None,
@@ -353,8 +358,12 @@ impl Home {
     }
 
     pub fn tell(&self, command: Command) {
-        if let Some(engine) = &self.engine {
-            engine.tell(command);
+        match &self.engine {
+            Some(engine) => engine.tell(command),
+            #[cfg(feature = "pictures")]
+            None => self.told.borrow_mut().push(command),
+            #[cfg(not(feature = "pictures"))]
+            None => {}
         }
     }
 

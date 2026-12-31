@@ -172,6 +172,11 @@ impl Noting {
         self.room.lets_go(id);
     }
 
+    /// The notes of `id` are taken, or still to be made.
+    pub(super) fn is_at(&self, id: &str) -> bool {
+        self.all.iter().any(|noted| noted.is(id))
+    }
+
     /// How long until something is to be looked at.
     pub fn waits(&self) -> Option<Duration> {
         let due = |noted: &Noted| {

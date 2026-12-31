@@ -1,5 +1,7 @@
 //! The page of one of before: the notes of a meeting, or a conversation.
 
+mod naming;
+
 use super::{
     field::{self, boxed},
     markdown::{self, Block, Rich, Set},
@@ -62,6 +64,10 @@ struct Line {
     is_user: bool,
     /// Nobody said yet that it is them.
     maybe: bool,
+    /// Who it is, when that can be changed, and whether this is the first they
+    /// said.
+    by: Option<By>,
+    first: bool,
     /// As it is told to a screen reader.
     told: SharedString,
     words: Vec<Block>,
@@ -130,6 +136,7 @@ pub struct Before {
     renamed: u64,
     scroll: ScrollHandle,
     keys: FocusHandle,
+    naming: Option<naming::Naming>,
     /// The title, while it is changed, and what ends that.
     title: Option<(Entity<TextField>, Subscription)>,
     asks: Entity<TextField>,
@@ -187,6 +194,7 @@ impl Before {
             renamed,
             scroll: ScrollHandle::new(),
             keys: cx.focus_handle().tab_stop(true),
+            naming: None,
             title: None,
             asks,
             talks: Talks::default(),
@@ -436,7 +444,8 @@ impl Before {
 
     /// The keys scroll what is read.
     fn on_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
-        if event.keystroke.modifiers.modified() {
+        // What is written in the panel goes through here.
+        if event.keystroke.modifiers.modified() || self.is_naming() {
             return;
         }
         let notes = self.shows_notes();
@@ -693,11 +702,17 @@ impl Before {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (here, last) = (here.clone(), here.said.len().saturating_sub(1));
-        let named = named(&here.said);
+        let (named, meeting) = (named(&here.said), here.whole.entry.of == Of::Meeting);
         let rows = list(
             self.rows.clone(),
-            cx.processor(move |_, at: usize, window, cx| match here.said.get(at) {
-                Some(line) => said(at, line, named, at == last, window, cx),
+            cx.processor(move |this, at: usize, window, cx| match here.said.get(at) {
+                Some(line) => {
+                    let mut name = who(line, cx);
+                    if line.by.is_some() && meeting {
+                        name = this.pressed_name(at, line, name, window, cx);
+                    }
+                    said(at, line, name, named, at == last, window, cx)
+                }
                 None => div().into_any_element(),
             }),
         )
@@ -873,7 +888,10 @@ pub fn written(notes: &Notes, l: Language, window: &mut Window, cx: &mut App) ->
     let lines: Vec<_> = lines
         .iter()
         .enumerate()
-        .map(|(at, line)| said(at, line, named, at == last, window, cx))
+        .map(|(at, line)| {
+            let name = who(line, cx);
+            said(at, line, name, named, at == last, window, cx)
+        })
         .collect();
     div()
         .id("written")
@@ -914,10 +932,22 @@ fn named(lines: &[Line]) -> f32 {
     (longest as f32 * 8.).clamp(NAMED.0, NAMED.1)
 }
 
+/// Who said it, as their name is written.
+fn who(line: &Line, cx: &App) -> AnyElement {
+    let colors = cx.theme().colors();
+    let (weight, ink) = match (line.is_user, line.maybe) {
+        (true, _) => (FontWeight::MEDIUM, colors.accent),
+        (_, true) => (FontWeight::NORMAL, colors.ink_3),
+        _ => (FontWeight::MEDIUM, colors.ink_2),
+    };
+    div().truncate().font_weight(weight).text_color(ink).child(line.who.clone()).into_any_element()
+}
+
 /// What someone said, on its line: when, who, and what.
 fn said(
     at: usize,
     line: &Line,
+    name: AnyElement,
     named: f32,
     last: bool,
     window: &mut Window,
@@ -949,20 +979,7 @@ fn said(
                 .flex_none()
                 .w(px(named))
                 .pr(px(tokens::SPACE_1))
-                .truncate()
-                .font_weight(if line.maybe {
-                    FontWeight::NORMAL
-                } else {
-                    FontWeight::MEDIUM
-                })
-                .text_color(if line.is_user {
-                    colors.accent
-                } else if line.maybe {
-                    colors.ink_3
-                } else {
-                    colors.ink_2
-                })
-                .child(line.who.clone()),
+                .child(name),
         )
         .child(div().flex_1().min_w_0().child(markdown::draw(
             &format!("said-{at}"),
@@ -977,11 +994,11 @@ fn said(
 
 impl Here {
     fn new(whole: Whole, l: Language) -> Self {
-        Self {
-            notes: markdown::read(&whole.notes),
-            said: whole.said.iter().map(|said| Line::new(said, l)).collect(),
-            whole,
+        let mut said: Vec<Line> = whole.said.iter().map(|said| Line::new(said, l)).collect();
+        for at in 0..said.len() {
+            said[at].first = !said[..at].iter().any(|line| line.who == said[at].who);
         }
+        Self { notes: markdown::read(&whole.notes), said, whole }
     }
 
     /// Which line has `words`, as they were found: cut at its ends.
@@ -1082,6 +1099,8 @@ impl Line {
             who: who.into(),
             is_user: said.who == Who::User,
             maybe: matches!(By::of(&said.who), By::Maybe(_)),
+            by: matches!(said.who, Who::Other(_)).then(|| By::of(&said.who)),
+            first: false,
             words,
         }
     }
